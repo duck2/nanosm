@@ -99,7 +99,10 @@ struct AssemblyProgram {
     std::vector<MemoryObject> objects;
 };
 
-AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profile);
+// The unit tests' bare kernels in physical registers read registers nothing
+// wrote on purpose; they compile with check_unwritten_reads false. Every other
+// caller leaves it on.
+AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profile, bool check_unwritten_reads = true);
 AssemblyProgram compile_qtx_file(const std::string& path, const DeviceProfile& profile);
 std::string emit_asm(const AssemblyProgram& program);
 
@@ -130,7 +133,7 @@ void check_kernel(const Kernel& kernel, const DeviceProfile& profile);
 // are the profile's and cover the block.
 void check_kernel_image(const Kernel& kernel, const DeviceProfile& profile);
 
-Kernel compile_and_assemble(std::string_view source, const DeviceProfile& profile);
+Kernel compile_and_assemble(std::string_view source, const DeviceProfile& profile, bool check_unwritten_reads = true);
 Kernel compile_and_assemble_file(const std::string& path, const DeviceProfile& profile);
 
 // Hand assembly: raise each stall to what the kernel's fixed-latency register

@@ -212,10 +212,6 @@ uint32_t declared_u32(const json& item, const char* key, const std::string& fiel
 
 void load_kernel_declarations(const json& kernel_json, Kernel& kernel) {
     if (kernel_json.contains("warps")) kernel.warps = declared_u32(kernel_json, "warps", "kernel");
-    if (kernel_json.contains("params") || kernel_json.contains("data") || kernel_json.contains("mbars")) {
-        throw SimError("launch image: kernel.params / data / mbars are kernel.sections "
-            "(the launch block); rebuild the image");
-    }
     if (kernel_json.contains("sections")) {
         for (const auto& item : kernel_json.at("sections")) {
             KernelSection section;
@@ -608,12 +604,6 @@ LaunchImage load_launch_image(std::string_view source) {
         }
         if (*register_count > 256) throw SimError("launch image: register count exceeds 256");
         image.kernel.register_count = static_cast<uint16_t>(*register_count);
-        // An image that declares accumulators encodes mma.async / acc.ld /
-        // acc.st differently: its words would be misread.
-        if (kernel.contains("accumulators")) {
-            throw SimError("launch image: kernel.accumulators is not part of a kernel (an accumulator "
-                "is a tmem pointer in a uniform register); rebuild the image");
-        }
         const auto& words = kernel.at("words");
         if (!words.is_array()) throw SimError("launch image: kernel.words is not an array");
         image.kernel.words.reserve(words.size());

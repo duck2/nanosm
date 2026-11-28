@@ -199,8 +199,8 @@ skip:
     require(machine.read_mbar_state(512).phase, "mbar.arrive at a uniform address did not complete the phase");
 }
 
-// The toolchain: the new forms encode, decode and print; the old lane-0
-// forms, vector sread of WARP_ID and registers past the URF are refused; the
+// The toolchain: the uniform forms encode, decode and print; a vector sread
+// of WARP_ID and registers past the URF are refused; the
 // uniform registers count neither toward the vector register count nor
 // toward the RF bank read rule; kernel load refuses a uniform register past
 // the profile's count.
@@ -261,7 +261,6 @@ TEST(Urf, toolchain_forms_and_refusals) {
     refused("mbar.try_wait p1, [ur0], r3\nhalt\n", "is used here as a uniform register", "a vector mbar parity");
     refused("acc.ld r1, [" + past + ", 8]\nhalt\n", "this profile's", "an acc pointer past " + last);
     refused("acc.ld r1, [ur1, 6]\nhalt\n", "must be a power of two", "an acc row of 6 words");
-    refused(".acc T, 0, 16, 8\nhalt\n", "there is no .acc directive", "the .acc directive");
     refused("umov ur1, r2\nhalt\n", "r2ur", "umov from a vector register");
     refused("usetp.eq.u32 p0, ur1, r2\nhalt\n", "is used here as a uniform register", "usetp of a vector register");
     expect_error([&] { (void)nanosm::assemble_asm(hand_asm(profile, "umov " + past + ", 1\nlds.uni r1, [r2]\nhalt"), profile); },

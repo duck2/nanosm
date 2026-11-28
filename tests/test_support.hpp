@@ -323,7 +323,10 @@ inline uint32_t reference_swizzle64(uint32_t base, uint32_t spacing, uint32_t ro
 // `.ureg %ur<M>`, appended, so line numbers stay). A group's members keep
 // their distances and a lone group starts at number 0, so %r5 is r5 again;
 // compile() checks that it is. A kernel written with %names passes through
-// unchanged. renamed: whether anything was.
+// unchanged. renamed: whether anything was. A renamed kernel is a bare one
+// that pokes the machine and may read registers nothing wrote, so it compiles
+// without qtxc's check for reads of unwritten names; a kernel with %names is
+// checked like anyone's.
 inline std::string name_raw_registers(
     std::string_view source, const nanosm::DeviceProfile& profile, bool* renamed = nullptr) {
     static const std::regex raw(R"(\b([uU]?)[rR]([0-9]+)\b)");
@@ -373,7 +376,7 @@ inline nanosm::Kernel compile(
     std::string_view source, const nanosm::DeviceProfile& profile = canonical_profile()) {
     bool renamed = false;
     const auto text = name_raw_registers(source, profile, &renamed);
-    auto kernel = nanosm::compile_and_assemble(text, profile);
+    auto kernel = nanosm::compile_and_assemble(text, profile, !renamed);
     if (renamed) check_raw_registers_kept(kernel.register_names);
     return kernel;
 }
@@ -384,7 +387,7 @@ inline nanosm::AssemblyProgram qtx_program(
     std::string_view source, const nanosm::DeviceProfile& profile = canonical_profile()) {
     bool renamed = false;
     const auto text = name_raw_registers(source, profile, &renamed);
-    auto program = nanosm::compile_qtx(text, profile);
+    auto program = nanosm::compile_qtx(text, profile, !renamed);
     if (renamed) check_raw_registers_kept(program.register_names);
     return program;
 }

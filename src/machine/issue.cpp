@@ -49,7 +49,7 @@ std::optional<uint8_t> depbar_wait(uint8_t wait_mask, const std::array<uint32_t,
 //      uniform-register writer (or usetp) needs nothing more: its write port
 //      is its own pipeline stage (src/timing.hpp; usetp's predicate goes to
 //      the flip-flops at that stage). Nor do control, nop and halt.
-// A set depbar needs counter room too; no counter width is declared (S5),
+// A set depbar needs counter room too; no counter width is declared,
 // and a warp can hold far fewer async operations than any width would
 // count, so that never refuses. Space a unit frees at t is seen from t + 1.
 // ===========================================================================

@@ -129,8 +129,8 @@ Kernel assemble_asm_file(const std::string& path, const DeviceProfile& profile) 
     return assemble_asm(read_file(path), profile);
 }
 
-Kernel compile_and_assemble(std::string_view source, const DeviceProfile& profile) {
-    const auto program = compile_qtx(source, profile);
+Kernel compile_and_assemble(std::string_view source, const DeviceProfile& profile, bool check_unwritten_reads) {
+    const auto program = compile_qtx(source, profile, check_unwritten_reads);
     auto kernel = assemble_asm(emit_asm(program), profile);
     kernel.warnings = program.warnings;
     return kernel;

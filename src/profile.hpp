@@ -179,8 +179,7 @@ struct DeviceProfile {
     uint32_t gmem_turnaround_dram_ticks = 0;
     uint32_t gmem_queue_sectors = 0;
 
-    // The SM's load/store unit. All config,
-    // none canonical by ruling.
+    // The SM's load / store unit.
     // Machine-wide outstanding ldg/stg commands (vector, scalar, uniform).
     uint32_t lsu_active_commands = 0;
     // The queue in front of the command slots: an issued ldg / stg / ldg.v8 /

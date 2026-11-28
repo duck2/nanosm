@@ -19,14 +19,16 @@
 //      warning says so, and whether a copy made before the loop would do.
 //   3. Who may share a number. A name holds its value from a write to the
 //      last read that needs it (liveness over the kernel's control flow, lane
-//      by lane; a write under a mask keeps the old value wanted); two names
-//      that never hold a value at the same time may share.
+//      by lane; a write under a mask keeps the old value wanted, once some
+//      path can have written one); two names that never hold a value at the
+//      same time may share.
 //   4. Numbers. Every name gets a number of its own while the file has
 //      room (a shared number makes one name's write wait for the other's
 //      reads, which the scheduler then pays for); names share only when it
-//      would otherwise overflow. A kernel that declares `.warps N` and still
-//      needs more registers than N warps leave each is refused, as the
-//      launch would refuse it.
+//      would otherwise overflow. A kernel that declares `.warps N` and ends
+//      past the rows N warps leave each is numbered again, sharing from the
+//      first name; if that still needs more, it is refused, as the launch
+//      would refuse it.
 // Then the fields and the text get the numbers, and the program carries the
 // table (register_names) for the assembly's `.name` lines.
 
@@ -368,6 +370,51 @@ std::string replace_source(const Instruction& inst, const std::string& name, con
 
 // ---- 3. who holds a value when ----
 
+// Which instructions some path from the kernel's first instruction reaches,
+// and at each the places some such path has written before it (`writes`: what
+// each instruction writes, any write, masked or not), over control_successors:
+// nothing at the first instruction, the union at a join. Only reached
+// instructions pass their writes on, so a write no path reaches hides
+// nothing; an instruction no path reaches has none. One forward worklist to a
+// fixed point, from the first instruction: an instruction is visited when it
+// is first reached and again whenever its set grows. The unwritten-read check
+// and liveness share it.
+struct WrittenBefore {
+    std::vector<bool> reached;
+    std::vector<Bits> in;
+};
+
+WrittenBefore written_before(const std::vector<Instruction>& instructions, const std::vector<Bits>& writes,
+    std::size_t places) {
+    WrittenBefore result;
+    result.reached.assign(instructions.size(), false);
+    result.in.assign(instructions.size(), Bits(places));
+    if (instructions.empty()) return result;
+    const auto popped = sync_targets(instructions);
+    std::vector<bool> queued(instructions.size(), false);
+    std::vector<std::size_t> work{0};
+    result.reached[0] = true;
+    queued[0] = true;
+    while (!work.empty()) {
+        const auto index = work.back();
+        work.pop_back();
+        queued[index] = false;
+        Bits after = result.in[index];
+        after.merge(writes[index]);
+        for (const auto successor : control_successors(instructions, index, popped)) {
+            if (successor >= instructions.size()) continue;
+            const bool first = !result.reached[successor];
+            result.reached[successor] = true;
+            const bool grew = result.in[successor].merge(after);
+            if ((first || grew) && !queued[successor]) {
+                queued[successor] = true;
+                work.push_back(successor);
+            }
+        }
+    }
+    return result;
+}
+
 struct Liveness {
     std::vector<Bits> in;
     std::vector<Bits> out;
@@ -403,6 +450,13 @@ struct Liveness {
 //      is in flight when another arm reuses its register.
 // A uniform register holds one value for the warp; its liveness is over the
 // same graph, which holds every path the warp itself takes.
+//
+// A name holds nothing before it can have been written: where no path from
+// the kernel's start has written it yet (written_before), it is not live, even
+// when a write under @p further on keeps "the old value" wanted. A kernel may
+// not rely on what a register holds before its first write (docs/qtx.md
+// "Registers"), so its register is free for other names until then. Once some
+// path has written it, a write under @p does not end its value's liveness.
 template <typename Uses, typename Defines>
 Liveness liveness(
     const std::vector<Instruction>& instructions, std::size_t places, const Uses& uses, const Defines& defines) {
@@ -436,12 +490,22 @@ Liveness liveness(
             changed = result.in[index].merge(in) || changed;
         }
     }
+    const auto before = written_before(instructions, result.defined, places).in;
+    for (std::size_t index = 0; index < instructions.size(); ++index) {
+        Bits after = before[index];
+        after.merge(result.defined[index]);
+        for (std::size_t w = 0; w < after.words.size(); ++w) {
+            result.in[index].words[w] &= before[index].words[w];
+            result.out[index].words[w] &= after.words[w];
+        }
+    }
     return result;
 }
 
 // Two nodes may not share a number when both hold a value at some point: at
 // each instruction, everything alive after it and everything it writes; and
-// everything alive at the kernel's first instruction (read before written).
+// everything alive at the kernel's first instruction (values a loop back to
+// it carries).
 std::vector<std::vector<bool>> interference(const File& file, const Liveness& live) {
     const auto count = file.nodes.size();
     std::vector<std::vector<bool>> result(count, std::vector<bool>(count, false));
@@ -518,11 +582,134 @@ void number_file(
     }
 }
 
+// How many single-character edits turn `a` into `b`.
+std::size_t edit_distance(const std::string& a, const std::string& b) {
+    std::vector<std::size_t> row(b.size() + 1);
+    std::iota(row.begin(), row.end(), std::size_t{0});
+    for (std::size_t i = 1; i <= a.size(); ++i) {
+        std::size_t diagonal = row[0];
+        row[0] = i;
+        for (std::size_t j = 1; j <= b.size(); ++j) {
+            const auto above = row[j];
+            row[j] = std::min({row[j] + 1, row[j - 1] + 1, diagonal + (a[i - 1] == b[j - 1] ? 0 : 1)});
+            diagonal = above;
+        }
+    }
+    return row[b.size()];
+}
+
 } // namespace
 
 namespace qtxc_internal {
 
 const char* file_kind_name(bool uniform) { return uniform ? "uniform" : "vector"; }
+
+// A name is defined at its first write (docs/qtx.md "Registers"). A read of a
+// vector or uniform register name (each member of a group on its own) or of a
+// predicate (p0 .. p6, or a name) that is certain to find it unwritten is an
+// error: no path from the kernel's first instruction to the read, over the
+// edges liveness uses (written_before), writes the name first. That is a name
+// written nowhere (a misspelling, most often) or a read whose name only
+// instructions after it on every path, or none reached at all, write. A read
+// that some paths reach unwritten and others written is the author's
+// business, as is what the lanes a write under @p skips hold: such a write
+// counts as a write of the whole register. Registers do not start at zero. An
+// instruction no path reaches is not looked at. The places are one
+// list here: the vector file's, the uniform file's, p0 .. p6, then the named
+// predicates. The first such read's message, or nothing.
+std::optional<std::string> unwritten_read(const AssemblyProgram& program) {
+    const auto& instructions = program.instructions;
+    const auto vectors = program.vector_registers.size();
+    const auto uniforms = program.uniform_registers.size();
+    const auto first_predicate = vectors + uniforms;
+    const auto places = first_predicate + 7 + program.predicate_names.size();
+    const auto predicate_place = [&](uint32_t predicate) -> std::optional<std::size_t> {
+        if (predicate < 7) return first_predicate + predicate;
+        if (predicate >= 8) return first_predicate + 7 + (predicate - 8);
+        return std::nullopt; // PT
+    };
+    const auto name_of = [&](std::size_t place) {
+        if (place < vectors) return percent(program.vector_registers[place]);
+        if (place < first_predicate) return percent(program.uniform_registers[place - vectors]);
+        if (place < first_predicate + 7) return "p" + std::to_string(place - first_predicate);
+        return percent(program.predicate_names[place - first_predicate - 7]);
+    };
+    std::vector<std::vector<std::size_t>> reads(instructions.size());
+    std::vector<Bits> writes(instructions.size(), Bits(places));
+    Bits written_anywhere(places);
+    for (std::size_t index = 0; index < instructions.size(); ++index) {
+        const auto& inst = instructions[index];
+        const auto slots = register_slots(inst);
+        for (std::size_t slot = 0; slot < 4; ++slot) {
+            const auto& entry = slots[slot];
+            if (entry.kind == Kind::none) continue;
+            const std::size_t base = (entry.kind == Kind::uniform ? vectors : 0) + field(inst, slot);
+            for (uint32_t j = 0; j < entry.width; ++j) {
+                if (entry.read) reads[index].push_back(base + j);
+                if (entry.written) writes[index].set(base + j);
+            }
+        }
+        // A mask on an instruction that cannot take one is refused with the
+        // instruction's rules (checks.cpp); it is not a read here.
+        if (has_write_mask(inst) && (is_branch(inst.opcode) || can_be_masked(inst.opcode))) {
+            if (const auto place = predicate_place(inst.control.predicate); place.has_value()) {
+                reads[index].push_back(*place);
+            }
+        }
+        if (const auto dst = predicate_destination(inst); dst.has_value()) {
+            if (const auto place = predicate_place(*dst); place.has_value()) writes[index].set(*place);
+        }
+        written_anywhere.merge(writes[index]);
+    }
+
+    const auto before = written_before(instructions, writes, places);
+    // An instruction as written: its mask, then its text.
+    const auto quoted = [&](const Instruction& inst) {
+        std::string mask;
+        if (has_write_mask(inst)) {
+            if (const auto place = predicate_place(inst.control.predicate); place.has_value()) {
+                mask = std::string("@") + (inst.control.predicate_invert ? "!" : "") + name_of(*place) + " ";
+            }
+        }
+        return "'" + mask + inst.text + "'";
+    };
+    const auto shown = [&](const Instruction& inst) { return "line " + std::to_string(inst.line) + " (" + quoted(inst) + ")"; };
+
+    for (std::size_t index = 0; index < instructions.size(); ++index) {
+        if (!before.reached[index]) continue;
+        const auto& inst = instructions[index];
+        for (const auto place : reads[index]) {
+            if (before.in[index].test(place)) continue;
+            const auto name = name_of(place);
+            const auto where = "line " + std::to_string(inst.line) + ": " + name + " is read here (" + quoted(inst) + ")";
+            if (written_anywhere.test(place)) {
+                std::size_t first = 0;
+                while (!writes[first].test(place)) ++first;
+                return where + " before anything writes it (its first write is " +
+                    (first == index ? "this instruction's own" : shown(instructions[first])) + ")";
+            }
+            {
+                // A written name of the same kind a slip away.
+                const bool predicate = place >= first_predicate;
+                const std::size_t begin = predicate ? first_predicate : place < vectors ? 0 : vectors;
+                const std::size_t end = predicate ? places : place < vectors ? vectors : first_predicate;
+                std::string nearest;
+                std::size_t best = name.size() <= 4 ? 2 : 3;
+                for (auto other = begin; other < end; ++other) {
+                    if (!written_anywhere.test(other)) continue;
+                    const auto candidate = name_of(other);
+                    if (const auto distance = edit_distance(name, candidate); distance < best) {
+                        best = distance;
+                        nearest = candidate;
+                    }
+                }
+                return where + " and never written" +
+                    (nearest.empty() ? std::string() : "; did you mean " + nearest + "?");
+            }
+        }
+    }
+    return std::nullopt;
+}
 
 void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) {
     const uint32_t banks = profile.rf_banks;
@@ -754,7 +941,32 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
             };
             const auto defines = [&](std::size_t index) { return places_of(index, kind, true); };
             const auto live = liveness(instructions, f.registers->size(), uses, defines);
-            number_file(f, interference(f, live), banks, soft, hard, capacity);
+            const auto interferes = interference(f, live);
+            number_file(f, interferes, banks, soft, hard, capacity);
+            if (kind != Kind::vector || program.warps == 0) return;
+            // A kernel written for `.warps N` whose names, each on a number of
+            // its own while the room lasts, end past the rows N warps leave
+            // each in some bank: numbered again, sharing from the first name.
+            // (The order of the first numbering, not liveness, can be what
+            // overflows.) The refusal below judges this second numbering.
+            uint32_t count = 0;
+            for (std::size_t index = 0; index < instructions.size(); ++index) {
+                for (std::size_t slot = 0; slot < 4; ++slot) {
+                    const auto& entry = slots[index][slot];
+                    if (entry.kind != Kind::vector) continue;
+                    const uint32_t place = field(instructions[index], slot) + entry.width - 1;
+                    const auto& node = f.nodes[f.node_of[place]];
+                    count = std::max<uint32_t>(count, static_cast<uint32_t>(node.base) + place - node.first + 1);
+                }
+            }
+            const uint32_t room = profile.rf_rows_per_bank / program.warps;
+            bool overflows = false;
+            for (uint32_t bank = 0; bank < banks; ++bank) {
+                overflows = overflows || (count > bank && (count - 1 - bank) / banks + 1 > room);
+            }
+            if (!overflows) return;
+            for (auto& node : f.nodes) node.base = -1;
+            number_file(f, interferes, banks, 0, hard, capacity);
         };
 
         // 4. Numbers. The vector file's usual room: what every warp can have

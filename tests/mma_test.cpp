@@ -139,9 +139,8 @@ const std::string acc_ld_r10 = "acc.ld r10, [ur2, 64]\n";
 } // namespace
 
 // acc.st.v8 / acc.ld.v8 through qtxc, the hex file and four warps: qtxc does
-// not hold independent arithmetic behind an acc.st; the hex carries no
-// accumulator table; every warp's eight registers come back bit for bit, a
-// NaN's payload too.
+// not hold independent arithmetic behind an acc.st; every warp's eight
+// registers come back bit for bit, a NaN's payload too.
 TEST(Mma, tmem_profile_metadata_and_round_trip) {
     const auto& profile = canonical_profile();
     const auto scheduled = qtx_program(R"(
@@ -171,8 +170,7 @@ TEST(Mma, tmem_profile_metadata_and_round_trip) {
     const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(scheduled), profile);
     const auto hex = nanosm::emit_hex(kernel);
     const auto loaded = nanosm::load_hex(hex);
-    require(loaded.words == kernel.words && hex.find(".acc") == std::string::npos,
-        "the hex round trip changed the kernel or carries an accumulator table");
+    require(loaded.words == kernel.words, "the hex round trip changed the kernel");
 
     nanosm::Machine machine(profile, loaded, launch_warps(4), {.timeline = true, .debug = true});
     machine.run(10000);

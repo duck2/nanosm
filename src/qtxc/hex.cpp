@@ -99,11 +99,6 @@ Kernel load_hex(std::string_view source) {
             kernel.register_names.push_back(parse_name_directive(trim(clean.substr(5)), line));
             continue;
         }
-        if (clean.starts_with(".acc")) {
-            throw SimError("line " + std::to_string(line) +
-                ": a hex kernel has no .acc header (an accumulator is a tmem pointer in a "
-                "uniform register); rebuild it");
-        }
         std::size_t consumed = 0;
         try {
             const auto word = std::stoull(clean, &consumed, 16);

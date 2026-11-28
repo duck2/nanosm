@@ -231,11 +231,40 @@ std::vector<uint8_t> known_landed_flags(const AssemblyProgram& program) {
     return landed;
 }
 
+// A per-lane bra (a split: some lanes go on at the target, the others at the
+// next instruction) pushes an entry on the divergence stack that only a sync
+// pops, so it needs an ssy / sync pair around it, written by hand. A kernel
+// with a split and no ssy at all is refused at the first split. `@!PT bra`
+// enables no lane, so it pushes nothing (src/machine/branch.cpp) and is not a
+// split here. A kernel with an ssy is the author's to get right. On a profile
+// without the stack the per-instruction rule that refuses the split
+// (checks.cpp) speaks.
+void refuse_split_without_ssy(const AssemblyProgram& program, const DeviceProfile& profile) {
+    if (profile.core_divergence_stack_entries == 0) return;
+    for (const auto& inst : program.instructions) {
+        if (inst.opcode == Opcode::ssy) return;
+    }
+    for (const auto& inst : program.instructions) {
+        if (!is_divergent_branch(inst) || inst.control.predicate == 7) continue;
+        const auto predicate = inst.control.predicate;
+        const auto name = predicate < 7 ? "p" + std::to_string(predicate)
+            : "%" + program.predicate_names.at(predicate - 8u).name;
+        throw SimError("line " + std::to_string(inst.line) + ": '@" + (inst.control.predicate_invert ? "!" : "") +
+            name + " " + inst.text + "' splits the warp's lanes and the kernel has no ssy; a per-lane branch needs "
+            "an ssy / sync pair around it (kernels/diverge.qtx), or bra.uni if every lane agrees");
+    }
+}
+
 } // namespace
 
-AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profile) {
+AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profile, bool check_unwritten_reads) {
     validate_device_profile(profile);
     auto program = parse_program(source, false, profile);
+    refuse_split_without_ssy(program, profile);
+    // A read no path writes its name before (registers.cpp), found while the
+    // registers are names and refused once every per-instruction rule has had
+    // its say (the scheduler applies them below).
+    const auto unwritten = check_unwritten_reads ? unwritten_read(program) : std::nullopt;
     // qtx's registers are names; from here on they are numbers (registers.cpp).
     allocate_registers(program, profile);
     program.register_count = register_count(program);
@@ -576,6 +605,7 @@ AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profil
         vtime += 1;
     }
     if (entry.has_value()) settle_entry(); // the kernel ends inside the stretch
+    if (unwritten.has_value()) throw SimError(*unwritten);
     return program;
 }
 

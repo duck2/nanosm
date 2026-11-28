@@ -491,7 +491,7 @@ TEST(Divergence, write_mask_refusals) {
         "a masked mov on a profile with no divergence stack");
     // What does need the divergence stack (ssy, a predicated bra, sync) is
     // refused on that profile by qtxc, the assembler and kernel load. The
-    // kernel for the load is built under the canonical profile and stamped
+    // kernel for the load is assembled under the canonical profile and stamped
     // with this one's fingerprint, the two profiles differing in nothing else.
     struct NeedsStack {
         std::string qtx;
@@ -507,11 +507,16 @@ TEST(Divergence, write_mask_refusals) {
         expect_error([&] { (void)compile(row.qtx, zero); }, {row.needle}, "qtxc: " + row.needle);
         expect_error([&] { (void)nanosm::assemble_asm(hand_asm(zero, row.assembly), zero); }, {row.needle},
             "the assembler: " + row.needle);
-        auto restamped = compile(row.qtx);
+        auto restamped = nanosm::assemble_asm(hand_asm(profile, row.assembly), profile);
         restamped.profile_fingerprint = nanosm::device_profile_fingerprint(zero);
         expect_error([&] { nanosm::Machine refused(zero, restamped, launch_warps(1)); },
             {"kernel pc", row.needle}, "kernel load: " + row.needle);
     }
+    // With a stack, a per-lane bra in a kernel without any ssy is refused by
+    // qtxc: nothing would pop the entry it pushes.
+    qtx_refused("sread %lane, LANE_ID\nsetp.lt.u32 p0, %lane, 8\n@p0 bra L\nmov %x, 1\nL: halt\n",
+        "line 3: '@p0 bra L' splits the warp's lanes and the kernel has no ssy; a per-lane branch needs an ssy / "
+        "sync pair around it (kernels/diverge.qtx), or bra.uni if every lane agrees", "a per-lane bra without an ssy");
 }
 
 // A write mask read before its predicate is in the file is the sanitizer's

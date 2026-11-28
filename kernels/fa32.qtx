@@ -375,7 +375,7 @@ NORMALIZE:
 ; results' tmem pointers.
 ; The eight commands of a group are unrolled: a loop's branch would wait for
 ; each command's operand reads before issuing the next. The two tiles' groups
-; are written out separately (as before the accumulator became a pointer).
+; are written out separately.
 ISSUER:
         umov  %acc_s0, S[0]
         umov  %acc_s1, S[1]

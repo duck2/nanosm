@@ -71,6 +71,7 @@ TEST(Registers, banks_and_copies) {
     require(once.copies == 0 && once.warnings.empty(), "add %x, %x, %x needed a copy");
 
     std::string groups = ".reg %a<8>, %b<8>\n";
+    for (int j = 0; j < 8; ++j) groups += "mov %a" + std::to_string(j) + ", 0\nmov %b" + std::to_string(j) + ", 0\n";
     for (int j = 0; j < 8; ++j) {
         groups += "fadd %a" + std::to_string(j) + ", %a" + std::to_string(j) + ", %b" + std::to_string(j) + "\n";
     }
@@ -255,17 +256,20 @@ INIT:   umov %step, 1.5
         "fadd with a uniform source decided below it");
 
     std::string groups = ".reg %a<8>, %b<8>\numov %s, 0.5\n";
+    for (int j = 0; j < 8; ++j) groups += "mov %a" + std::to_string(j) + ", 0\nmov %b" + std::to_string(j) + ", 0\n";
     for (int j = 0; j < 8; ++j) {
         const auto n = std::to_string(j);
         groups += "fma %a" + n + ", %a" + n + ", %s, %b" + n + "\n";
     }
     const auto scaled = nanosm::compile_qtx(groups + "fma %a0, %s, %b0, %a1\nhalt\n", profile);
     require(scaled.copies == 0 && scaled.warnings.empty(), "fma with a uniform multiplicand needed a copy");
-    require(scaled.instructions.at(9).src1_uniform && scaled.instructions.at(9).text.find(", ur") != std::string::npos,
-        "the uniform multiplicand written first did not move to the b slot: " + scaled.instructions.at(9).text);
+    const auto& swapped = scaled.instructions.at(scaled.instructions.size() - 2); // the last fma
+    require(swapped.src1_uniform && swapped.text.find(", ur") != std::string::npos,
+        "the uniform multiplicand written first did not move to the b slot: " + swapped.text);
     // %a0 beside %b0, %b1 and %b2 (three banks in a row): one of the fma's
     // shares %a0's bank. The copy is of a vector source; %s stays uniform.
-    const auto crowded = nanosm::compile_qtx(".reg %a<8>, %b<8>\numov %s, 0.5\nfma %d0, %a0, %s, %b0\n"
+    const auto crowded = nanosm::compile_qtx(".reg %a<8>, %b<8>\numov %s, 0.5\n"
+        "mov %a0, 0\nmov %b0, 0\nmov %b1, 0\nmov %b2, 0\nfma %d0, %a0, %s, %b0\n"
         "fma %d1, %a0, %s, %b1\nfma %d2, %a0, %s, %b2\nhalt\n", profile);
     require(crowded.copies == 1 && crowded.warnings.size() == 1, "the fma whose vector sources share a bank got no copy");
     require(crowded.warnings.front().find("inserted a copy of %s") == std::string::npos &&
@@ -407,15 +411,16 @@ JOIN:   add    %s, %x, %w
 // the even lanes' arm makes eighteen temporaries one after another and sums
 // them; the odd lanes' arm leaves the sum alone. A named predicate is
 // rewritten only by the even lanes and masks an add after the join, and a
-// uniform value is updated once by each arm. No `.warps`: the room qtxc
-// gives each name first is what sixteen warps leave, none here, so names
-// share from the start and the count is the one liveness allows.
+// uniform value is updated once by each arm. `.warps 1`: giving every name a
+// number of its own first ends past the six registers, so qtxc numbers again
+// sharing from the first name, and the count is the one liveness allows.
 TEST(Registers, divergent_arm_temporaries) {
     auto small = canonical_profile();
     small.rf_rows_per_bank = 2;
     constexpr int temporaries = 18;
     constexpr uint32_t bonus = 123, even_step = 3, odd_step = 5;
     std::string source = R"(
+        .warps 1
         sread  %lane, LANE_ID
         mov    %sum, 0
         setp.eq.u32 %pick, %lane, 1      ; lane 1 only
@@ -520,4 +525,73 @@ TEST(Registers, predicate_names) {
     for (int k = 0; k < 8; ++k) {
         require(number_of(shared.register_names, "q" + std::to_string(k)) < 7, "a predicate name without a predicate");
     }
+}
+
+// A name is defined at its first write. A read that no path from the start
+// reaches with the name written is refused: a name written nowhere (with a
+// near name it may be a slip of), a read before the name's only write. A read
+// that some paths reach written is not, nor one after a write under @p.
+TEST(Registers, unwritten_reads) {
+    qtx_refused("mov %sum, 2\naddi %out, %snum, 1\nhalt\n",
+        "line 2: %snum is read here ('addi %out, %snum, 1') and never written; did you mean %sum?", "a misspelt name");
+    qtx_refused("sread %lane, LANE_ID\nadd %y, %lane, %x\nmov %x, 1\nhalt\n",
+        "line 2: %x is read here ('add %y, %lane, %x') before anything writes it (its first write is line 3 "
+        "('mov %x, 1'))", "a read before the only write");
+    // The only write is one no path reaches: the read is refused. With the
+    // branch conditional, the write is reached on one path and the read is not.
+    qtx_refused("bra.uni JOIN\nmov %x, 7\nJOIN: addi %out, %x, 1\nhalt\n",
+        "line 3: %x is read here ('addi %out, %x, 1') before anything writes it", "a read after an unreached write");
+    (void)nanosm::compile_qtx("umov %u, 1\nusetp.eq.u32 p0, %u, 1\n@p0 bra.uni JOIN\nmov %x, 7\n"
+        "JOIN: addi %out, %x, 1\nhalt\n", canonical_profile());
+    // Written on one side of a branch, read after the join: the other side's
+    // value is the author's business.
+    (void)nanosm::compile_qtx("sread %lane, LANE_ID\numov %u, 1\nusetp.eq.u32 p0, %u, 1\n@p0 bra.uni J\n"
+        "mov %x, 1\nJ: add %y, %x, %lane\nhalt\n", canonical_profile());
+    const auto masked = compile("sread %lane, LANE_ID\nsetp.lt.u32 p0, %lane, 8\n@p0 mov %x, 4\n"
+        "add %y, %x, %lane\nhalt\n");
+    nanosm::Machine machine(canonical_profile(), masked, launch_warps(1));
+    machine.run();
+    for (uint32_t lane = 0; lane < 8; ++lane) {
+        require_eq(machine.read_reg(0, lane, number_of(masked.register_names, "y")), 4 + lane,
+            "a read after a first write under @p, lane " + std::to_string(lane));
+    }
+}
+
+// The end of the file is an implicit halt: a kernel without one runs to the
+// end, and a branch may name a label after the last line.
+TEST(Registers, end_of_file_halts) {
+    const auto& profile = canonical_profile();
+    const std::string source = "sread %lane, LANE_ID\nshli %addr, %lane, 2\nmov %v, 5\nsts [%addr], %v\n"
+                               "umov %u, 1\nusetp.eq.u32 p0, %u, 1\n@p0 bra.uni END\nmov %v, 9\nsts [%addr], %v\nEND:\n";
+    const auto program = nanosm::compile_qtx(source, profile);
+    require(program.instructions.back().opcode == nanosm::Opcode::halt, "no halt was appended");
+    for (const auto& text : {source, std::string("sread %lane, LANE_ID\nshli %addr, %lane, 2\nmov %v, 5\n"
+                                                 "sts [%addr], %v\n")}) {
+        auto launch = launch_warps(1);
+        (void)image_bytes(launch.test_shmem, 256);
+        nanosm::Machine machine(profile, compile(text, profile), std::move(launch));
+        machine.run();
+        require(machine.done(), "a kernel without halt did not finish");
+        require_lanes(shmem_lanes(machine, 0), 5u, "the word stored before the end of the file");
+    }
+}
+
+// A name first written under @p holds no register before that write: what
+// it held there is nothing a kernel may read. With a masked load as the first
+// write of a group, the names used before it may share the group's
+// registers, so the kernel needs no more registers than with the load
+// unmasked. (No `.warps` and a small file: names share from the start.)
+TEST(Registers, masked_first_write_holds_nothing_before) {
+    auto small = canonical_profile();
+    small.rf_rows_per_bank = 2;
+    const auto kernel = [](const std::string& mask) {
+        std::string text = ".reg %g<8>\nsread %lane, LANE_ID\nshli %addr, %lane, 5\nsetp.lt.u32 p0, %lane, 8\n";
+        for (int k = 0; k < 6; ++k) text += "mov %t" + std::to_string(k) + ", " + std::to_string(k + 1) + "\n";
+        text += "add %s, %t0, %t1\n";
+        for (int k = 2; k < 6; ++k) text += "add %s, %s, %t" + std::to_string(k) + "\n";
+        return text + mask + "ldg.v8 %g0, [%addr]\nadd %g0, %g0, %s\nstg.v8 [%addr], %g0\nhalt\n";
+    };
+    const auto plain = nanosm::compile_qtx(kernel(""), small);
+    const auto masked = nanosm::compile_qtx(kernel("@p0 "), small);
+    require_eq(masked.register_count, plain.register_count, "registers with the group's first write masked");
 }

@@ -13,7 +13,7 @@ scheduled assembly, which shows what the compiler decided for every instruction.
 ## The language
 
 A kernel is one `.qtx` file: every warp starts at its first instruction and runs until
-`halt`. You write instructions on named registers; the compiler, qtxc, numbers the
+`halt` or the end of the file. You write instructions on named registers; the compiler, qtxc, numbers the
 registers, makes each instruction wait for what it depends on, and places the memory you
 declare. Limits are the profile's; qtxc refuses what does not fit and names the line. The
 instruction set is `src/isa.hpp`.
@@ -38,7 +38,6 @@ instruction set is `src/isa.hpp`.
         add    %n, %n, %twice
         addi   %n, %n, 1
         stg    [%out], %n
-        halt
 ```
 
 ```python
@@ -96,7 +95,12 @@ A kernel declares what a launch must give it, beside its code:
 
 (`%p0` .. `%p6` are the predicates themselves, so a register cannot have those names.)
 
-- A name exists from its first use and qtxc gives it a number. The instruction decides its
+- A name is defined at its first write, and qtxc gives it a number. Registers do not start
+  at zero: a read that no path from the kernel's start reaches with the name written is an
+  error naming the line, either "never written" (a misspelling, most often: qtxc suggests a
+  near name) or "before anything writes it" (the read comes before the name's only writes).
+  A read that some paths reach unwritten is not refused; what it reads there is undefined.
+  A write under `@p` counts as a write. The instruction decides a name's
   kind: `add` takes vector registers, `uadd` uniform ones. `ur2r %vec, %uni` copies a
   uniform value into every lane; `r2ur %uni, %vec` takes lane 0.
 - One source of a per-lane ALU or FPU instruction may be a uniform register: the second
@@ -151,8 +155,8 @@ and compare rows, the second source (for `fma`, either multiplicand) may be a un
 | floats, per lane | `fadd fsub fmul fmax fmin d, a, b`; `fma d, a, b, c` (a x b + c); `ex2 d, a` (2^a); `rcp d, a`; `cvt.pack.f16x2 d, lo, hi`. `fmax` and `fmin` with one NaN return the other operand. |
 | compare, per lane | `setp.{eq,ne,lt,le,gt,ge}.{u32,s32} p, a, b\|imm`; `setp.{eq,ne,lt,le,gt,ge}.f32 p, a, b` (registers only, on the FPU: its predicate comes later than an integer compare's). A NaN makes every float compare false except `ne`, which it makes true; -0 equals +0. |
 | uniform | `umov d, a\|imm`; `uadd usub ushl ushr uand uor uxor d, a, b`; `uaddi ushli ushri uandi uori uxori d, a, imm`; `usetp.{...}.{u32,s32} p, a, b\|imm` |
-| branch | `bra.uni L`; `@p bra.uni L` (every lane must agree); `halt` |
-| divergence | `ssy L`; `@p bra L`; `sync` (written by hand today: `kernels/diverge.qtx`) |
+| branch | `bra.uni L`; `@p bra.uni L` (every lane must agree); `halt` (the end of the file is one too) |
+| divergence | `ssy L`; `@p bra L`; `sync` (written by hand today: `kernels/diverge.qtx`). `@p bra L` splits the lanes and pushes an entry that only a `sync` pops; in a kernel with no `ssy` it is refused. |
 | shared memory | `lds d, [a + imm]`; `sts [a + imm], s`; `lds.uni d, [u + imm]`; `atom.{add,and,xor,exch}.uni d, [u + imm], u2`; `fence.sh` |
 | global memory | `ldg d, [a + imm]`; `stg [a + imm], s` (a word per lane); `ldg.v8 d0, [a + imm]`; `stg.v8 [a + imm], s0` (a sector of eight words per lane); `ldg.uni d, [u + imm]`. The `imm` of `lds`, `sts`, `ldg`, `stg`, `ldg.v8`, `stg.v8` is signed 19-bit (-262144 .. 262143). |
 | barriers | `mbar.init [u], count`; `mbar.arrive [u]`; `mbar.arrive.expect_tx [u], bytes`; `mbar.try_wait p, [u], parity`; `mbar.test_wait p, [u], parity` |
@@ -176,12 +180,14 @@ Small print that the table leaves out:
   and the tensor core. A per-lane instruction with a uniform source is fine.
 - `.reg %x<8>` names `%x0` .. `%x7` by appending the digit, so `.reg %s0<8>` gives `%s00`
   .. `%s07`; write `.reg %s0_<8>` for `%s0_0`.
-- A write under `@p` keeps the register's old value wanted: the lanes it skips still hold
-  it, so no other name may take that register meanwhile. Any other write replaces the value
+- A write under `@p` keeps the register's old value wanted once the name has been written:
+  the lanes it skips still hold it, so no other name may take that register meanwhile. Before
+  the name's first write there is no old value, and the register is free for other names
+  (the skipped lanes then hold whatever is there). Any other write replaces the value
   in the lanes it writes, also inside an `ssy` .. `sync` arm, where the lanes that are off
   keep theirs untouched; so a register is free again once its name is dead, divergent code
   or not. (qtxc shares a register between names only when the kernel would not fit
-  otherwise.)
+  otherwise; with `.warps`, it tries sharing before refusing the warp count.)
 
 ## Barriers and the engines
 

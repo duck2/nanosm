@@ -1052,11 +1052,6 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
             section.bytes = std::move(read.bytes);
             continue;
         }
-        if (clean.starts_with(".acc") && (clean.size() == 4 || std::isspace(static_cast<unsigned char>(clean[4])))) {
-            throw SimError("line " + std::to_string(line_number) +
-                ": there is no .acc directive: an accumulator is a tmem pointer in a uniform register "
-                "(acc.ld rD, [urT, words per row]; mma.async [urC], [urA, ...], [urB, ...])");
-        }
         if (clean.front() == '.') {
             throw SimError("line " + std::to_string(line_number) + ": unsupported directive '" + clean + "'");
         }
@@ -1326,9 +1321,8 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
         } else if (named_form == Form::atomic) {
             // Uniform shared atomics on signed int32. One word
             // per warp instruction (its address and operand are uniform
-            // registers); its old value comes back to every lane's rD (async,
-            // through a load slot: a depbar like lds.uni). The offset is a
-            // signed 14-bit field.
+            // registers); its old value comes back to every lane's rD (async:
+            // a depbar like lds.uni). The offset is a signed 14-bit field.
             expect_count(args, 3, line_number);
             inst.opcode = *mnemonic_opcode;
             inst.dst = parse_reg(args[0], line_number);
@@ -1512,6 +1506,26 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
         program.instructions.push_back(std::move(inst));
     }
     if (program.instructions.empty()) throw SimError("kernel contains no instructions");
+    // qtx: the end of the file is an implicit halt. When control can run past
+    // the last instruction (it is neither a halt nor a branch without a
+    // predicate, or a branch or an ssy names a label after it), qtxc appends a
+    // halt there. Assembly ends itself.
+    if (!allow_control) {
+        const auto& last = program.instructions.back();
+        bool past_end = last.opcode != Opcode::halt && !(is_branch(last.opcode) && !has_write_mask(last));
+        for (const auto& branch : pending_branches) {
+            const auto target = labels.find(branch.target);
+            past_end = past_end || (target != labels.end() && target->second == program.instructions.size());
+        }
+        if (past_end) {
+            Instruction halt;
+            halt.opcode = Opcode::halt;
+            halt.line = line_number;
+            halt.text = "halt";
+            program.instructions.push_back(std::move(halt));
+            program.named_flags.push_back(0);
+        }
+    }
     // A name read where a vector or a uniform register may go has, by now,
     // the file the rest of the kernel gave it -- or none, which is refused.
     for (auto& pending : pending_sources) {

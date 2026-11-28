@@ -100,6 +100,9 @@ std::string format_object_directive(const MemoryObject& object);
 // program then holds physical registers, as the scheduler expects.
 void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile);
 const char* file_kind_name(bool uniform);
+// Before allocation: the message for the first read that no path from the
+// kernel's start reaches with the name written, or nothing.
+std::optional<std::string> unwritten_read(const AssemblyProgram& program);
 
 // The per-instruction rules (checks.cpp): all of them, and the one-round RF
 // read rule alone (register allocation checks its own numbers with it).

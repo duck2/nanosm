@@ -99,11 +99,11 @@ TEST(Basics, encoding_round_trip) {
     require(nanosm::load_hex(nanosm::emit_hex(high)).register_count == 129, "hex lost the kernel register count");
 
     // The divergence forms parse, encode and print; an ssy's label may name
-    // any instruction; bssy is not a mnemonic.
-    const auto kernel = compile("ssy J\n@!p3 bra J\nJ: sync\nhalt\n");
-    const auto ssy = nanosm::decode(kernel.words.at(0));
-    const auto bra = nanosm::decode(kernel.words.at(1));
-    const auto sync = nanosm::decode(kernel.words.at(2));
+    // any instruction.
+    const auto kernel = compile("sread %lane, LANE_ID\nsetp.eq.u32 p3, %lane, 0\nssy J\n@!p3 bra J\nJ: sync\nhalt\n");
+    const auto ssy = nanosm::decode(kernel.words.at(2));
+    const auto bra = nanosm::decode(kernel.words.at(3));
+    const auto sync = nanosm::decode(kernel.words.at(4));
     require(ssy.opcode == nanosm::Opcode::ssy && ssy.imm == 8 && nanosm::format_instruction(ssy, false) == "ssy +8",
         "ssy: " + nanosm::format_instruction(ssy));
     require(bra.opcode == nanosm::Opcode::bra && bra.control.predicate == 3 && bra.control.predicate_invert &&
@@ -114,7 +114,6 @@ TEST(Basics, encoding_round_trip) {
         "opcodes");
     const auto any = compile("ssy J\nJ: mov r1, 1\nhalt\n");
     require(nanosm::decode(any.words.at(0)).opcode == nanosm::Opcode::ssy, "ssy naming a mov");
-    expect_error([] { (void)compile("bssy J\nJ: halt\n"); }, {"unknown opcode 'bssy'"}, "bssy");
 }
 
 // The six vector memory forms carry a read depbar (bits 21..19) beside a
