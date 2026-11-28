@@ -154,7 +154,8 @@ TEST(Memory, refusals) {
     qtx_refused("umov %a, 8 / (4 - 4)\nhalt\n", "division by zero", "a zero divisor");
     qtx_refused(".equ N, 4\numov %a, N.bytes\nhalt\n", "only a .shmem or .tmem object has properties", "a property of a constant");
     qtx_refused(".equ N, 4\numov %a, N[1]\nhalt\n", "N is not an array", "an element of a constant");
-    qtx_refused("mov %a, 1 << 30\nhalt\n", "does not fit the immediate field", "an expression too large for its field");
+    qtx_refused("mov %b, 0\naddi %a, %b, 1 << 30\nhalt\n", "does not fit the immediate field",
+        "an expression too large for its field");
     // ld.param: a parameter of the right type, and nothing else.
     qtx_refused(".param u32 N\nld.param.f32 %x, [N]\nhalt\n", "N is a .param u32 (read it with ld.param.u32",
         "ld.param.f32 of a u32");

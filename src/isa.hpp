@@ -465,12 +465,13 @@ struct Instruction {
     bool src1_uniform = false;
     int32_t imm = 0;
     uint32_t line = 0;
-    std::string text;
+    std::string text;   // as the assembly prints it
+    std::string source; // qtx: the line as its author wrote it (no mask), which messages quote
 };
 
 // An instruction as the machine holds it: the fields of the decoded word, a
 // fixed bundle of bits. (Instruction above is the toolchain's: it adds the
-// source line and text, which no register carries.) It converts to and from
+// source line and texts, which no register carries.) It converts to and from
 // an Instruction, so the helpers that take one take this too.
 struct DecodedInstruction {
     Opcode opcode{};

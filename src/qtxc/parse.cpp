@@ -124,15 +124,16 @@ thread_local Names* names = nullptr;
 const char* file_name(bool uniform) { return uniform ? "uniform" : "vector"; }
 
 // Names beginning qtxc_ are the compiler's own: the uniform register an
-// ld.param reads through (%qtxc_param) and the copies it inserts
-// (%qtxc_copyN, registers.cpp). A writer who used one would share a register
-// with the compiler and see its value change, so the name is refused where
-// the writer writes it.
+// ld.param reads through (%qtxc_param), the copies it inserts (%qtxc_copyN,
+// registers.cpp) and the uniform register it loads a constant into
+// (%qtxc_const). A writer who used one would share a register with the
+// compiler and see its value change, so the name is refused where the writer
+// writes it.
 bool reserved_name(const std::string& name) { return name.rfind("qtxc_", 0) == 0; }
 void refuse_reserved(const std::string& name, const std::string& where) {
     if (!reserved_name(name) || (names != nullptr && names->own)) return;
     throw SimError(where + "%" + name + ": names beginning %qtxc_ are qtxc's own (the register an ld.param reads "
-        "through, the copies it inserts); choose another name");
+        "through, the copies and constants it inserts); choose another name");
 }
 
 uint8_t named_register(const std::string& text, bool uniform, uint32_t line) {
@@ -246,11 +247,79 @@ uint8_t parse_ureg(const std::string& text, uint32_t line, const DeviceProfile& 
 // name read in a slot where a uniform register may go (`either`) and not met
 // before waits for the end of the kernel (kind -1, place_pending_sources); a
 // name met first in any other source slot is a vector register, as everywhere.
+// A constant in such a slot (qtx) is a Source too: the uniform register qtxc
+// loads it into (parse_program's scratch_constant), `text` the constant as
+// written and `operand` the register's name, which the instruction's text reads
+// (a register's text is its own).
 struct Source {
     std::string text;
     int kind = 0; // 0 vector register, 1 uniform register, -1 not decided yet
     uint8_t place = 0;
+    bool constant = false;
+    std::string operand;
 };
+
+const std::string& operand_text(const Source& source) { return source.constant ? source.operand : source.text; }
+
+// The per-lane instructions whose two sources may be written either way round:
+// the machine's result is the same bits (src/machine/arith.cpp; of fmul, fmax and
+// fmin NaN inputs included; fadd's NaN is the host's sum as it comes, so fadd is
+// not here). fma's multiplicands are swapped by place_sources too.
+bool sources_commute(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::add: case Opcode::and_: case Opcode::or_: case Opcode::xor_:
+    case Opcode::fmul: case Opcode::fmax: case Opcode::fmin:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// qtx: the immediate form an integer instruction written with a constant
+// second source becomes (sub and usub: addi and uaddi of the negated constant).
+std::optional<Opcode> immediate_form(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::add: case Opcode::sub: return Opcode::addi;
+    case Opcode::and_: return Opcode::andi;
+    case Opcode::or_: return Opcode::ori;
+    case Opcode::xor_: return Opcode::xori;
+    case Opcode::shl: return Opcode::shli;
+    case Opcode::shr: return Opcode::shri;
+    case Opcode::uadd: case Opcode::usub: return Opcode::uaddi;
+    case Opcode::uand: return Opcode::uandi;
+    case Opcode::uor: return Opcode::uori;
+    case Opcode::uxor: return Opcode::uxori;
+    case Opcode::ushl: return Opcode::ushli;
+    case Opcode::ushr: return Opcode::ushri;
+    default: return std::nullopt;
+    }
+}
+
+// The uniform instructions whose sources may be written either way round.
+bool uniform_sources_commute(Opcode opcode) {
+    return opcode == Opcode::uadd || opcode == Opcode::uand || opcode == Opcode::uor || opcode == Opcode::uxor;
+}
+
+// The per-lane instructions whose sources are floats, so a constant there is a
+// float literal: the FPU's, except mul24.
+bool takes_floats(Opcode opcode) { return is_fpu_operation(opcode) && opcode != Opcode::mul24; }
+
+// The refusal of a constant where the instruction cannot take it: as the
+// first source of one whose sources do not commute, or beside another constant.
+SimError constant_refusal(const Instruction& inst, const std::string& first, const std::string& second) {
+    const auto name = opcode_name(inst.opcode);
+    const auto where = "line " + std::to_string(inst.line) + ": '" + inst.source + "' reads ";
+    const std::string advice = opcode_info(inst.opcode).unit == IssueUnit::uniform
+        ? "; umov puts a constant in a uniform register for every other place"
+        : "; mov puts a constant in a vector register for every other place";
+    if (!second.empty()) {
+        return SimError(where + "two constants, " + first + " and " + second + "; " + name +
+            " takes one constant, beside a register" + advice);
+    }
+    return SimError(where + "the constant " + first + " as its first source; " + name +
+        " takes a constant only as its second source (" + name + (is_setp(inst.opcode) ? " p, x, " : " d, x, ") +
+        first + ")" + advice);
+}
 
 Source read_source(const std::string& text, bool either, uint32_t line, const DeviceProfile& profile) {
     Source source;
@@ -289,40 +358,58 @@ Source read_source(const std::string& text, bool either, uint32_t line, const De
 }
 
 // The sources of an instruction that takes a uniform source, all decided, into
-// its fields: at most one uniform register, as the second source -- of fma
-// either multiplicand, moved into that slot (a x b commutes; the text follows
-// so the assembly reads as the machine does). A uniform first source, a
-// uniform addend and two uniform sources are refused. `args` are the
-// operands as written, the destination first.
+// its fields: at most one uniform register, as the second source. A uniform
+// register (or a constant's) written first moves into that slot where the
+// sources commute: fma's multiplicands (a x b) and, in qtx, sources_commute's. The text
+// follows so the assembly reads as the machine does. A uniform first source of
+// any other instruction, a uniform addend and two uniform sources are refused.
+// `args` are the operands as written, the destination first.
 void place_sources(Instruction& inst, const std::vector<Source>& sources, const std::vector<std::string>& args) {
-    const auto where = "line " + std::to_string(inst.line) + ": '" + inst.text + "' reads ";
+    const auto where = "line " + std::to_string(inst.line) + ": '" + inst.source + "' reads ";
     const auto name = opcode_name(inst.opcode);
     const auto form = name + (is_setp(inst.opcode) ? " p, x, U" : " d, x, U");
     const bool fma = inst.opcode == Opcode::fma;
-    std::vector<std::string> uniform;
+    std::vector<const Source*> uniform;
     for (std::size_t i = 0; i < (fma ? 2u : sources.size()); ++i) {
-        if (sources[i].kind == 1) uniform.push_back(sources[i].text);
+        if (sources[i].kind == 1) uniform.push_back(&sources[i]);
     }
     const std::string copy = "; ur2r copies a uniform register into a vector register for every other place";
     if (fma && sources[2].kind == 1) {
+        if (sources[2].constant) {
+            throw SimError(where + "the constant " + sources[2].text + " as its addend; fma takes a constant only as "
+                "a multiplicand (fma d, a, " + sources[2].text + ", c or fma d, " + sources[2].text + ", b, c); mov "
+                "puts a constant in a vector register for every other place");
+        }
         throw SimError(where + "the uniform register " + sources[2].text + " as its addend; fma takes a uniform "
             "register only as a multiplicand (fma d, a, U, c or fma d, U, b, c)" + copy);
     }
     if (uniform.size() > 1) {
-        throw SimError(where + "two uniform registers, " + uniform[0] + " and " + uniform[1] + "; a per-lane "
-            "instruction takes one, as its second source (" + (fma ? std::string("fma: a multiplicand") : form) + ")" +
-            copy);
+        if (uniform[0]->constant && uniform[1]->constant) throw constant_refusal(inst, uniform[0]->text, uniform[1]->text);
+        if (uniform[0]->constant || uniform[1]->constant) {
+            const auto& constant = uniform[0]->constant ? *uniform[0] : *uniform[1];
+            const auto& other = uniform[0]->constant ? *uniform[1] : *uniform[0];
+            throw SimError(where + "the uniform register " + other.text + " and the constant " + constant.text +
+                "; a per-lane instruction takes one of them, as its second source (" +
+                (fma ? std::string("fma: a multiplicand") : form) + ")" + copy);
+        }
+        throw SimError(where + "two uniform registers, " + uniform[0]->text + " and " + uniform[1]->text + "; a "
+            "per-lane instruction takes one, as its second source (" + (fma ? std::string("fma: a multiplicand") : form) +
+            ")" + copy);
     }
-    if (!fma && sources[0].kind == 1) {
+    const bool commutes = fma || (names != nullptr && sources_commute(inst.opcode)); // assembly swaps only fma's
+    if (!commutes && sources[0].kind == 1) {
+        if (sources[0].constant) throw constant_refusal(inst, sources[0].text, "");
         throw SimError(where + "the uniform register " + sources[0].text + " as its first source; " + name +
             " takes a uniform register only as its second source (" + form +
             (inst.opcode == Opcode::fsub || inst.opcode == Opcode::sub ? ": x minus U" : "") + ")" + copy);
     }
     std::size_t a = 0;
     std::size_t b = 1;
-    if (fma && sources[0].kind == 1) {
-        std::swap(a, b);
-        inst.text = "fma " + args[0] + ", " + args[2] + ", " + args[1] + ", " + args[3];
+    if (commutes && sources[0].kind == 1) std::swap(a, b);
+    const bool constant = std::any_of(sources.begin(), sources.end(), [](const Source& s) { return s.constant; });
+    if (a != 0 || constant) {
+        inst.text = name + " " + args[0] + ", " + operand_text(sources[a]) + ", " + operand_text(sources[b]) +
+            (fma ? ", " + operand_text(sources[2]) : std::string());
     }
     inst.src0 = sources[a].place;
     inst.src1 = sources[b].place;
@@ -445,6 +532,10 @@ Opcode parse_setp_opcode(const std::string& written, bool uniform, bool immediat
     }
     const auto untyped = family + "." + parts[1];
     if (!uniform && parts.size() == 3 && parts[2] == "f32") {
+        if (immediate && names != nullptr) {
+            throw SimError(where + "'" + written + "' compares two registers, or a register and a float written "
+                "with a point (1.0)");
+        }
         if (immediate) {
             throw SimError(where + "'" + written + "' compares two registers: umov the float constant into a "
                 "uniform register and compare against that");
@@ -489,10 +580,27 @@ int32_t parse_value(
     return static_cast<int32_t>(*value);
 }
 
+// A float literal: digits with a point or an exponent, or inf / nan, with an
+// optional sign, and not the name of a constant. (Hex floats and suffixes are
+// not accepted.) A plain integer is an expression.
+bool is_float_literal(const std::string& text, const std::unordered_map<std::string, int32_t>& constants) {
+    static const std::regex float_literal(
+        R"(^[+-]?(([0-9]+\.[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+|inf|nan)$)");
+    return std::regex_match(text, float_literal) && !constants.contains(text);
+}
+
+// qtx: an operand that is an integer constant expression (not a %register),
+// its value; nullopt for anything else.
+std::optional<int64_t> integer_constant(const std::string& text, const std::unordered_map<std::string, int32_t>& constants) {
+    if (names == nullptr || text.empty() || text.front() == '%') return std::nullopt;
+    std::string problem;
+    return evaluate_expression(text, constants, problem);
+}
+
 // umov's immediate: any 32-bit word (src/isa.hpp, the umovi payload). A name;
-// an integer, decimal or 0x, from -2^31 to 2^32 - 1; or a float, written with
-// a point or an exponent, or inf, -inf, nan: its IEEE bits. The result is the
-// 32 bits (Instruction::imm holds them as written).
+// an integer, decimal or 0x, from -2^31 to 2^32 - 1; or a float literal
+// (is_float_literal): its IEEE bits. The result is the 32 bits
+// (Instruction::imm holds them as written).
 int32_t parse_word(
     const std::string& text,
     const std::unordered_map<std::string, int32_t>& constants,
@@ -503,12 +611,7 @@ int32_t parse_word(
             (why.empty() ? std::string() : ": " + why));
     };
     if (text.empty()) throw bad("");
-    // A float literal: digits with a point or an exponent, or inf / nan, with
-    // an optional sign. (Hex floats and suffixes are not accepted.) A plain
-    // integer is an expression, below.
-    static const std::regex float_literal(
-        R"(^[+-]?(([0-9]+\.[0-9]*|\.[0-9]+)([eE][+-]?[0-9]+)?|[0-9]+[eE][+-]?[0-9]+|inf|nan)$)");
-    if (std::regex_match(text, float_literal) && !constants.contains(text)) {
+    if (is_float_literal(text, constants)) {
         char* end = nullptr;
         const float value = std::strtof(text.c_str(), &end);
         if (end != text.c_str() + text.size()) throw bad("");
@@ -521,6 +624,47 @@ int32_t parse_word(
     if (!value.has_value()) throw bad(problem);
     if (*value < -(int64_t{1} << 31) || *value > (int64_t{1} << 32) - 1) throw bad("the value is out of range");
     return static_cast<int32_t>(static_cast<uint32_t>(static_cast<uint64_t>(*value)));
+}
+
+bool is_shift(Opcode opcode) {
+    switch (opcode) {
+    case Opcode::shl: case Opcode::shr: case Opcode::shli: case Opcode::shri:
+    case Opcode::ushl: case Opcode::ushr: case Opcode::ushli: case Opcode::ushri:
+        return true;
+    default:
+        return false;
+    }
+}
+
+// qtx: a constant shift count is 0..31 (a count in a register uses its low
+// five bits; the immediate shifter takes no other).
+void check_shift_count(const Instruction& inst, int64_t count, const std::string& text) {
+    if (count >= 0 && count <= 31) return;
+    throw SimError("line " + std::to_string(inst.line) + ": '" + inst.source + "' shifts by " + text +
+        ", and a constant shift count is 0 .. 31");
+}
+
+// qtx: an integer constant written as the second source of add, sub, and, or,
+// xor, shl, shr or a uniform twin, read as mov reads one (a 32-bit word,
+// signed): the value the immediate field holds (of sub and usub the word's
+// negative), or nullopt when the field cannot hold it and the constant goes
+// through a uniform register. A shift count is checked, and never goes that way.
+std::optional<int32_t> immediate_field(
+    const Instruction& inst, const std::string& text, const std::unordered_map<std::string, int32_t>& constants) {
+    const int64_t word = parse_word(text, constants, inst.line);
+    if (is_shift(inst.opcode)) {
+        check_shift_count(inst, word, text);
+        return static_cast<int32_t>(word);
+    }
+    const int64_t field = inst.opcode == Opcode::sub || inst.opcode == Opcode::usub ? -word : word;
+    if (field < encoding::immediate_min || field > encoding::immediate_max) return std::nullopt;
+    return static_cast<int32_t>(field);
+}
+
+// The immediate's text: the constant as written when that is the value, else the number.
+std::string immediate_text(
+    const std::string& text, int32_t field, const std::unordered_map<std::string, int32_t>& constants) {
+    return integer_constant(text, constants) == int64_t{field} ? text : std::to_string(field);
 }
 
 struct Address {
@@ -715,11 +859,39 @@ Control parse_control(const std::string& text, uint32_t line) {
     return control;
 }
 
+// qtx's comments besides `;`: `//` to the end of the line and `/* ... */`,
+// blanked out of the text (a newline inside one stays, so every line keeps its
+// number). Inside a `;` comment neither one opens anything.
+std::string without_slash_comments(std::string_view source) {
+    std::string text(source);
+    uint32_t line = 1;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\n') {
+            ++line;
+        } else if (text[i] == ';') {
+            while (i + 1 < text.size() && text[i + 1] != '\n') ++i;
+        } else if (text.compare(i, 2, "//") == 0) {
+            while (i < text.size() && text[i] != '\n') text[i++] = ' ';
+            --i;
+        } else if (text.compare(i, 2, "/*") == 0) {
+            const auto end = text.find("*/", i + 2);
+            if (end == std::string::npos) throw SimError("line " + std::to_string(line) + ": a /* comment has no */");
+            for (; i < end + 2; ++i) {
+                if (text[i] == '\n') ++line;
+                else text[i] = ' ';
+            }
+            --i;
+        }
+    }
+    return text;
+}
+
 } // namespace
 
 namespace qtxc_internal {
 
-AssemblyProgram parse_program(std::string_view source, bool allow_control, const DeviceProfile& profile) {
+AssemblyProgram parse_program(std::string_view written, bool allow_control, const DeviceProfile& profile) {
+    const std::string source = allow_control ? std::string(written) : without_slash_comments(written);
     AssemblyProgram program;
     std::unordered_map<std::string, int32_t> constants;
     std::unordered_map<std::string, std::size_t> labels;
@@ -758,6 +930,34 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
         explicit NamesScope(Names* table) { names = table; }
         ~NamesScope() { names = nullptr; }
     } names_scope(allow_control ? nullptr : &name_table);
+    // qtx: a constant the instruction being read takes from a uniform register
+    // (docs/qtx.md "Small print"): a umov of it into %qtxc_const immediately
+    // before the instruction, which the assembly marks with a note. Every
+    // such pair of instructions is one site of that name, and each site gets
+    // a uniform register of its own choosing (registers.cpp), so the name
+    // stands for no one register.
+    const auto scratch_constant = [&](const std::string& text, uint32_t line) {
+        Instruction load;
+        load.line = line;
+        load.opcode = Opcode::umovi;
+        load.imm = parse_word(text, constants, line);
+        Source loaded;
+        loaded.text = text;
+        loaded.kind = 1;
+        loaded.constant = true;
+        loaded.operand = "%qtxc_const";
+        name_table.own = true;
+        loaded.place = parse_ureg(loaded.operand, line, profile);
+        name_table.own = false;
+        load.dst = loaded.place;
+        load.text = "umov " + loaded.operand + ", " + text;
+        load.source = name_table.text; // the line being read
+        program.notes.resize(program.instructions.size());
+        program.notes.push_back("qtxc: the constant line " + std::to_string(line) + " reads, in a uniform register");
+        program.named_flags.push_back(0);
+        program.instructions.push_back(std::move(load));
+        return loaded;
+    };
     // `.reg %a<8>` / `.ureg %c<2>` (qtx): N neighbouring registers, %a0 ..
     // %a7. Read before the first line, like the sections, so a group may be
     // declared anywhere in the file.
@@ -1085,6 +1285,7 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
         std::string names_text = tail; // what the launch-flag scan below reads
         inst.line = line_number;
         inst.text = clean;
+        inst.source = clean;
         name_table.text = clean;
         inst.control = parse_control(control_text, line_number);
         if (prefix_predicate.has_value()) {
@@ -1143,14 +1344,39 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
             expect_count(args, 3, line_number);
             inst.opcode = *mnemonic_opcode;
             inst.dst = parse_ureg(args[0], line_number, profile);
-            inst.src0 = parse_ureg(args[1], line_number, profile);
-            inst.src1 = parse_ureg(args[2], line_number, profile);
+            // qtx: a constant may be the second source (of uadd, uand, uor and
+            // uxor either): the instruction's immediate form when it fits the
+            // field (a shift count must: 0..31), else the constant in a uniform
+            // register of qtxc's.
+            auto first = args[1];
+            auto second = args[2];
+            if (integer_constant(first, constants).has_value() && immediate_form(inst.opcode).has_value()) {
+                if (integer_constant(second, constants).has_value()) throw constant_refusal(inst, first, second);
+                if (!uniform_sources_commute(inst.opcode)) throw constant_refusal(inst, first, "");
+                std::swap(first, second);
+            }
+            const bool constant_second = integer_constant(second, constants).has_value();
+            const auto field = constant_second ? immediate_field(inst, second, constants) : std::nullopt;
+            inst.src0 = parse_ureg(first, line_number, profile);
+            if (!constant_second) {
+                inst.src1 = parse_ureg(second, line_number, profile);
+            } else if (field.has_value()) {
+                inst.opcode = *immediate_form(inst.opcode);
+                inst.imm = *field;
+                inst.text = opcode_name(inst.opcode) + " " + args[0] + ", " + first + ", " +
+                    immediate_text(second, *field, constants);
+            } else {
+                const auto constant = scratch_constant(second, line_number);
+                inst.src1 = constant.place;
+                inst.text = opcode_name(inst.opcode) + " " + args[0] + ", " + first + ", " + constant.operand;
+            }
         } else if (named_form == Form::uniform_binary_imm) {
             expect_count(args, 3, line_number);
             inst.opcode = *mnemonic_opcode;
             inst.dst = parse_ureg(args[0], line_number, profile);
             inst.src0 = parse_ureg(args[1], line_number, profile);
             inst.imm = parse_value(args[2], constants, line_number);
+            if (names != nullptr && is_shift(inst.opcode)) check_shift_count(inst, inst.imm, args[2]);
         } else if (op == "r2ur") {
             // Lane 0 of a vector register into a uniform register.
             expect_count(args, 2, line_number);
@@ -1168,29 +1394,80 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
             // the reader: it is addi rD, rS, 0, and disassembles as that.
             expect_count(args, 2, line_number);
             inst.dst = parse_reg(args[0], line_number);
+            // qtx: any 32-bit constant, a float literal included. One whose
+            // bits fit the immediate is mov; any other is loaded into a
+            // uniform register of qtxc's and copied into every lane by ur2r
+            // (the mask, if any, stays on the ur2r).
+            const auto value = integer_constant(args[1], constants);
+            const bool fits = value.has_value() && *value >= encoding::immediate_min && *value <= encoding::immediate_max;
             if (is_register(args[1])) {
                 inst.opcode = Opcode::addi;
                 inst.src0 = parse_reg(args[1], line_number);
                 inst.imm = 0;
-            } else {
+            } else if (names == nullptr || fits) {
                 inst.opcode = Opcode::mov;
                 inst.imm = parse_value(args[1], constants, line_number);
+            } else if (const auto bits = parse_word(args[1], constants, line_number);
+                       bits >= encoding::immediate_min && bits <= encoding::immediate_max) {
+                inst.opcode = Opcode::mov;
+                inst.imm = bits;
+                inst.text = "mov " + args[0] + ", " + std::to_string(bits);
+            } else {
+                const auto constant = scratch_constant(args[1], line_number);
+                inst.opcode = Opcode::ur2r;
+                inst.src0 = constant.place;
+                inst.text = "ur2r " + args[0] + ", " + constant.operand;
             }
         } else if (named_form == Form::vector_binary) {
             expect_count(args, 3, line_number);
             inst.opcode = *mnemonic_opcode;
             inst.dst = parse_reg(args[0], line_number);
-            with_uniform_source(inst, {read_source(args[1], false, line_number, profile),
-                read_source(args[2], true, line_number, profile)}, args);
+            // qtx: a constant may be the second source (of an instruction whose
+            // sources commute, either): an integer one of add, sub, and, or,
+            // xor, shl, shr takes the immediate form when it fits the field (a
+            // shift count must: 0..31); a float literal of a float instruction,
+            // and any other integer, is loaded into a uniform register of qtxc's.
+            const auto immediate = immediate_form(inst.opcode);
+            const auto is_constant = [&](const std::string& text) {
+                return names != nullptr && (takes_floats(inst.opcode) ? is_float_literal(text, constants)
+                    : immediate.has_value() && integer_constant(text, constants).has_value());
+            };
+            auto first = args[1];
+            auto second = args[2];
+            if (is_constant(first)) {
+                if (is_constant(second)) throw constant_refusal(inst, first, second);
+                if (!sources_commute(inst.opcode)) throw constant_refusal(inst, first, "");
+                std::swap(first, second);
+            }
+            const auto field = immediate.has_value() && is_constant(second) ? immediate_field(inst, second, constants)
+                                                                             : std::nullopt;
+            if (field.has_value()) {
+                inst.opcode = *immediate;
+                inst.src0 = parse_reg(first, line_number);
+                inst.imm = *field;
+                inst.text = opcode_name(inst.opcode) + " " + args[0] + ", " + first + ", " +
+                    immediate_text(second, *field, constants);
+            } else if (is_constant(second)) {
+                auto read = read_source(first, false, line_number, profile);
+                with_uniform_source(inst, {std::move(read), scratch_constant(second, line_number)}, args);
+            } else {
+                // Where the sources commute the first may be uniform too
+                // (place_sources swaps it), as fma's multiplicands may.
+                with_uniform_source(inst, {read_source(first, sources_commute(inst.opcode), line_number, profile),
+                    read_source(second, true, line_number, profile)}, args);
+            }
         } else if (op == "fma") {
             // fma d, a, b, c (a x b + c): a uniform multiplicand may be
-            // written as a or as b; it goes in the b slot (place_sources).
+            // written as a or as b; it goes in the b slot (place_sources). So
+            // may a float literal (qtx), loaded into a uniform register of qtxc's.
             expect_count(args, 4, line_number);
             inst.opcode = Opcode::fma;
             inst.dst = parse_reg(args[0], line_number);
-            with_uniform_source(inst, {read_source(args[1], true, line_number, profile),
-                read_source(args[2], true, line_number, profile), read_source(args[3], false, line_number, profile)},
-                args);
+            const auto operand = [&](const std::string& text, bool either) {
+                return names != nullptr && is_float_literal(text, constants) ? scratch_constant(text, line_number)
+                                                                             : read_source(text, either, line_number, profile);
+            };
+            with_uniform_source(inst, {operand(args[1], true), operand(args[2], true), operand(args[3], false)}, args);
         } else if (named_form == Form::vector_unary) {
             expect_count(args, 2, line_number);
             inst.opcode = *mnemonic_opcode;
@@ -1203,13 +1480,22 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
                 throw SimError("line " + std::to_string(line_number) + ": setp destination must be p0..p6");
             }
             inst.dst = predicate;
-            const bool immediate = !is_register(args[2]) && !is_uniform_register(args[2]);
+            // qtx: a float compare's second source may be a float literal,
+            // loaded into a uniform register of qtxc's.
+            const auto literal = [&](const std::string& text) {
+                return names != nullptr && op.ends_with(".f32") && is_float_literal(text, constants);
+            };
+            const bool immediate = !literal(args[2]) && !is_register(args[2]) && !is_uniform_register(args[2]);
             inst.opcode = parse_setp_opcode(op, false, immediate, line_number);
             // The text names the opcode: eq / ne written .s32 reads .u32.
             inst.text = opcode_name(inst.opcode) + clean.substr(op.size());
+            if (literal(args[1])) throw constant_refusal(inst, args[1], literal(args[2]) ? args[2] : "");
             if (immediate) {
                 inst.src0 = parse_reg(args[1], line_number);
                 inst.imm = parse_value(args[2], constants, line_number);
+            } else if (literal(args[2])) {
+                auto read = read_source(args[1], false, line_number, profile);
+                with_uniform_source(inst, {std::move(read), scratch_constant(args[2], line_number)}, args);
             } else {
                 with_uniform_source(inst, {read_source(args[1], false, line_number, profile),
                     read_source(args[2], true, line_number, profile)}, args);
@@ -1235,6 +1521,7 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
             inst.dst = parse_reg(args[0], line_number);
             inst.src0 = parse_reg(args[1], line_number);
             inst.imm = parse_value(args[2], constants, line_number);
+            if (names != nullptr && is_shift(inst.opcode)) check_shift_count(inst, inst.imm, args[2]);
         } else if (op == "ld.param.u32" || op == "ld.param.f32") {
             // ld.param.u32 %x, [NAME] (qtx; docs/qtx.md "Launch"): a parameter's
             // value into every lane of a vector register. It is written for
@@ -1281,6 +1568,7 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
             name_table.own = false;
             address.imm = static_cast<int32_t>(param->address);
             address.text = "umov %qtxc_param, " + param->name;
+            address.source = clean;
             program.named_flags.push_back(0);
             program.instructions.push_back(std::move(address));
             inst.opcode = Opcode::lds_uni;
@@ -1496,6 +1784,27 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
         } else if (op == "halt") {
             expect_count(args, 0, line_number);
             inst.opcode = Opcode::halt;
+        } else if (names != nullptr && op == "not") {
+            // qtx: written for the reader, xori d, a, -1.
+            expect_count(args, 2, line_number);
+            inst.opcode = Opcode::xori;
+            inst.dst = parse_reg(args[0], line_number);
+            inst.src0 = parse_reg(args[1], line_number);
+            inst.imm = -1;
+            inst.text = "xori " + args[0] + ", " + args[1] + ", -1";
+        } else if (names != nullptr && (op == "fneg" || op == "fabs")) {
+            // qtx: written for the reader, the sign bit flipped (xor with
+            // 0x80000000) or cleared (and with 0x7fffffff), the constant in a
+            // uniform register of qtxc's. A NaN's sign changes too.
+            expect_count(args, 2, line_number);
+            const bool negate = op == "fneg";
+            inst.opcode = negate ? Opcode::xor_ : Opcode::and_;
+            inst.dst = parse_reg(args[0], line_number);
+            inst.src0 = parse_reg(args[1], line_number);
+            const auto constant = scratch_constant(negate ? "0x80000000" : "0x7fffffff", line_number);
+            inst.src1 = constant.place;
+            inst.src1_uniform = true;
+            inst.text = opcode_name(inst.opcode) + " " + args[0] + ", " + args[1] + ", " + constant.operand;
         } else {
             throw SimError("line " + std::to_string(line_number) + ": unknown opcode '" + op + "'");
         }
@@ -1522,6 +1831,7 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
             halt.opcode = Opcode::halt;
             halt.line = line_number;
             halt.text = "halt";
+            halt.source = "halt";
             program.instructions.push_back(std::move(halt));
             program.named_flags.push_back(0);
         }
@@ -1536,7 +1846,7 @@ AssemblyProgram parse_program(std::string_view source, bool allow_control, const
             const auto found = name_table.index.find(name);
             const auto where = "line " + std::to_string(inst.line) + ": ";
             if (found == name_table.index.end()) {
-                throw SimError(where + "'" + inst.text + "' reads " + source.text + " where a vector or a uniform "
+                throw SimError(where + "'" + inst.source + "' reads " + source.text + " where a vector or a uniform "
                     "register may go, and nothing else in the kernel says which it is: a write to it or a use where "
                     "only one of them can go decides (umov makes a uniform register, mov a vector register)");
             }

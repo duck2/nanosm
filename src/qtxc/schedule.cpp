@@ -250,7 +250,7 @@ void refuse_split_without_ssy(const AssemblyProgram& program, const DeviceProfil
         const auto name = predicate < 7 ? "p" + std::to_string(predicate)
             : "%" + program.predicate_names.at(predicate - 8u).name;
         throw SimError("line " + std::to_string(inst.line) + ": '@" + (inst.control.predicate_invert ? "!" : "") +
-            name + " " + inst.text + "' splits the warp's lanes and the kernel has no ssy; a per-lane branch needs "
+            name + " " + inst.source + "' splits the warp's lanes and the kernel has no ssy; a per-lane branch needs "
             "an ssy / sync pair around it (kernels/diverge.qtx), or bra.uni if every lane agrees");
     }
 }

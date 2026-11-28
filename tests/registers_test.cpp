@@ -1,8 +1,9 @@
 // qtx's registers (src/qtxc/registers.cpp, docs/qtx.md "Registers"): a register
 // is a name, qtxc picks its number. Smoke tests: names compute, the
 // refusals read well, groups are neighbours, the bank rule is qtxc's (a copy
-// and a warning where it cannot fit), and names share a number only when
-// they never hold a value at the same time.
+// and a warning where it cannot fit), names share a number only when they
+// never hold a value at the same time, and a constant may go where a register
+// does.
 #include "test_support.hpp"
 
 using namespace nanosm_test;
@@ -594,4 +595,246 @@ TEST(Registers, masked_first_write_holds_nothing_before) {
     const auto plain = nanosm::compile_qtx(kernel(""), small);
     const auto masked = nanosm::compile_qtx(kernel("@p0 "), small);
     require_eq(masked.register_count, plain.register_count, "registers with the group's first write masked");
+}
+
+// Constants where a register goes (docs/qtx.md "Small print"): an integer
+// becomes the immediate form, either way round where the sources commute; a
+// float literal, or an integer the field does not hold, is loaded into a
+// uniform register of qtxc's by a umov just before (marked by a note, no
+// warning); not, fneg and fabs are bit operations; `//` and `/* */` are
+// comments. Every result is checked lane by lane, and the integer spellings
+// compile to the words of the same kernel written in the explicit forms.
+TEST(Registers, constant_operands) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+        sread %x, LANE_ID           // the lane
+        shl   %t, %x, 19            /* the lane in the
+                                       top fraction bits */
+        or    %fx, 0x3F800000, %t   ; 1 + lane / 16
+        fneg  %nx, %fx
+        fadd  %s, %nx, 1.5          // 0.5 - lane / 16
+        fmax  %y, %s, 0.0
+        fmul  %p, -0.5, %fx
+        fmin  %q, 1.25, %fx
+        fsub  %r, %fx, 1.0
+        fabs  %ab, %s
+        fma   %z, 2.0, %fx, %r
+        setp.lt.f32 p1, %fx, 1.5
+        mov   %one, 1.5
+        mov   %zero, 0.0
+        mov   %wide, 0x12345678
+        add   %a, %x, 5
+        add   %b, 5, %x
+        sub   %c, %x, 5
+        and   %d, 6, %x
+        xor   %e, %x, 0x55
+        shr   %h, %x, 1
+        add   %w, %x, 0x12345678
+        sub   %w2, %x, 0x12345678
+        umov  %u, 100
+        add   %v, %u, %x
+        and   %v2, %u, %x
+        not   %n, %x
+        uadd  %ua, %u, 0x40000000
+        usub  %ub, %u, 3
+        uor   %uc, 0xF0, %u
+        ur2r  %va, %ua
+        ur2r  %vb, %ub
+        ur2r  %vc, %uc
+        mov   %sel, 0
+@p1     mov   %sel, 1
+    )";
+    const auto program = nanosm::compile_qtx(source, profile);
+    require(program.warnings.empty() && program.copies == 0, "a constant made a warning or a copy");
+    const auto text = nanosm::emit_asm(program);
+    require(text.find("; qtxc: the constant line 6 reads, in a uniform register") != std::string::npos,
+        "the inserted umov carries no note:\n" + text);
+    const auto kernel = compile(source, profile);
+    nanosm::Machine machine(profile, kernel, launch_warps(1));
+    machine.run();
+    require(machine.done(), "the kernel did not finish");
+    const auto f = [](float value) { return nanosm::float_bits(value); };
+    const auto x = [](uint32_t lane) { return 1.0f + static_cast<float>(lane) / 16.0f; };
+    const std::vector<std::pair<std::string, std::function<uint32_t(uint32_t)>>> expected = {
+        {"fx", [&](uint32_t l) { return f(x(l)); }},
+        {"nx", [&](uint32_t l) { return f(-x(l)); }},
+        {"s", [&](uint32_t l) { return f(1.5f - x(l)); }},
+        {"y", [&](uint32_t l) { return f(std::max(1.5f - x(l), 0.0f)); }},
+        {"p", [&](uint32_t l) { return f(-0.5f * x(l)); }},
+        {"q", [&](uint32_t l) { return f(std::min(1.25f, x(l))); }},
+        {"r", [&](uint32_t l) { return f(x(l) - 1.0f); }},
+        {"ab", [&](uint32_t l) { return f(std::fabs(1.5f - x(l))); }},
+        {"z", [&](uint32_t l) { return f(2.0f * x(l) + (x(l) - 1.0f)); }},
+        {"one", [&](uint32_t) { return f(1.5f); }},
+        {"zero", [](uint32_t) { return 0u; }},
+        {"wide", [](uint32_t) { return 0x12345678u; }},
+        {"a", [](uint32_t l) { return l + 5; }},
+        {"b", [](uint32_t l) { return l + 5; }},
+        {"c", [](uint32_t l) { return l - 5; }},
+        {"d", [](uint32_t l) { return l & 6; }},
+        {"e", [](uint32_t l) { return l ^ 0x55; }},
+        {"h", [](uint32_t l) { return l >> 1; }},
+        {"w", [](uint32_t l) { return l + 0x12345678u; }},
+        {"w2", [](uint32_t l) { return l - 0x12345678u; }},
+        {"v", [](uint32_t l) { return l + 100; }},
+        {"v2", [](uint32_t l) { return l & 100; }},
+        {"n", [](uint32_t l) { return ~l; }},
+        {"va", [](uint32_t) { return 100u + 0x40000000u; }},
+        {"vb", [](uint32_t) { return 97u; }},
+        {"vc", [](uint32_t) { return 100u | 0xF0u; }},
+        {"sel", [&](uint32_t l) { return x(l) < 1.5f ? 1u : 0u; }},
+    };
+    for (const auto& [name, value] : expected) {
+        require_lanes(machine, number_of(kernel.register_names, name), value, "%" + name);
+    }
+
+    // Items as words: the same kernel in the explicit forms.
+    const auto sugared = compile(R"(
+        sread %x, LANE_ID   // the lane
+        umov  %u, 100       /* a uniform value */
+        add   %a, %x, 5
+        add   %b, 5, %x
+        sub   %c, %x, 5
+        and   %d, 6, %x
+        or    %e, %x, 9
+        xor   %f, %x, 0x55
+        shl   %g, %x, 3
+        shr   %h, %x, 1
+        add   %v, %u, %x
+        xor   %v2, %u, %x
+        uadd  %ua, 3, %u
+        usub  %ub, %u, 3
+        ushl  %uc, %u, 2
+        and   %i, %x, 0xFFFFFF00
+        xor   %j, %x, 0xFFFFFFFF
+        add   %k, %x, 0xFFFFFFFF
+        sub   %l, %x, 0xFFFFFFFF
+    )", profile);
+    const auto explicit_forms = compile(R"(
+        sread %x, LANE_ID   ; the lane
+        umov  %u, 100       ; a uniform value
+        addi  %a, %x, 5
+        addi  %b, %x, 5
+        addi  %c, %x, -5
+        andi  %d, %x, 6
+        ori   %e, %x, 9
+        xori  %f, %x, 0x55
+        shli  %g, %x, 3
+        shri  %h, %x, 1
+        add   %v, %x, %u
+        xor   %v2, %x, %u
+        uaddi %ua, %u, 3
+        uaddi %ub, %u, -3
+        ushli %uc, %u, 2
+        andi  %i, %x, -256
+        xori  %j, %x, -1
+        addi  %k, %x, -1
+        addi  %l, %x, 1
+    )", profile);
+    require(sugared.words == explicit_forms.words, "the integer spellings do not compile to the explicit forms' words");
+
+    // A constant's register is chosen per site, among those free there: 300
+    // literals take no 300 names, and two phases of sixteen live uniform
+    // names, each across a literal, fit a file of 32.
+    std::string many = "sread %x, LANE_ID\n";
+    for (int k = 0; k < 300; ++k) many += "fmul %x, %x, " + std::to_string(k) + ".5\n";
+    (void)compile(many + "halt\n", profile);
+    std::string phases = "sread %x, LANE_ID\n";
+    for (const char* phase : {"a", "b"}) {
+        for (int k = 0; k < 16; ++k) phases += "umov %" + std::string(phase) + std::to_string(k) + ", " + std::to_string(k) + "\n";
+        phases += std::string("fmax %x, %x, ") + (phase[0] == 'a' ? "0.0" : "1.0") + "\n";
+        for (int k = 1; k < 16; ++k) {
+            phases += "uadd %" + std::string(phase) + "0, %" + phase + "0, %" + phase + std::to_string(k) + "\n";
+        }
+        phases += "ur2r %" + std::string(phase) + "_out, %" + phase + "0\n";
+    }
+    (void)compile(phases + "halt\n", profile);
+    // A site no path reaches, with a bank copy between the umov and its fma,
+    // still gets a register (compile() assembles the result).
+    (void)compile(".reg %v<8>\nmov %v0, 1.0\nmov %v3, 2.0\nbra.uni END\nfma %res, %v0, 1.5, %v3\nEND:\nhalt\n", profile);
+
+    // A uniform name written further down is swapped out of the first slot.
+    const auto later = nanosm::compile_qtx(R"(
+        bra.uni INIT
+BODY:   add   %v, %u, %x
+        fmul  %w, %s, %y
+        halt
+INIT:   umov  %u, 7
+        umov  %s, 2.0
+        sread %x, LANE_ID
+        mov   %y, 1.5
+        bra.uni BODY
+    )", profile);
+    for (const auto opcode : {nanosm::Opcode::add, nanosm::Opcode::fmul}) {
+        const auto found = std::find_if(later.instructions.begin(), later.instructions.end(),
+            [&](const nanosm::Instruction& inst) { return inst.opcode == opcode; });
+        require(found != later.instructions.end() && found->src1_uniform && found->text.find(", ur") != std::string::npos,
+            "a uniform first source written further down was not swapped into the second");
+    }
+}
+
+// What a constant cannot be: the first source where the sources do not
+// commute, fma's addend, beside another constant; and a constant needs a
+// uniform register the file must have room for.
+TEST(Registers, constant_operand_refusals) {
+    const std::string mov = "; mov puts a constant in a vector register for every other place";
+    qtx_refused("sread %x, LANE_ID\nsub %y, 5, %x\nhalt\n",
+        "line 2: 'sub %y, 5, %x' reads the constant 5 as its first source; sub takes a constant only as its second "
+        "source (sub d, x, 5)" + mov, "sub with the constant first");
+    qtx_refused("sread %x, LANE_ID\nshl %y, 2, %x\nhalt\n",
+        "line 2: 'shl %y, 2, %x' reads the constant 2 as its first source", "shl with the operands exchanged");
+    qtx_refused("sread %x, LANE_ID\nfadd %y, 1.5, %x\nhalt\n",
+        "line 2: 'fadd %y, 1.5, %x' reads the constant 1.5 as its first source; fadd takes a constant only as its "
+        "second source", "a float literal first in fadd");
+    qtx_refused("sread %x, LANE_ID\nsetp.lt.f32 p0, 0.0, %x\nhalt\n", "reads the constant 0.0 as its first source",
+        "a float literal first in setp.f32");
+    qtx_refused("sread %x, LANE_ID\nfma %y, %x, %x, 1.0\nhalt\n",
+        "line 2: 'fma %y, %x, %x, 1.0' reads the constant 1.0 as its addend; fma takes a constant only as a "
+        "multiplicand", "a float literal as fma's addend");
+    qtx_refused("sread %x, LANE_ID\nadd %y, 5, 6\nhalt\n", "reads two constants, 5 and 6", "two constants");
+    // A constant shift count is 0..31 however it is spelt; the register form's
+    // low five bits are the hardware's.
+    qtx_refused("sread %x, LANE_ID\nshl %y, %x, 32\nhalt\n",
+        "line 2: 'shl %y, %x, 32' shifts by 32, and a constant shift count is 0 .. 31", "shl by 32");
+    qtx_refused("sread %x, LANE_ID\nshri %y, %x, -1\nhalt\n", "shifts by -1", "shri by -1");
+    qtx_refused("umov %u, 1\nushr %v, %u, 0xffffffff\nhalt\n", "shifts by 0xffffffff", "ushr by a wide word");
+    // A warning quotes the line as written, not qtxc's rewriting of it.
+    const auto copied = nanosm::compile_qtx(
+        ".reg %v<8>\nmov %v0, 1.0\nmov %v3, 2.0\nfma %res, %v0, 1.5, %v3\nhalt\n", canonical_profile());
+    require(copied.warnings.size() == 1 &&
+            copied.warnings.front().find("line 4: 'fma %res, %v0, 1.5, %v3' reads") != std::string::npos &&
+            copied.warnings.front().find("%qtxc_") == std::string::npos,
+        "the bank warning does not quote the line as written: " +
+            (copied.warnings.empty() ? std::string("(none)") : copied.warnings.front()));
+    // Hand assembly keeps its own rule: a uniform register only second, but for fma.
+    expect_error([] { (void)nanosm::assemble_asm(hand_asm(canonical_profile(), "add r1, ur0, r0\nhalt"),
+                          canonical_profile()); },
+        {"as its first source"}, "a uniform first source in assembly");
+    qtx_refused("sread %x, LANE_ID /* never closed\nhalt\n", "line 1: a /* comment has no */", "an open comment");
+    // Thirty-two uniform values live across the line whose constant needs a
+    // thirty-third uniform register.
+    std::string full;
+    for (int k = 0; k < 32; ++k) full += "umov %k" + std::to_string(k) + ", " + std::to_string(k) + "\n";
+    full += "sread %x, LANE_ID\nfmul %y, %x, 1.5\n";
+    for (int k = 1; k < 32; ++k) full += "uadd %k0, %k0, %k" + std::to_string(k) + "\n";
+    qtx_refused(full + "halt\n",
+        "line 34: no uniform register is left for the constant 1.5, which this line reads from a uniform register",
+        "a constant with the uniform file full");
+}
+
+// A masked mov of a constant the immediate does not hold: the umov runs
+// unmasked, the ur2r under the mask, so the other lanes keep their value.
+TEST(Registers, masked_wide_mov) {
+    const auto& profile = canonical_profile();
+    const std::string source = "sread %x, LANE_ID\nmov %m, 7\nsetp.lt.u32 p1, %x, 5\n@p1 mov %m, 1.5\nhalt\n";
+    const auto program = nanosm::compile_qtx(source, profile);
+    for (const auto& inst : program.instructions) {
+        if (inst.opcode == nanosm::Opcode::umovi) require(!nanosm::has_write_mask(inst), "the umov took the mask");
+        if (inst.opcode == nanosm::Opcode::ur2r) require(nanosm::has_write_mask(inst), "the ur2r lost the mask");
+    }
+    const auto kernel = compile(source, profile);
+    nanosm::Machine machine(profile, kernel, launch_warps(1));
+    machine.run();
+    require_lanes(machine, number_of(kernel.register_names, "m"),
+        [](uint32_t lane) { return lane < 5 ? nanosm::float_bits(1.5f) : 7u; }, "%m after the masked mov");
 }

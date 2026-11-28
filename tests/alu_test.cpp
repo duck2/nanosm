@@ -115,9 +115,11 @@ TEST(Alu, integer_alu_menu) {
     require_lanes(machine, 16, [&](uint32_t lane) { return a[lane]; }, "shri by 0 changed the value");
     require_lanes(machine, 17, [&](uint32_t lane) { return a[lane] >> 31; }, "shri by 31");
 
-    // An immediate shift outside 0..31 compiles and assembles, and PANICs
-    // when it runs.
-    nanosm::Machine bad(canonical_profile(), compile("mov r0, 1\nshri r2, r0, 32\nhalt"), launch_warps(1));
+    // An immediate shift outside 0..31 is qtxc's refusal; hand assembly takes
+    // it, and it PANICs when it runs.
+    const auto& profile = canonical_profile();
+    nanosm::Machine bad(profile, hand_assemble(hand_asm(profile, "mov r0, 1\nshri r2, r0, 32\nhalt"), profile),
+        launch_warps(1));
     expect_panic(bad, {"shift outside 0..31"}, "an out-of-range shri immediate");
 }
 

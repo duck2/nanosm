@@ -79,7 +79,8 @@ A kernel declares what a launch must give it, beside its code:
 - `ld.param.u32 %x, [COUNT]` (or `.f32`) reads a parameter into every lane. Of a `ptr` it
   reads the low word: a global address is one 32-bit register.
 - A name is its address in shared memory: `umov %m, FULL[1]`.
-- One float constant needs no `.data`: `umov %bits, 0.5`, then `ur2r` for every lane.
+- One float constant needs no `.data`: `mov %x, 0.5` in every lane, `umov %u, 0.5` in a
+  uniform register.
 - The Python side is `nanosm/launch.py`: `Launch(...)`, `launch.gmem`, `launch.run(...)`,
   `result.gmem(...)`, `result.cycle`, `result.summary`. A launch prints qtxc's warnings itself.
 - Float results are the implementation's (rounding and denormals are not specified), so a
@@ -105,8 +106,9 @@ A kernel declares what a launch must give it, beside its code:
   uniform value into every lane; `r2ur %uni, %vec` takes lane 0.
 - One source of a per-lane ALU or FPU instruction may be a uniform register: the second
   (`fadd %d, %x, %u`, `setp.lt.u32 p0, %x, %u`), or either multiplicand of `fma`. A name is
-  uniform when the rest of the kernel makes it so. A uniform first source or addend needs
-  `ur2r` first. The uniform source takes no bank.
+  uniform when the rest of the kernel makes it so. Of `add and or xor fmul fmax fmin` a
+  uniform first source is swapped into the second; any other uniform first source, or an
+  addend, needs `ur2r` first. The uniform source takes no bank.
 - Every warp has its own registers. Warps share only memory and barriers.
 - The vector file is banked and an instruction's distinct sources must sit in different banks.
   qtxc arranges that; where it cannot, it inserts a copy and warns with the line. (An `sts`'s
@@ -146,15 +148,16 @@ Wherever a constant goes it may be an expression (`+ - * / << >>`, parentheses,
 
 ## Instructions
 
-`d` is the destination; `b|imm` a register or a constant. In the per-lane integer, float
-and compare rows, the second source (for `fma`, either multiplicand) may be a uniform register.
+`d` is the destination; `b|imm` a register or a constant, `b|f` a register or a float
+literal (`0.0`, `-1.5e3`). In the per-lane integer, float and compare rows, the second
+source (for `fma`, either multiplicand) may be a uniform register.
 
 | what | instructions |
 |---|---|
-| integers, per lane | `mov d, a\|imm`; `add sub and or xor shl shr d, a, b`; `addi andi ori xori shli shri d, a, imm`; `mul24.u32 d, a, b`. `sub` wraps. Shifts are logical. `mul24.u32` multiplies the low 24 bits of `a` and `b`, unsigned, and returns the low 32 bits of the 48-bit product (it runs on the float multiplier, at the FPU's latency). There is no divide. |
-| floats, per lane | `fadd fsub fmul fmax fmin d, a, b`; `fma d, a, b, c` (a x b + c); `ex2 d, a` (2^a); `rcp d, a`; `cvt.pack.f16x2 d, lo, hi`. `fmax` and `fmin` with one NaN return the other operand. |
-| compare, per lane | `setp.{eq,ne,lt,le,gt,ge}.{u32,s32} p, a, b\|imm`; `setp.{eq,ne,lt,le,gt,ge}.f32 p, a, b` (registers only, on the FPU: its predicate comes later than an integer compare's). A NaN makes every float compare false except `ne`, which it makes true; -0 equals +0. |
-| uniform | `umov d, a\|imm`; `uadd usub ushl ushr uand uor uxor d, a, b`; `uaddi ushli ushri uandi uori uxori d, a, imm`; `usetp.{...}.{u32,s32} p, a, b\|imm` |
+| integers, per lane | `mov d, a\|imm`; `add sub and or xor shl shr d, a, b\|imm`; `addi andi ori xori shli shri d, a, imm`; `not d, a`; `mul24.u32 d, a, b`. `sub` wraps. Shifts are logical. `mul24.u32` multiplies the low 24 bits of `a` and `b`, unsigned, and returns the low 32 bits of the 48-bit product (it runs on the float multiplier, at the FPU's latency). There is no divide. |
+| floats, per lane | `fadd fsub fmul fmax fmin d, a, b\|f`; `fma d, a, b\|f, c` (a x b + c); `fneg fabs d, a`; `ex2 d, a` (2^a); `rcp d, a`; `cvt.pack.f16x2 d, lo, hi\|f`. `fmax` and `fmin` with one NaN return the other operand. |
+| compare, per lane | `setp.{eq,ne,lt,le,gt,ge}.{u32,s32} p, a, b\|imm`; `setp.{eq,ne,lt,le,gt,ge}.f32 p, a, b\|f` (on the FPU: its predicate comes later than an integer compare's). A NaN makes every float compare false except `ne`, which it makes true; -0 equals +0. |
+| uniform | `umov d, a\|imm`; `uadd usub ushl ushr uand uor uxor d, a, b\|imm`; `uaddi ushli ushri uandi uori uxori d, a, imm`; `usetp.{...}.{u32,s32} p, a, b\|imm` |
 | branch | `bra.uni L`; `@p bra.uni L` (every lane must agree); `halt` (the end of the file is one too) |
 | divergence | `ssy L`; `@p bra L`; `sync` (written by hand today: `kernels/diverge.qtx`). `@p bra L` splits the lanes and pushes an entry that only a `sync` pops; in a kernel with no `ssy` it is refused. |
 | shared memory | `lds d, [a + imm]`; `sts [a + imm], s`; `lds.uni d, [u + imm]`; `atom.{add,and,xor,exch}.uni d, [u + imm], u2`; `fence.sh` |
@@ -166,11 +169,29 @@ and compare rows, the second source (for `fma`, either multiplicand) may be a un
 
 Small print that the table leaves out:
 
+- Comments are `;` or `//` to the end of the line, and `/* ... */`.
 - An immediate of `mov`, `addi` and the other `...i` forms is signed 22-bit (-2097152 ..
-  2097151). A full 32-bit pattern, such as a float's bits, goes through the uniform file:
-  `umov %u, 1.0` (or `umov %u, 0x3F800000`), then `ur2r`.
+  2097151).
+- A constant as the second source of `add sub and or xor shl shr` (or their uniform twins)
+  is the `...i` form; `sub d, a, 5` is `addi d, a, -5`. Of `add and or xor` (`uadd uand uor
+  uxor`) it may be the first source too. It is read as a 32-bit word: `and %y, %x,
+  0xFFFFFF00` is `andi %y, %x, -256`.
+- A constant shift count is 0 .. 31, or refused; a count in a register uses its low five
+  bits.
+- A constant the immediate cannot hold (`mov %x, 0x3F800000`, `mov %x, 1.5`, `add %y, %x,
+  0x12345678`) and a float literal (`fmax %y, %x, 0.0`) cost an instruction and a uniform
+  register: qtxc writes a `umov` of it just before, marked in the assembly, and the
+  instruction reads that register (`mov` becomes `ur2r`; a mask stays on it).
+- The `umov` runs, and is waited for, every time: in a loop, a `umov` of your own before
+  the loop, read inside it, pays once.
+- A float literal or a uniform register written first in `fmul fmax fmin` is swapped into
+  the second source (the result is the same bits, NaNs included); `fadd`, `fsub` and
+  `setp.f32` take one only as the second source.
+- `not d, a` is `xori d, a, -1`; `fneg d, a` and `fabs d, a` flip and clear the sign bit
+  (`xor` and `and` with a constant), a NaN's included.
 - The offset of an `atom.*.uni` is signed 14-bit (-8192 .. 8191).
-- In `fma d, a, b, c` either multiplicand may be uniform; the addend `c` may not.
+- In `fma d, a, b, c` either multiplicand may be uniform or a float literal; the addend
+  `c` may not.
 - No uniform instruction takes `@p` (a conditional `bra.uni` is the exception: its
   predicate is the condition). Inside an `ssy` .. `sync` arm, where only some lanes are
   active, uniform arithmetic (`umov`, `uadd`, `usetp`, ...) still runs: it happens once in

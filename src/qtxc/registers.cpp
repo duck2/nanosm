@@ -124,9 +124,14 @@ struct Node {
     uint32_t first = 0; // place of its first member in the file's list
     uint32_t size = 1;
     bool scratch = false;
+    bool per_site = false; // %qtxc_const: a register per site, not a number (constant_sites)
     int32_t bank = -1; // vector file: the bank of its first member, when it matters
     int32_t base = -1; // the number of its first member
 };
+
+// The uniform name a constant qtxc loads for an instruction is written to
+// (parse.cpp scratch_constant).
+constexpr const char* constant_name = "qtxc_const";
 
 struct File {
     bool uniform = false;
@@ -145,6 +150,7 @@ File make_file(AssemblyProgram& program, bool uniform) {
         Node node;
         node.first = place;
         node.scratch = entry.scratch;
+        node.per_site = uniform && entry.name == constant_name;
         if (entry.group >= 0) node.size = program.register_groups[static_cast<std::size_t>(entry.group)].size;
         for (uint32_t member = 0; member < node.size; ++member) {
             file.node_of[place + member] = static_cast<uint32_t>(file.nodes.size());
@@ -156,6 +162,13 @@ File make_file(AssemblyProgram& program, bool uniform) {
 }
 
 std::string percent(const QtxRegister& entry) { return "%" + entry.name; }
+
+// A register as a message to the author names it: the author's own name, or
+// what qtxc made it for (qtxc's names begin %qtxc_, parse.cpp).
+std::string authors_name(const QtxRegister& entry) {
+    if (entry.name.rfind("qtxc_", 0) != 0) return percent(entry);
+    return entry.scratch ? "a copy qtxc inserted" : "the uniform register an ld.param reads through";
+}
 
 // How deep in loops each instruction sits: a loop is the stretch from a
 // backward branch's target to the branch.
@@ -564,6 +577,7 @@ void number_file(
     };
     for (const auto node : order) {
         auto& n = file.nodes[node];
+        if (n.per_site) continue;
         const uint32_t step = n.bank >= 0 ? banks : 1;
         const uint32_t start = n.bank >= 0 ? static_cast<uint32_t>(n.bank) : 0;
         // A number of its own within the usual room; else a shared one there;
@@ -576,7 +590,7 @@ void number_file(
         if (n.base < 0) {
             const auto& entry = (*file.registers)[n.first];
             throw SimError("line " + std::to_string(entry.line) + ": no " + file_kind_name(file.uniform) +
-                " register is left for " + percent(entry) + ": more values are held at once than " + capacity);
+                " register is left for " + authors_name(entry) + ": more values are held at once than " + capacity);
         }
         placed.push_back(node);
     }
@@ -671,7 +685,7 @@ std::optional<std::string> unwritten_read(const AssemblyProgram& program) {
                 mask = std::string("@") + (inst.control.predicate_invert ? "!" : "") + name_of(*place) + " ";
             }
         }
-        return "'" + mask + inst.text + "'";
+        return "'" + mask + inst.source + "'";
     };
     const auto shown = [&](const Instruction& inst) { return "line " + std::to_string(inst.line) + " (" + quoted(inst) + ")"; };
 
@@ -715,7 +729,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
     const uint32_t banks = profile.rf_banks;
     const uint32_t ports = profile.rf_read_ports_per_bank;
     auto& instructions = program.instructions;
-    program.notes.assign(instructions.size(), std::string());
+    program.notes.resize(instructions.size()); // the parser's (a constant's umov), one per instruction
 
     // 1. Banks for the vector names that are read beside another.
     {
@@ -731,7 +745,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
             // a register to another bank, it does not add a port.
             const auto needed = issue_places(instructions[index]).size();
             if (needed > uint64_t{banks} * ports) {
-                throw SimError("line " + std::to_string(instructions[index].line) + ": '" + instructions[index].text +
+                throw SimError("line " + std::to_string(instructions[index].line) + ": '" + instructions[index].source +
                     "' reads " + std::to_string(needed) + " different registers at once; this profile's " +
                     "register file serves " + std::to_string(uint64_t{banks} * ports) + " (rf.banks x rf.read_ports_per_bank)");
             }
@@ -797,6 +811,13 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
             auto inst = instructions[index];
             new_index[index] = rebuilt.size();
             std::vector<uint32_t> taken_here(banks, 0);
+            // A warning names a register as the author wrote it: a copy made
+            // for this instruction by the name it copies.
+            std::map<uint8_t, std::string> copied_from;
+            const auto written_name = [&](uint8_t place) {
+                const auto found = copied_from.find(place);
+                return found != copied_from.end() ? found->second : percent(program.vector_registers[place]);
+            };
             for (;;) {
                 const auto places = issue_places(inst);
                 std::vector<std::vector<uint8_t>> by_bank(banks);
@@ -841,10 +862,13 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                 const auto& victim_entry = program.vector_registers[victim];
                 const auto& scratch_entry = program.vector_registers[place];
                 std::string beside;
+                std::string beside_written;
                 for (const auto other : by_bank[crowded]) {
                     if (other == victim) continue;
                     beside += (beside.empty() ? "" : ", ") + percent(program.vector_registers[other]);
+                    beside_written += (beside_written.empty() ? "" : ", ") + written_name(other);
                 }
+                const auto victim_written = written_name(victim);
                 Instruction copy;
                 copy.opcode = Opcode::addi;
                 copy.dst = place;
@@ -852,18 +876,20 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                 copy.imm = 0;
                 copy.line = inst.line;
                 copy.text = "addi " + percent(scratch_entry) + ", " + percent(victim_entry) + ", 0";
+                copy.source = inst.source;
                 std::string advice;
                 if (invariant) {
-                    advice = "; it is inside a loop that does not write " + percent(victim_entry) + ": copying it into "
+                    advice = "; it is inside a loop that does not write " + victim_written + ": copying it into "
                         "a second name before the loop, and reading that name here, avoids it";
                 } else if (loop.has_value()) {
-                    advice = "; it is inside a loop that writes " + percent(victim_entry) + " and " + beside +
+                    advice = "; it is inside a loop that writes " + victim_written + " and " + beside_written +
                         ", so a copy made before the loop would not hold their values here: the copy stays";
                 }
                 program.warnings.push_back(
-                    "line " + std::to_string(inst.line) + ": '" + inst.text + "' reads " + percent(victim_entry) +
-                    " and " + beside + " from one register-file bank; qtxc inserted a copy of " +
-                    percent(victim_entry) + " before it (one more instruction each time it runs" + advice + ")");
+                    "line " + std::to_string(inst.line) + ": '" + inst.source + "' reads " + victim_written +
+                    " and " + beside_written + " from one register-file bank; qtxc inserted a copy of " +
+                    victim_written + " before it (one more instruction each time it runs" + advice + ")");
+                copied_from[place] = victim_written;
                 rebuilt.push_back(std::move(copy));
                 rebuilt_flags.push_back(0);
                 rebuilt_notes.push_back("qtxc: a copy of " + percent(victim_entry) + ", which shares a bank with " +
@@ -881,7 +907,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
             }
             rebuilt.push_back(std::move(inst));
             rebuilt_flags.push_back(program.named_flags[index]);
-            rebuilt_notes.push_back(std::string());
+            rebuilt_notes.push_back(program.notes[index]);
         }
         if (program.copies != 0) {
             for (std::size_t index = 0; index < instructions.size(); ++index) {
@@ -940,10 +966,10 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                 return result;
             };
             const auto defines = [&](std::size_t index) { return places_of(index, kind, true); };
-            const auto live = liveness(instructions, f.registers->size(), uses, defines);
+            auto live = liveness(instructions, f.registers->size(), uses, defines);
             const auto interferes = interference(f, live);
             number_file(f, interferes, banks, soft, hard, capacity);
-            if (kind != Kind::vector || program.warps == 0) return;
+            if (kind != Kind::vector || program.warps == 0) return live;
             // A kernel written for `.warps N` whose names, each on a number of
             // its own while the room lasts, end past the rows N warps leave
             // each in some bank: numbered again, sharing from the first name.
@@ -964,9 +990,10 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
             for (uint32_t bank = 0; bank < banks; ++bank) {
                 overflows = overflows || (count > bank && (count - 1 - bank) / banks + 1 > room);
             }
-            if (!overflows) return;
+            if (!overflows) return live;
             for (auto& node : f.nodes) node.base = -1;
             number_file(f, interferes, banks, 0, hard, capacity);
+            return live;
         };
 
         // 4. Numbers. The vector file's usual room: what every warp can have
@@ -975,8 +1002,74 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
         const uint32_t usual = std::min<uint32_t>(256, banks * (profile.rf_rows_per_bank / std::max<uint32_t>(warps, 1)));
         run(file, Kind::vector, usual, 256, "the 256 a kernel can name");
         auto uniform = make_file(program, true);
-        run(uniform, Kind::uniform, profile.urf_registers, profile.urf_registers,
+        const auto uniform_live = run(uniform, Kind::uniform, profile.urf_registers, profile.urf_registers,
             "this profile's " + std::to_string(profile.urf_registers) + " (urf.registers)");
+
+        // The constants qtxc loads for an instruction (%qtxc_const, parse.cpp):
+        // each umov of one and the instructions up to the one that reads it
+        // are a site, and the site takes a uniform register no other name
+        // holds there, chosen after the names are numbered. So a constant
+        // takes no number of its own and conflicts with nothing outside its
+        // site. A register no name has is taken first (then every site gets
+        // the same one), else the lowest free one there.
+        std::vector<int32_t> site_register(instructions.size(), -1); // per instruction that names the constant
+        std::optional<uint32_t> constant_place;
+        for (uint32_t place = 0; place < program.uniform_registers.size(); ++place) {
+            if (program.uniform_registers[place].name == constant_name) constant_place = place;
+        }
+        if (constant_place.has_value()) {
+            const auto number_of = [&](uint32_t place) {
+                const auto& node = uniform.nodes[uniform.node_of[place]];
+                return static_cast<uint32_t>(node.base) + place - node.first;
+            };
+            std::vector<bool> named(profile.urf_registers, false);
+            for (uint32_t place = 0; place < program.uniform_registers.size(); ++place) {
+                if (place != *constant_place) named[number_of(place)] = true;
+            }
+            for (std::size_t index = 0; index < instructions.size(); ++index) {
+                const auto& load = instructions[index];
+                if (load.opcode != Opcode::umovi || load.dst != *constant_place) continue;
+                // The site ends at the instruction that reads the constant: the
+                // next one, or after the bank copies inserted before it. What
+                // is live or written from the umov to there is taken (in code
+                // no path reaches, nothing is).
+                const auto reads_constant = [&](std::size_t j) {
+                    for (std::size_t slot = 1; slot < 4; ++slot) {
+                        const auto& entry = slots[j][slot];
+                        if (entry.kind == Kind::uniform && entry.read && field(instructions[j], slot) == *constant_place) {
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                auto end = index + 1;
+                while (end < instructions.size() && !reads_constant(end)) ++end;
+                if (end == instructions.size()) throw SimError("internal: a constant's umov with no reader");
+                std::vector<bool> taken(profile.urf_registers, false);
+                for (auto j = index; j < end; ++j) {
+                    for (uint32_t place = 0; place < program.uniform_registers.size(); ++place) {
+                        if (place == *constant_place) continue;
+                        if (uniform_live.out[j].test(place) || uniform_live.defined[j].test(place)) {
+                            taken[number_of(place)] = true;
+                        }
+                    }
+                }
+                std::optional<uint32_t> chosen;
+                for (const bool unnamed_only : {true, false}) {
+                    for (uint32_t r = 0; r < profile.urf_registers && !chosen.has_value(); ++r) {
+                        if (!taken[r] && !(unnamed_only && named[r])) chosen = r;
+                    }
+                }
+                if (!chosen.has_value()) {
+                    const auto comma = load.text.find(", ");
+                    throw SimError("line " + std::to_string(load.line) + ": no uniform register is left for the "
+                        "constant " + load.text.substr(comma + 2) + ", which this line reads from a uniform register: "
+                        "more values are held at once than this profile's " + std::to_string(profile.urf_registers) +
+                        " (urf.registers)");
+                }
+                for (auto j = index; j <= end; ++j) site_register[j] = static_cast<int32_t>(*chosen);
+            }
+        }
 
         // Predicates with a name (%odd): each gets one of p0 .. p6 that the
         // kernel does not name by number, its own while there are enough,
@@ -1049,6 +1142,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
             written[program.vector_registers[place].name] = "r" + std::to_string(number(file, static_cast<uint32_t>(place)));
         }
         for (std::size_t place = 0; place < program.uniform_registers.size(); ++place) {
+            if (place == constant_place) continue; // its sites' registers, below
             written[program.uniform_registers[place].name] =
                 "ur" + std::to_string(number(uniform, static_cast<uint32_t>(place)));
         }
@@ -1071,13 +1165,15 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                 for (uint32_t j = 0; j < entry.width; ++j) {
                     (is_uniform ? uniform_used : vector_used)[place + j] = true;
                 }
-                field(inst, slot) = number(is_uniform ? uniform : file, place);
+                field(inst, slot) = is_uniform && place == constant_place
+                    ? static_cast<uint8_t>(site_register[index]) : number(is_uniform ? uniform : file, place);
             }
             std::string text;
             auto begin = inst.text.cbegin();
             for (std::sregex_iterator it(inst.text.begin(), inst.text.end(), name_pattern), end; it != end; ++it) {
                 text.append(begin, inst.text.cbegin() + it->position());
-                text += written.at((*it)[1].str());
+                const auto name = (*it)[1].str();
+                text += name == constant_name ? "ur" + std::to_string(site_register[index]) : written.at(name);
                 begin = inst.text.cbegin() + it->position() + it->length();
             }
             text.append(begin, inst.text.cend());
@@ -1090,7 +1186,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                 {program.vector_registers[place].name, false, number(file, static_cast<uint32_t>(place))});
         }
         for (std::size_t place = 0; place < program.uniform_registers.size(); ++place) {
-            if (!uniform_used[place]) continue;
+            if (!uniform_used[place] || place == constant_place) continue; // a constant has no one number
             program.register_names.push_back(
                 {program.uniform_registers[place].name, true, number(uniform, static_cast<uint32_t>(place))});
         }
@@ -1113,7 +1209,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                     if (vector_used[place] && number(file, static_cast<uint32_t>(place)) + 1u == count) highest = place;
                 }
                 const auto& entry = program.vector_registers[highest];
-                throw SimError("line " + std::to_string(entry.line) + ": " + percent(entry) + " is r" +
+                throw SimError("line " + std::to_string(entry.line) + ": " + authors_name(entry) + " is r" +
                     std::to_string(count - 1) + ", so each warp needs " + std::to_string(rows) +
                     " rows of register-file bank " + std::to_string(bank) + " (" + std::to_string(count) +
                     " vector registers on " + std::to_string(banks) + " banks); .warps " +

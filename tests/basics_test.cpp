@@ -941,7 +941,7 @@ TEST(Basics, umov_takes_a_32_bit_word) {
     require(nanosm::format_instruction(nanosm::decode(nanosm::encode(inst)), false) == "umov ur63, -4",
         "a small umov word is not printed as a number");
     for (const char* bad : {"umov ur1, 4294967296\nhalt\n", "umov ur1, -2147483649\nhalt\n", "umov ur1, 1.5f\nhalt\n",
-                            "umov ur1, 0x1p3\nhalt\n", "uaddi ur1, ur1, 1.5\nhalt\n", "mov r1, 4194304\nhalt\n"}) {
+                            "umov ur1, 0x1p3\nhalt\n", "uaddi ur1, ur1, 1.5\nhalt\n", "addi r1, r1, 4194304\nhalt\n"}) {
         expect_error([&] { (void)compile(bad); }, {"immediate"}, std::string("a bad immediate: ") + bad);
     }
 }
