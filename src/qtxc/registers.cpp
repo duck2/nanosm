@@ -18,14 +18,15 @@
 //      copied is one the innermost loop does not write, when there is one. A
 //      warning says so, and whether a copy made before the loop would do.
 //   3. Who may share a number. A name holds its value from a write to the
-//      last read that needs it (liveness over the kernel's control flow; a
-//      write under a mask, or one that may run while only some lanes are
-//      active, keeps the old value wanted); two names that never hold a
-//      value at the same time may share.
+//      last read that needs it (liveness over the kernel's control flow, lane
+//      by lane; a write under a mask keeps the old value wanted); two names
+//      that never hold a value at the same time may share.
 //   4. Numbers. Every name gets a number of its own while the file has
 //      room (a shared number makes one name's write wait for the other's
 //      reads, which the scheduler then pays for); names share only when it
-//      would otherwise overflow.
+//      would otherwise overflow. A kernel that declares `.warps N` and still
+//      needs more registers than N warps leave each is refused, as the
+//      launch would refuse it.
 // Then the fields and the text get the numbers, and the program carries the
 // table (register_names) for the assembly's `.name` lines.
 
@@ -34,7 +35,6 @@
 
 #include <algorithm>
 #include <array>
-#include <compare>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -368,100 +368,41 @@ std::string replace_source(const Instruction& inst, const std::string& name, con
 
 // ---- 3. who holds a value when ----
 
-// The instructions a warp may issue while only some of its lanes are active
-// (src/machine/branch.cpp). Every warp starts at the first instruction with
-// every lane on and an empty divergence stack. A state is the pc, whether the
-// active mask is full, and the stack, each entry its pc and whether its mask
-// is full: an ssy pushes (its label, the active mask); a sync pops the top
-// entry and goes to its pc under its mask; a bra with a predicate goes three
-// ways, as the lanes decide: none taken (the next instruction, the mask
-// unchanged), every one taken (the target, unchanged), some (it pushes
-// (target, the taken lanes) and goes on under the falling ones, both not
-// full); a plain bra jumps, bra.uni jumps and, with a predicate, falls
-// through; halt ends. A sync on an empty stack and a push onto a full one are
-// the machine's PANICs and end the path. A subset of a mask that is not full
-// is not full, so "full" is exact for every run, and since every branch
-// outcome is followed, every state a run can reach is visited. When there
-// are more states than `budget`, every instruction is counted.
-std::vector<bool> partial_mask_instructions(const std::vector<Instruction>& instructions, uint32_t stack_entries) {
-    struct Entry {
-        std::size_t pc = 0;
-        bool full = true;
-        auto operator<=>(const Entry&) const = default;
-    };
-    struct State {
-        std::size_t pc = 0;
-        bool full = true;
-        std::vector<Entry> stack;
-        auto operator<=>(const State&) const = default;
-    };
-    constexpr std::size_t budget = 65536;
-    std::vector<bool> partial(instructions.size(), false);
-    bool uses_stack = false;
-    for (const auto& inst : instructions) uses_stack = uses_stack || uses_divergence_stack(inst);
-    if (!uses_stack) return partial;
-    std::set<State> seen;
-    std::vector<State> work;
-    bool exhausted = false;
-    const auto visit = [&](State state) {
-        if (state.pc >= instructions.size() || exhausted) return;
-        if (seen.size() >= budget) {
-            exhausted = true;
-            return;
-        }
-        if (seen.insert(state).second) work.push_back(std::move(state));
-    };
-    visit(State{});
-    while (!work.empty() && !exhausted) {
-        auto state = std::move(work.back());
-        work.pop_back();
-        if (!state.full) partial[state.pc] = true;
-        const auto& inst = instructions[state.pc];
-        const auto next = state.pc + 1;
-        const auto displaced = static_cast<int64_t>(state.pc) + 1 + inst.imm / 8;
-        const auto target = displaced < 0 ? instructions.size() : static_cast<std::size_t>(displaced);
-        const auto with = [&](std::size_t pc, bool full, std::vector<Entry> stack) {
-            visit(State{pc, full, std::move(stack)});
-        };
-        if (inst.opcode == Opcode::halt) continue;
-        if (inst.opcode == Opcode::ssy) {
-            if (state.stack.size() >= stack_entries) continue;
-            auto stack = state.stack;
-            stack.push_back({target, state.full});
-            with(next, state.full, std::move(stack));
-        } else if (inst.opcode == Opcode::sync) {
-            if (state.stack.empty()) continue;
-            auto stack = state.stack;
-            const auto top = stack.back();
-            stack.pop_back();
-            with(top.pc, top.full, std::move(stack));
-        } else if (is_divergent_branch(inst)) {
-            with(next, state.full, state.stack);
-            with(target, state.full, state.stack);
-            if (state.stack.size() < stack_entries) {
-                auto stack = state.stack;
-                stack.push_back({target, false});
-                with(next, false, std::move(stack));
-            }
-        } else if (is_branch(inst.opcode)) {
-            with(target, state.full, state.stack);
-            if (has_write_mask(inst)) with(next, state.full, state.stack);
-        } else {
-            with(next, state.full, state.stack);
-        }
-    }
-    if (exhausted) partial.assign(instructions.size(), true);
-    return partial;
-}
-
 struct Liveness {
     std::vector<Bits> in;
     std::vector<Bits> out;
     std::vector<Bits> defined;
 };
 
-// uses(i) / defines(i): places of this file an instruction reads and writes;
-// kept(i): written only in part, so the old value stays wanted.
+// uses(i): the places of this file instruction i reads; defines(i): the
+// places it writes, each with whether the write is whole. A whole write
+// replaces the value in every lane it writes; a write under @p is not whole
+// (the lanes it skips keep theirs), so the old value stays wanted.
+//
+// A vector register or a predicate holds a value per lane, and this liveness
+// is right lane by lane, divergent code included. Follow one lane through the
+// instructions it is active for: at a split it goes on at the next
+// instruction or at the branch's target; at a sync it may go off, and it
+// comes back at the pc of a stack entry (an ssy's label or a split's target).
+// A whole write on that path replaces the lane's value, and an instruction the
+// lane is off for does not touch it. So a value a lane still needs is live
+// along a path of this graph, and a name first written while some lanes are
+// off holds its register only from that write, as anywhere else. That rests
+// on three things, true of the machine and of qtxc as they are:
+//   1. Every vector and predicate write changes only the lanes that are
+//      active and enabled by its mask, and no instruction reads a lane that
+//      is off. (What writes every lane or reads lane 0 -- r2ur, lds.uni,
+//      ldg.uni, the atomics, the barrier waits, acc.ld, bra.uni -- is the
+//      sanitizer's PANIC under a partial mask.) An instruction that read or
+//      wrote lanes that are off would need its own analysis here.
+//   2. control_successors holds every edge one lane's own sequence can take:
+//      both sides of a predicated bra, and from a sync every pc a stack entry
+//      can hold (sync_targets).
+//   3. The scheduler drains the fixed-latency timeline and every depbar at
+//      each bra and sync (schedule.cpp), so no load or late read of one arm
+//      is in flight when another arm reuses its register.
+// A uniform register holds one value for the warp; its liveness is over the
+// same graph, which holds every path the warp itself takes.
 template <typename Uses, typename Defines>
 Liveness liveness(
     const std::vector<Instruction>& instructions, std::size_t places, const Uses& uses, const Defines& defines) {
@@ -783,12 +724,8 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
         }
 
         // 3. Liveness. A vector write is partial (the old value stays
-        // wanted) when the instruction is masked, or when it may run while
-        // only some lanes are active (partial_mask_instructions: from a
-        // divergent bra that splits the lanes to the sync that brings them
-        // back, as the divergence stack goes); a copy's scratch is written and
-        // read under one mask, so it is whole.
-        const auto partial_mask = partial_mask_instructions(instructions, profile.core_divergence_stack_entries);
+        // wanted) when the instruction is masked; a copy's scratch is written
+        // and read under one mask, so it is whole.
         std::vector<Slots> slots;
         for (const auto& inst : instructions) slots.push_back(register_slots(inst));
         const auto places_of = [&](std::size_t index, Kind kind, bool written) {
@@ -802,7 +739,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                     bool whole = true;
                     if (written && kind == Kind::vector) {
                         const bool masked = has_write_mask(inst) && can_be_masked(inst.opcode);
-                        whole = program.vector_registers[place].scratch || !(masked || partial_mask[index]);
+                        whole = program.vector_registers[place].scratch || !masked;
                     }
                     result.emplace_back(place, whole);
                 }
@@ -832,9 +769,8 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
         // Predicates with a name (%odd): each gets one of p0 .. p6 that the
         // kernel does not name by number, its own while there are enough,
         // shared otherwise between names that never hold a value at the
-        // same time (the same liveness; a masked setp, and a predicate write
-        // that may run under a partial active mask, keeps the old value alive
-        // in the lanes it skips).
+        // same time (the same liveness; a masked setp keeps the old value
+        // alive in the lanes it skips).
         std::vector<uint8_t> predicate_number(program.predicate_names.size(), 0);
         if (!program.predicate_names.empty()) {
             const auto count = program.predicate_names.size();
@@ -853,7 +789,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                 const auto& inst = instructions[index];
                 if (const auto dst = predicate_destination(inst); dst.has_value() && *dst >= 8) {
                     const bool masked = has_write_mask(inst) && can_be_masked(inst.opcode);
-                    result.emplace_back(*dst - 8u, !(masked || partial_mask[index]));
+                    result.emplace_back(*dst - 8u, !masked);
                 }
                 return result;
             };
@@ -948,6 +884,32 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
         }
         for (std::size_t place = 0; place < program.predicate_names.size(); ++place) {
             program.register_names.push_back({program.predicate_names[place].name, false, predicate_number[place], true});
+        }
+
+        // A kernel written for `.warps N` must fit N warps by the launch's
+        // rule (src/machine/machine.cpp): in every bank, the rows one warp's
+        // registers take there, times N, within rf.rows_per_bank. A kernel
+        // without `.warps` is left to the launch, which knows the count.
+        if (program.warps != 0) {
+            const uint32_t count = register_count(program);
+            const uint32_t room = profile.rf_rows_per_bank / program.warps;
+            for (uint32_t bank = 0; bank < banks; ++bank) {
+                const uint32_t rows = count <= bank ? 0 : (count - 1 - bank) / banks + 1;
+                if (rows <= room) continue;
+                std::size_t highest = 0;
+                for (std::size_t place = 0; place < program.vector_registers.size(); ++place) {
+                    if (vector_used[place] && number(file, static_cast<uint32_t>(place)) + 1u == count) highest = place;
+                }
+                const auto& entry = program.vector_registers[highest];
+                throw SimError("line " + std::to_string(entry.line) + ": " + percent(entry) + " is r" +
+                    std::to_string(count - 1) + ", so each warp needs " + std::to_string(rows) +
+                    " rows of register-file bank " + std::to_string(bank) + " (" + std::to_string(count) +
+                    " vector registers on " + std::to_string(banks) + " banks); .warps " +
+                    std::to_string(program.warps) + " leaves each warp " + std::to_string(room) +
+                    " rows of a bank (rf.rows_per_bank " + std::to_string(profile.rf_rows_per_bank) + " / " +
+                    std::to_string(program.warps) + "), room for " + std::to_string(room * banks) +
+                    " vector registers");
+            }
         }
     }
 }

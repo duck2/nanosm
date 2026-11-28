@@ -24,7 +24,7 @@ The "canonical" column is the value in `nanosm-v0.json`.
 | `core.warps` | 16 | warp slots; a launch may start fewer |
 | `core.clock_hz` | 1 GHz | the core clock, only used against the DRAM clock |
 | `core.alu_latency_cycles` | 1 | register stages of the per-lane ALU |
-| `core.fadd_latency_cycles` | 4 | register stages of the per-lane FPU (every float operation, the float compares, `mul24.u32`) |
+| `core.fadd_latency_cycles` | 4 | register stages of the per-lane FPU (`fadd`, `fsub`, `fmul`, `fma`, `fmax`, `fmin`, `cvt.pack`, the float compares, `mul24.u32`; `ex2` and `rcp` are the special-function unit's) |
 | `core.instruction_buffer_packets` | 2 | fetched packets a warp can hold; a packet is two instructions |
 | `core.divergence_stack_entries` | 8 | entries of each warp's divergence stack; 0 means no `ssy` / `sync` |
 | `core.launch_flags` | 4 | how many of a warp's six depbars the launch may use to signal that the kernel's `.param` / `.mbar` / `.data` lines have arrived |

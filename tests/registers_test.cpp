@@ -356,12 +356,11 @@ TEST(Registers, sharing) {
         "a masked write's skipped lanes beside a shared register");
 }
 
-// A kernel with a divergent part: only the instructions that may run while
-// some lanes are off keep a written register's old value wanted. On six
-// vector registers, a dozen temporaries in the straight-line part share
-// (each is dead after its sum), and around the ssy / bra / sync the lanes
-// that are off keep their values: %w, written whole by the even lanes only,
-// still holds the odd lanes' 3 at the join.
+// A kernel with a divergent part. On six vector registers, a dozen
+// temporaries in the straight-line part share (each is dead after its sum),
+// and around the ssy / bra / sync the lanes that are off keep their values:
+// %w, written whole by the even lanes only, still holds the odd lanes' 3 at
+// the join.
 TEST(Registers, sharing_beside_divergence) {
     auto small = canonical_profile();
     small.rf_rows_per_bank = 2;
@@ -401,6 +400,77 @@ JOIN:   add    %s, %x, %w
     require_lanes(machine, number_of(kernel.register_names, "out"),
         [](uint32_t lane) { return lane % 2 == 1 ? 678u + 207u + 3u : 678u + 107u + 5u; },
         "the sum after the join, beside shared registers");
+}
+
+// Temporaries first written inside a divergent arm hold a register only from
+// their write to their last read, as anywhere else. On six vector registers
+// the even lanes' arm makes eighteen temporaries one after another and sums
+// them; the odd lanes' arm leaves the sum alone. A named predicate is
+// rewritten only by the even lanes and masks an add after the join, and a
+// uniform value is updated once by each arm. No `.warps`: the room qtxc
+// gives each name first is what sixteen warps leave, none here, so names
+// share from the start and the count is the one liveness allows.
+TEST(Registers, divergent_arm_temporaries) {
+    auto small = canonical_profile();
+    small.rf_rows_per_bank = 2;
+    constexpr int temporaries = 18;
+    constexpr uint32_t bonus = 123, even_step = 3, odd_step = 5;
+    std::string source = R"(
+        sread  %lane, LANE_ID
+        mov    %sum, 0
+        setp.eq.u32 %pick, %lane, 1      ; lane 1 only
+        umov   %u, 0
+        andi   %bit, %lane, 1
+        setp.ne.u32 p0, %bit, 0
+        ssy    JOIN
+@p0     bra    ODD
+    )";
+    for (int k = 1; k <= temporaries; ++k) {
+        const auto t = "%t" + std::to_string(k);
+        source += "mov " + t + ", " + std::to_string(k) + "\nadd %sum, %sum, " + t + "\n";
+    }
+    source += "setp.ge.u32 %pick, %lane, 0\nuaddi %u, %u, " + std::to_string(even_step) + "\nsync\n" +
+              "ODD: uaddi %u, %u, " + std::to_string(odd_step) + "\nsync\n" +
+              "JOIN:\n@%pick addi %sum, %sum, " + std::to_string(bonus) + "\n" + R"(
+        ur2r   %both, %u
+        shli   %addr, %lane, 2
+        sts    [%addr], %sum
+        sts    [%addr + 64], %both
+        halt
+    )";
+    const auto kernel = compile(source, small);
+    require(kernel.register_count <= 6, "the arm's temporaries did not fit six registers: " +
+        std::to_string(kernel.register_count));
+    std::set<uint32_t> numbers;
+    for (int k = 1; k <= temporaries; ++k) numbers.insert(number_of(kernel.register_names, "t" + std::to_string(k)));
+    require(numbers.size() < temporaries, "every temporary has a register of its own");
+    nanosm::Machine machine(small, kernel, launch_warps(1));
+    machine.run();
+    const uint32_t arm_sum = temporaries * (temporaries + 1) / 2;
+    require_lanes(shmem_lanes(machine, 0),
+        [&](uint32_t lane) { return lane % 2 == 0 ? arm_sum + bonus : lane == 1 ? bonus : 0u; },
+        "the sum: the even lanes' arm and the predicate it rewrote; the odd lanes their own");
+    require_lanes(shmem_lanes(machine, 64), even_step + odd_step, "the uniform value both arms updated");
+}
+
+// A kernel that declares `.warps` and needs more registers than those warps
+// leave each is refused by qtxc, naming the rows it needs, the room and the
+// bank; without `.warps` it compiles and the launch decides. Seven values at
+// once on six vector registers for the one warp.
+TEST(Registers, too_many_for_declared_warps) {
+    auto small = canonical_profile();
+    small.rf_rows_per_bank = 2;
+    std::string body;
+    for (int k = 0; k < 7; ++k) body += "mov %v" + std::to_string(k) + ", " + std::to_string(k) + "\n";
+    for (int k = 0; k < 7; ++k) body += "addi %v" + std::to_string(k) + ", %v" + std::to_string(k) + ", 1\n";
+    body += "halt\n";
+    expect_error([&] { (void)nanosm::compile_qtx(".warps 1\n" + body, small); },
+        {"line ", " is r6, so each warp needs 3 rows of register-file bank 0 (7 vector registers on 3 banks); .warps 1 "
+                  "leaves each warp 2 rows of a bank (rf.rows_per_bank 2 / 1), room for 6 vector registers"},
+        "more registers than the declared warps leave");
+    const auto kernel = compile(body, small);
+    expect_error<nanosm::SimError>([&] { nanosm::Machine machine(small, kernel, launch_warps(1)); },
+        {"RF allocation cannot fit 1 active warps (bank 0)"}, "without .warps the launch refuses");
 }
 
 // A predicate may be a name. %p0 .. %p6 are p0 .. p6 themselves; any other

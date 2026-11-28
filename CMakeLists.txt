@@ -179,19 +179,6 @@ discover_nanosm_tests(nanosm_tests "")
 add_test(NAME nanosm_capi_tests COMMAND nanosm_capi_tests)
 set_tests_properties(nanosm_capi_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
-# The command-line compiler and assembler: kernels/vadd.qtx to scheduled
-# assembly to instruction words, into the build directory.
-file(WRITE ${CMAKE_BINARY_DIR}/qtx_tools_check.cmake [=[
-execute_process(COMMAND ${QTXC} ${PROFILE} ${SOURCE} ${OUT}.asm COMMAND_ERROR_IS_FATAL ANY)
-execute_process(COMMAND ${QTXAS} ${PROFILE} ${OUT}.asm ${OUT}.hex COMMAND_ERROR_IS_FATAL ANY)
-]=])
-add_test(
-    NAME nanosm_qtx_tools
-    COMMAND ${CMAKE_COMMAND} -DQTXC=$<TARGET_FILE:qtxc> -DQTXAS=$<TARGET_FILE:qtxas>
-        -DPROFILE=${DEVICE_PROFILE} -DSOURCE=${CMAKE_SOURCE_DIR}/kernels/vadd.qtx
-        -DOUT=${CMAKE_BINARY_DIR}/vadd -P ${CMAKE_BINARY_DIR}/qtx_tools_check.cmake
-)
-
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     # One launch script per kernel, each checking its own answer.

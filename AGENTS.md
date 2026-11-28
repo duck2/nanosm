@@ -13,12 +13,12 @@ people.
 
 ## Build and run
 
-    powershell -File scripts/build.ps1 -Fast     # build, fast tests
+    powershell -File scripts/build.ps1           # build
+    powershell -File scripts/build.ps1 -Test     # build, then every test (-Fast: the fast ones)
     python -B -m nanosm kernels/vadd.launch.py   # run one kernel and check its answer
 
-`scripts/build.ps1` without `-Fast` runs every test; `scripts/build_nosan.ps1` is the same
-with the sanitizer compiled out. Both must pass before a change to `src/` is done. A change
-to a kernel needs only its launch script to pass.
+`scripts/build_nosan.ps1` is the same with the sanitizer compiled out. Run both with `-Test`
+before a change to `src/` is done. A change to a kernel needs only its launch script to pass.
 
 ## Rules
 

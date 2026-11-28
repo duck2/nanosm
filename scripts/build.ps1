@@ -1,6 +1,7 @@
-# -Fast: run only the fast tests (ctest -LE slow) for iteration inside a
-# task. The default runs every test: it is the verification gate.
-param([switch]$Fast)
+# Builds. Tests run only when asked:
+#   -Test   every test
+#   -Fast   the fast tests only (ctest -LE slow), for iteration inside a task
+param([switch]$Test, [switch]$Fast)
 
 $ErrorActionPreference = 'Stop'
 
@@ -39,6 +40,8 @@ if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
 
 & $cmake --build build
 if ($LASTEXITCODE -ne 0) { throw 'cmake build failed' }
+
+if (-not ($Test -or $Fast)) { return }
 
 # Every unit test is its own ctest entry, so the run spreads over the cores.
 $ctest = Join-Path (Split-Path -Parent $cmake) 'ctest.exe'

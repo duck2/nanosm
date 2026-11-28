@@ -1,15 +1,16 @@
 # The sanitizer-OFF configuration in its own build dir (build_nosan):
 # NANOSM_SANITIZER=OFF compiles src/machine/sanitizer.hpp's Sanitizer to no-ops.
-# Its ctest runs the ordinary targets against the OFF library, every unit test
+# Its tests are the ordinary targets against the OFF library, every unit test
 # its own entry; the unit tests that expect a sanitizer panic are skipped
 # (GTEST_SKIP). The default build (scripts/build.ps1) builds an OFF twin too,
 # but only to prove it byte-identical (scripts/sanitizer_off_check.py, a slow
 # entry): this script is where the unit tests run one by one with the
 # sanitizer compiled out.
 
-# -Fast: run only the fast tests (ctest -LE slow) for iteration inside a
-# task. The default runs every test: it is the verification gate.
-param([switch]$Fast)
+# Builds. Tests run only when asked:
+#   -Test   every test
+#   -Fast   the fast tests only (ctest -LE slow), for iteration inside a task
+param([switch]$Test, [switch]$Fast)
 
 $ErrorActionPreference = 'Stop'
 
@@ -48,6 +49,8 @@ if ($LASTEXITCODE -ne 0) { throw 'cmake configure failed' }
 
 & $cmake --build build_nosan
 if ($LASTEXITCODE -ne 0) { throw 'cmake build failed' }
+
+if (-not ($Test -or $Fast)) { return }
 
 # Every unit test is its own ctest entry, so the run spreads over the cores.
 $ctest = Join-Path (Split-Path -Parent $cmake) 'ctest.exe'

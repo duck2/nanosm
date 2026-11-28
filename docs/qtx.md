@@ -167,18 +167,21 @@ Small print that the table leaves out:
   `umov %u, 1.0` (or `umov %u, 0x3F800000`), then `ur2r`.
 - The offset of an `atom.*.uni` is signed 14-bit (-8192 .. 8191).
 - In `fma d, a, b, c` either multiplicand may be uniform; the addend `c` may not.
-- A uniform instruction (`umov`, `uadd`, `usetp`, `bra.uni`, a barrier, the TMA, the tensor
-  core) is for the whole warp: it takes no `@p`, and running one while only some lanes are
-  active (inside an `ssy` .. `sync` arm) is a sanitizer `PANIC`. A per-lane instruction
-  with a uniform source is fine there.
+- No uniform instruction takes `@p` (a conditional `bra.uni` is the exception: its
+  predicate is the condition). Inside an `ssy` .. `sync` arm, where only some lanes are
+  active, uniform arithmetic (`umov`, `uadd`, `usetp`, ...) still runs: it happens once in
+  every arm that issues it, and `usetp` writes its predicate in the active lanes only. What
+  is a sanitizer `PANIC` there is anything that acts for the whole warp or reads lane 0:
+  `r2ur`, `bra.uni`, `lds.uni` / `ldg.uni`, the atomics, the barrier instructions, the TMA
+  and the tensor core. A per-lane instruction with a uniform source is fine.
 - `.reg %x<8>` names `%x0` .. `%x7` by appending the digit, so `.reg %s0<8>` gives `%s00`
   .. `%s07`; write `.reg %s0_<8>` for `%s0_0`.
-- Where only some lanes may be active (from a `@p bra` that splits the lanes to the `sync`
-  that brings them all back, as the divergence stack goes), qtxc treats every write as it
-  treats a masked one: the register's old value stays wanted, so a name first written there
-  holds its register from the kernel's start. Everywhere else a register is free again once
-  its name is dead. (qtxc shares a register between names only when the kernel would not
-  fit otherwise.)
+- A write under `@p` keeps the register's old value wanted: the lanes it skips still hold
+  it, so no other name may take that register meanwhile. Any other write replaces the value
+  in the lanes it writes, also inside an `ssy` .. `sync` arm, where the lanes that are off
+  keep theirs untouched; so a register is free again once its name is dead, divergent code
+  or not. (qtxc shares a register between names only when the kernel would not fit
+  otherwise.)
 
 ## Barriers and the engines
 
