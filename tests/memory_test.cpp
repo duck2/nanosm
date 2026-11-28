@@ -263,6 +263,73 @@ TEST(Memory, section_alias_waits_on_its_flag) {
     }
 }
 
+// A launch flag is waited on only where some path may not have named its
+// section yet. Four sections, so the flags are sb5, sb4, sb3 and sb2 (B) and
+// two ldg.v8 after a branch need a third depbar. With B named before the
+// branch, `umov %m, B` after the loads waits for nothing (B's flag is known
+// landed on every path, its counter an ordinary one). With one path to the
+// loads skipping that, it waits on B's flag, and on no load's depbar. Both
+// copy IN to OUT and complete B's phase.
+TEST(Memory, launch_flag_known_landed_across_a_branch) {
+    const auto& profile = canonical_profile();
+    for (const bool skip : {false, true}) {
+        const std::string source = std::string(R"(
+.warps 1
+.param ptr IN
+.param ptr OUT
+.param u32 N
+.mbar B, expect 1
+.reg %x<8>, %y<8>
+        ld.param.u32 %in, [IN]
+        ld.param.u32 %out, [OUT]
+        usread %w, WARP_ID
+        usetp.eq.u32 p0, %w, 0
+)") + (skip ? "@p0     bra.uni GO\n        umov %b, B\n" : "        umov %b, B\n@p0     bra.uni GO\n") + R"(
+GO:     sread  %lane, LANE_ID
+        shli   %off, %lane, 6
+        add    %p, %in, %off
+        add    %q, %out, %off
+        ldg.v8 %x0, [%p]
+        ldg.v8 %y0, [%p + 32]
+        umov   %m, B
+        mbar.arrive [%m]
+        stg.v8 [%q], %x0
+        stg.v8 [%q + 32], %y0
+        halt
+)";
+        const auto what = std::string(skip ? "one path skips naming B: " : "B named on every path: ");
+        const auto program = nanosm::compile_qtx(source, profile);
+        std::size_t named = program.instructions.size();
+        std::vector<std::size_t> loads;
+        for (std::size_t index = 0; index < program.instructions.size(); ++index) {
+            if (program.named_flags[index] != 0) named = index;
+            if (program.instructions[index].opcode == nanosm::Opcode::ldg_v8) loads.push_back(index);
+        }
+        require(loads.size() == 2 && named > loads[1], what + "the umov naming B is not after the two loads");
+        const auto& umov = program.instructions[named];
+        const auto flag = program.named_flags[named];
+        require(umov.control.wait_mask == (skip ? flag : 0u),
+            what + "'" + umov.text + "' waits on " + std::to_string(umov.control.wait_mask) + " (B's flag is " +
+            std::to_string(flag) + ")");
+        for (const auto load : loads) {
+            require((umov.control.wait_mask >> program.instructions[load].control.set_depbar & 1) == 0,
+                what + "'" + umov.text + "' waits on an ldg.v8's depbar");
+        }
+
+        const auto kernel = compile(source, profile);
+        auto launch = launch_warps(1);
+        auto& gmem = image_bytes(launch.gmem_image, 8192);
+        for (uint32_t word = 0; word < 256; ++word) write_u32(gmem, 4 * word, 0x1000 + word);
+        launch.args = {{"IN", uint64_t{0}}, {"OUT", uint64_t{4096}}, {"N", uint64_t{0}}};
+        nanosm::Machine machine(profile, kernel, std::move(launch));
+        machine.run();
+        for (uint32_t word = 0; word < 256; ++word) {
+            require(machine.read_gmem_u32(4096 + 4 * word) == 0x1000 + word, what + "OUT word " + std::to_string(word));
+        }
+        require(mbar_at(machine, kernel.sections.at(3).address).phase, what + "B's phase did not complete");
+    }
+}
+
 // `.mbar NAME[C]` is one section of C barriers, element i at NAME + 8 i and
 // written NAME[i]; naming any of it waits for the whole array, and an index
 // past its end is refused.

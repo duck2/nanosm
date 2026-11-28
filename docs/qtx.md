@@ -75,8 +75,8 @@ A kernel declares what a launch must give it, beside its code:
 - The host passes one argument per `.param` and writes global memory. It never touches
   shared memory or registers.
 - These lines reach shared memory by a copy that runs while the kernel has already started,
-  in the order written. An instruction that names one waits for it; code that names none
-  runs meanwhile.
+  in the order written. An instruction that names one waits for it, unless every path to it
+  has named that line before (then it has landed); code that names none runs meanwhile.
 - `ld.param.u32 %x, [COUNT]` (or `.f32`) reads a parameter into every lane. Of a `ptr` it
   reads the low word: a global address is one 32-bit register.
 - A name is its address in shared memory: `umov %m, FULL[1]`.
@@ -159,6 +159,26 @@ and compare rows, the second source (for `fma`, either multiplicand) may be a un
 | TMA | `tma.load.Nd [buffer], [DESC, coord0], [barrier]`; `tma.store.Nd [DESC, coord0], [buffer], [barrier]` |
 | tensor core | `mma.async.SHAPE [acc], [a, spacing], [b, spacing]`; `mma.async.init.SHAPE`; `mma.commit [barrier]`; `acc.ld`, `acc.st`, `acc.ld.v8`, `acc.st.v8` |
 | other | `ld.param.u32 d, [NAME]`, `ld.param.f32`; `wait` |
+
+Small print that the table leaves out:
+
+- An immediate of `mov`, `addi` and the other `...i` forms is signed 22-bit (-2097152 ..
+  2097151). A full 32-bit pattern, such as a float's bits, goes through the uniform file:
+  `umov %u, 1.0` (or `umov %u, 0x3F800000`), then `ur2r`.
+- The offset of an `atom.*.uni` is signed 14-bit (-8192 .. 8191).
+- In `fma d, a, b, c` either multiplicand may be uniform; the addend `c` may not.
+- A uniform instruction (`umov`, `uadd`, `usetp`, `bra.uni`, a barrier, the TMA, the tensor
+  core) is for the whole warp: it takes no `@p`, and running one while only some lanes are
+  active (inside an `ssy` .. `sync` arm) is a sanitizer `PANIC`. A per-lane instruction
+  with a uniform source is fine there.
+- `.reg %x<8>` names `%x0` .. `%x7` by appending the digit, so `.reg %s0<8>` gives `%s00`
+  .. `%s07`; write `.reg %s0_<8>` for `%s0_0`.
+- Where only some lanes may be active (from a `@p bra` that splits the lanes to the `sync`
+  that brings them all back, as the divergence stack goes), qtxc treats every write as it
+  treats a masked one: the register's old value stays wanted, so a name first written there
+  holds its register from the kernel's start. Everywhere else a register is free again once
+  its name is dead. (qtxc shares a register between names only when the kernel would not
+  fit otherwise.)
 
 ## Barriers and the engines
 

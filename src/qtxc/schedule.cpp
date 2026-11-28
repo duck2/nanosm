@@ -7,7 +7,7 @@
 // read depbar, which a later writer of their vector sources waits on; the
 // shared and global stores share one completion depbar and the acc.st's
 // another, while one is free), a wait on a launch flag for an instruction that names a section of
-// the launch block (flag_pending below), a full drain at
+// the launch block where some path to it has not named it yet (flag_pending below), a full drain at
 // every branch and sync, a loop body scheduled as a jump enters it (LoopEntry), and
 // qtx's wait as a nop waiting for every live depbar (no drain).
 // schedule_fixed_stalls is the same stall pass for hand assembly. It does not parse (parse.cpp), write the text (assemble.cpp) or
@@ -190,6 +190,47 @@ struct LoopEntry {
     }
 };
 
+// The launch flags known landed as each instruction issues (a depbar mask):
+// those that, on every path from the kernel's start to it, an instruction
+// naming their section has already issued for. A flag's counter is 1 at
+// reset and the launch copy lowers it once; a load given the same counter
+// adds one and takes one off, so the counter is at zero only once the copy
+// has lowered it, and stays landed after. An instruction naming a section
+// waits on the flag wherever the flag is pending (compile_qtx), and a warp
+// issues in order, so once it has issued the flag has landed for every
+// instruction after it on that path. A forward dataflow over the control
+// flow (control_successors: a sync's every possible pop included): the
+// first instruction has none; another the flags known landed after every
+// instruction that may go to it (none when nothing goes to it); an
+// instruction adds the flags it names.
+std::vector<uint8_t> known_landed_flags(const AssemblyProgram& program) {
+    const auto& instructions = program.instructions;
+    const auto count = instructions.size();
+    const auto popped = sync_targets(instructions);
+    std::vector<std::vector<std::size_t>> from(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        for (const auto next : control_successors(instructions, index, popped)) {
+            if (next < count) from[next].push_back(index);
+        }
+    }
+    constexpr uint8_t every = 0x3f;
+    std::vector<uint8_t> landed(count, every);
+    for (bool changed = true; changed;) {
+        changed = false;
+        for (std::size_t index = 0; index < count; ++index) {
+            uint8_t known = index == 0 || from[index].empty() ? 0 : every;
+            for (const auto before : from[index]) {
+                known &= static_cast<uint8_t>(landed[before] | program.named_flags[before]);
+            }
+            if (known != landed[index]) {
+                landed[index] = known;
+                changed = true;
+            }
+        }
+    }
+    return landed;
+}
+
 } // namespace
 
 AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profile) {
@@ -204,17 +245,26 @@ AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profil
     // Launch flags (docs/qtx.md "Launch"): a depbar the launch counted once in
     // every warp before the first instruction, decremented when the launch
     // copy has delivered its part of the launch block. flag_pending[b]: on
-    // the path to this instruction nothing has waited on flag b yet, so its
-    // count may still be there. An instruction that names a section waits on
-    // the section's flag while it is pending; that wait proves it gone for
-    // the straight-line code after. Any label may be entered from a path
-    // that has not waited, and so may the instruction after a branch or a
-    // sync: there every flag is pending again (a wait on a counter at zero
-    // costs nothing). Flags are not the warp's own work: a branch, a halt or
-    // qtx's wait do not wait for them, and the code that names no section
-    // never does.
+    // some path to this instruction nothing may have waited on flag b yet,
+    // so its count may still be there. An instruction that names a section
+    // waits on the section's flag while it is pending; that wait, and any
+    // other wait on the counter, proves it gone for the straight-line code
+    // after. A label may be entered from another path, and the instruction
+    // after a branch or a sync follows a jump: there the flags pending are
+    // those not known landed (known_landed_flags: named on every path to it);
+    // a pending flag's counter is not given to a load while a free one is
+    // left. Flags are not the warp's own work: a branch, a halt or qtx's wait
+    // do not wait for them, and the code that names no section never does.
     std::array<bool, 6> launch_flag{};
     for (const auto& flag : program.flags) launch_flag[flag.bar] = true;
+    const auto landed = known_landed_flags(program);
+    const auto pending_at = [&](std::size_t index) {
+        auto pending = launch_flag;
+        for (uint8_t bar = 0; bar < 6; ++bar) {
+            if (index < landed.size() && (landed[index] >> bar & 1) != 0) pending[bar] = false;
+        }
+        return pending;
+    };
     std::array<bool, 6> flag_pending = launch_flag;
     std::vector<bool> labelled(program.instructions.size(), false);
     for (const auto& label : program.labels) {
@@ -372,8 +422,8 @@ AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profil
             previous_vtime = 0;
             vtime = 0;
         }
-        // A label: some path may arrive here without having waited on a flag.
-        if (labelled[index]) flag_pending = launch_flag;
+        // A label: another path may arrive here; what every path has waited on.
+        if (labelled[index]) flag_pending = pending_at(index);
         check_instruction(inst, profile, "line " + std::to_string(inst.line));
         uint8_t wait_mask = 0;
         for (const auto source : vector_sources(inst)) {
@@ -505,7 +555,7 @@ AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profil
             // fall-through, whatever pc a sync pops --
             // therefore begins with clean timing state.
             live.fill(false);
-            flag_pending = launch_flag;
+            flag_pending = pending_at(index + 1);
             pending_register.fill(std::nullopt);
             pending_async_read_mask.fill(0);
             acc_store_mask = 0;

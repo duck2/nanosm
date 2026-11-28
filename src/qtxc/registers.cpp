@@ -18,8 +18,10 @@
 //      copied is one the innermost loop does not write, when there is one. A
 //      warning says so, and whether a copy made before the loop would do.
 //   3. Who may share a number. A name holds its value from a write to the
-//      last read that needs it (liveness over the kernel's control flow);
-//      two names that never hold a value at the same time may share.
+//      last read that needs it (liveness over the kernel's control flow; a
+//      write under a mask, or one that may run while only some lanes are
+//      active, keeps the old value wanted); two names that never hold a
+//      value at the same time may share.
 //   4. Numbers. Every name gets a number of its own while the file has
 //      room (a shared number makes one name's write wait for the other's
 //      reads, which the scheduler then pays for); names share only when it
@@ -32,6 +34,7 @@
 
 #include <algorithm>
 #include <array>
+#include <compare>
 #include <map>
 #include <numeric>
 #include <regex>
@@ -365,26 +368,90 @@ std::string replace_source(const Instruction& inst, const std::string& name, con
 
 // ---- 3. who holds a value when ----
 
-// Where control may go from instruction `index`.
-std::vector<std::size_t> successors(
-    const std::vector<Instruction>& instructions, std::size_t index, const std::vector<std::size_t>& popped) {
-    const auto& inst = instructions[index];
-    std::vector<std::size_t> result;
-    const bool has_next = index + 1 < instructions.size();
-    if (inst.opcode == Opcode::halt) return result;
-    if (is_branch(inst.opcode)) {
-        result.push_back(static_cast<std::size_t>(static_cast<int64_t>(index) + 1 + inst.imm / 8));
-        // A predicate makes it conditional (bra.uni) or a split (bra).
-        if (has_write_mask(inst) && has_next) result.push_back(index + 1);
-        return result;
+// The instructions a warp may issue while only some of its lanes are active
+// (src/machine/branch.cpp). Every warp starts at the first instruction with
+// every lane on and an empty divergence stack. A state is the pc, whether the
+// active mask is full, and the stack, each entry its pc and whether its mask
+// is full: an ssy pushes (its label, the active mask); a sync pops the top
+// entry and goes to its pc under its mask; a bra with a predicate goes three
+// ways, as the lanes decide: none taken (the next instruction, the mask
+// unchanged), every one taken (the target, unchanged), some (it pushes
+// (target, the taken lanes) and goes on under the falling ones, both not
+// full); a plain bra jumps, bra.uni jumps and, with a predicate, falls
+// through; halt ends. A sync on an empty stack and a push onto a full one are
+// the machine's PANICs and end the path. A subset of a mask that is not full
+// is not full, so "full" is exact for every run, and since every branch
+// outcome is followed, every state a run can reach is visited. When there
+// are more states than `budget`, every instruction is counted.
+std::vector<bool> partial_mask_instructions(const std::vector<Instruction>& instructions, uint32_t stack_entries) {
+    struct Entry {
+        std::size_t pc = 0;
+        bool full = true;
+        auto operator<=>(const Entry&) const = default;
+    };
+    struct State {
+        std::size_t pc = 0;
+        bool full = true;
+        std::vector<Entry> stack;
+        auto operator<=>(const State&) const = default;
+    };
+    constexpr std::size_t budget = 65536;
+    std::vector<bool> partial(instructions.size(), false);
+    bool uses_stack = false;
+    for (const auto& inst : instructions) uses_stack = uses_stack || uses_divergence_stack(inst);
+    if (!uses_stack) return partial;
+    std::set<State> seen;
+    std::vector<State> work;
+    bool exhausted = false;
+    const auto visit = [&](State state) {
+        if (state.pc >= instructions.size() || exhausted) return;
+        if (seen.size() >= budget) {
+            exhausted = true;
+            return;
+        }
+        if (seen.insert(state).second) work.push_back(std::move(state));
+    };
+    visit(State{});
+    while (!work.empty() && !exhausted) {
+        auto state = std::move(work.back());
+        work.pop_back();
+        if (!state.full) partial[state.pc] = true;
+        const auto& inst = instructions[state.pc];
+        const auto next = state.pc + 1;
+        const auto displaced = static_cast<int64_t>(state.pc) + 1 + inst.imm / 8;
+        const auto target = displaced < 0 ? instructions.size() : static_cast<std::size_t>(displaced);
+        const auto with = [&](std::size_t pc, bool full, std::vector<Entry> stack) {
+            visit(State{pc, full, std::move(stack)});
+        };
+        if (inst.opcode == Opcode::halt) continue;
+        if (inst.opcode == Opcode::ssy) {
+            if (state.stack.size() >= stack_entries) continue;
+            auto stack = state.stack;
+            stack.push_back({target, state.full});
+            with(next, state.full, std::move(stack));
+        } else if (inst.opcode == Opcode::sync) {
+            if (state.stack.empty()) continue;
+            auto stack = state.stack;
+            const auto top = stack.back();
+            stack.pop_back();
+            with(top.pc, top.full, std::move(stack));
+        } else if (is_divergent_branch(inst)) {
+            with(next, state.full, state.stack);
+            with(target, state.full, state.stack);
+            if (state.stack.size() < stack_entries) {
+                auto stack = state.stack;
+                stack.push_back({target, false});
+                with(next, false, std::move(stack));
+            }
+        } else if (is_branch(inst.opcode)) {
+            with(target, state.full, state.stack);
+            if (has_write_mask(inst)) with(next, state.full, state.stack);
+        } else {
+            with(next, state.full, state.stack);
+        }
     }
-    if (inst.opcode == Opcode::sync) {
-        // Wherever the entry it pops says: any label an ssy or a masked bra
-        // names (the instruction after the sync, when that is the label).
-        result = popped;
-    }
-    if (has_next) result.push_back(index + 1);
-    return result;
+    if (exhausted) partial.assign(instructions.size(), true);
+    return partial;
 }
 
 struct Liveness {
@@ -398,13 +465,7 @@ struct Liveness {
 template <typename Uses, typename Defines>
 Liveness liveness(
     const std::vector<Instruction>& instructions, std::size_t places, const Uses& uses, const Defines& defines) {
-    std::vector<std::size_t> popped;
-    for (std::size_t index = 0; index < instructions.size(); ++index) {
-        const auto& inst = instructions[index];
-        if (inst.opcode == Opcode::ssy || is_divergent_branch(inst)) {
-            popped.push_back(static_cast<std::size_t>(static_cast<int64_t>(index) + 1 + inst.imm / 8));
-        }
-    }
+    const auto popped = sync_targets(instructions);
     Liveness result;
     result.in.assign(instructions.size(), Bits(places));
     result.out.assign(instructions.size(), Bits(places));
@@ -413,7 +474,7 @@ Liveness liveness(
     std::vector<Bits> killed(instructions.size(), Bits(places));
     std::vector<std::vector<std::size_t>> next(instructions.size());
     for (std::size_t index = 0; index < instructions.size(); ++index) {
-        next[index] = successors(instructions, index, popped);
+        next[index] = control_successors(instructions, index, popped);
         for (const auto place : uses(index)) used[index].set(place);
         for (const auto& [place, whole] : defines(index)) {
             result.defined[index].set(place);
@@ -721,13 +782,13 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
             }
         }
 
-        // 3. Liveness. A vector write is partial when the instruction is
-        // masked, and -- since the active mask may be partial anywhere in a
-        // kernel that uses the divergence stack -- everywhere in such a
-        // kernel; a copy's scratch is written and read under one mask, so it
-        // is whole.
-        bool diverges = false;
-        for (const auto& inst : instructions) diverges = diverges || uses_divergence_stack(inst);
+        // 3. Liveness. A vector write is partial (the old value stays
+        // wanted) when the instruction is masked, or when it may run while
+        // only some lanes are active (partial_mask_instructions: from a
+        // divergent bra that splits the lanes to the sync that brings them
+        // back, as the divergence stack goes); a copy's scratch is written and
+        // read under one mask, so it is whole.
+        const auto partial_mask = partial_mask_instructions(instructions, profile.core_divergence_stack_entries);
         std::vector<Slots> slots;
         for (const auto& inst : instructions) slots.push_back(register_slots(inst));
         const auto places_of = [&](std::size_t index, Kind kind, bool written) {
@@ -741,7 +802,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                     bool whole = true;
                     if (written && kind == Kind::vector) {
                         const bool masked = has_write_mask(inst) && can_be_masked(inst.opcode);
-                        whole = program.vector_registers[place].scratch || !(masked || diverges);
+                        whole = program.vector_registers[place].scratch || !(masked || partial_mask[index]);
                     }
                     result.emplace_back(place, whole);
                 }
@@ -771,9 +832,9 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
         // Predicates with a name (%odd): each gets one of p0 .. p6 that the
         // kernel does not name by number, its own while there are enough,
         // shared otherwise between names that never hold a value at the
-        // same time (the same liveness; a masked setp, and any predicate
-        // write in a kernel that uses the divergence stack, keeps the old
-        // value alive in the lanes it skips).
+        // same time (the same liveness; a masked setp, and a predicate write
+        // that may run under a partial active mask, keeps the old value alive
+        // in the lanes it skips).
         std::vector<uint8_t> predicate_number(program.predicate_names.size(), 0);
         if (!program.predicate_names.empty()) {
             const auto count = program.predicate_names.size();
@@ -792,7 +853,7 @@ void allocate_registers(AssemblyProgram& program, const DeviceProfile& profile) 
                 const auto& inst = instructions[index];
                 if (const auto dst = predicate_destination(inst); dst.has_value() && *dst >= 8) {
                     const bool masked = has_write_mask(inst) && can_be_masked(inst.opcode);
-                    result.emplace_back(*dst - 8u, !(masked || diverges));
+                    result.emplace_back(*dst - 8u, !(masked || partial_mask[index]));
                 }
                 return result;
             };

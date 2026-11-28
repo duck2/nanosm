@@ -356,6 +356,53 @@ TEST(Registers, sharing) {
         "a masked write's skipped lanes beside a shared register");
 }
 
+// A kernel with a divergent part: only the instructions that may run while
+// some lanes are off keep a written register's old value wanted. On six
+// vector registers, a dozen temporaries in the straight-line part share
+// (each is dead after its sum), and around the ssy / bra / sync the lanes
+// that are off keep their values: %w, written whole by the even lanes only,
+// still holds the odd lanes' 3 at the join.
+TEST(Registers, sharing_beside_divergence) {
+    auto small = canonical_profile();
+    small.rf_rows_per_bank = 2;
+    std::string source = R"(
+        .warps 1
+        sread  %lane, LANE_ID
+        mov    %acc, 0
+    )";
+    for (int k = 0; k < 12; ++k) {
+        const auto t = "%t" + std::to_string(k);
+        source += "mov " + t + ", " + std::to_string(50 + k) + "\naddi " + t + ", " + t + ", 1\nadd %acc, %acc, " + t + "\n";
+    }
+    source += R"(
+        andi   %bit, %lane, 1
+        setp.ne.u32 p0, %bit, 0
+        mov    %x, 7
+        mov    %w, 3
+        ssy    JOIN
+@p0     bra    ODD
+        addi   %x, %x, 100            ; even lanes
+        mov    %w, 5
+        sync
+ODD:    addi   %x, %x, 200            ; odd lanes
+        sync
+JOIN:   add    %s, %x, %w
+        add    %out, %s, %acc
+        halt
+    )";
+    const auto kernel = compile(source, small);
+    require(kernel.register_count <= 6, "the straight-line temporaries did not share registers");
+    std::set<uint32_t> numbers;
+    for (int k = 0; k < 12; ++k) numbers.insert(number_of(kernel.register_names, "t" + std::to_string(k)));
+    require(numbers.size() < 12, "every temporary has a register of its own");
+    nanosm::Machine machine(small, kernel, launch_warps(1));
+    machine.run();
+    // 678 = 51 + 52 + ... + 62.
+    require_lanes(machine, number_of(kernel.register_names, "out"),
+        [](uint32_t lane) { return lane % 2 == 1 ? 678u + 207u + 3u : 678u + 107u + 5u; },
+        "the sum after the join, beside shared registers");
+}
+
 // A predicate may be a name. %p0 .. %p6 are p0 .. p6 themselves; any other
 // %name in a predicate position gets one of the predicates the kernel does
 // not name by number. A name is a register or a predicate, not both, and

@@ -35,6 +35,11 @@ bool is_branch(Opcode opcode);
 bool transfers_control(Opcode opcode);
 bool has_displacement(Opcode opcode);
 uint16_t register_count(const AssemblyProgram& program);
+// The kernel's control flow (metadata.cpp), which liveness and the launch
+// flags' dataflow share.
+std::vector<std::size_t> sync_targets(const std::vector<Instruction>& instructions);
+std::vector<std::size_t> control_successors(
+    const std::vector<Instruction>& instructions, std::size_t index, const std::vector<std::size_t>& popped);
 
 // The directives beside the code (directives.cpp): `.warps`, the sections
 // `.param`, `.mbar`, `.data`, and `.flag`. `tail` is the line after the
