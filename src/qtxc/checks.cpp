@@ -167,16 +167,30 @@ void check_rules(const Instruction& inst, const DeviceProfile& profile, const st
 // in this order: the profile has its unit (mbar.try_wait, tma); a write mask
 // only where it can be (check_write_mask); the set depbar field, a vector
 // memory form's offset and read depbar (check_depbar_and_offset_fields); the
-// divergence stack; the
-// one-round RF read; an mma.async's shape and row spacings; an acc.ld /
-// acc.st's words per row; ldg.v8 / stg.v8's sectors. qtxc's scheduler and
-// the assembler apply it per source line (`where` is "line N"), kernel load
-// per pc (check_kernel).
+// divergence stack; the one-round RF read; an mma.async's shape and row
+// spacings; an acc.ld / acc.st's words per row; ldg.v8 / stg.v8's sectors;
+// and source-level immediate bounds for TMA descriptors and mbar operations.
+// qtxc's scheduler and the assembler apply it per source line (`where` is
+// "line N"); kernel load applies check_rules per pc (check_kernel).
 void check_instruction(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (const auto refusal = unsupported_by_profile(inst, profile); refusal.has_value()) {
         throw SimError(where + ": " + *refusal);
     }
     check_rules(inst, profile, where);
+    if (is_tma_opcode(inst.opcode) &&
+        (inst.imm < 0 || inst.imm % 64 != 0 || static_cast<uint64_t>(inst.imm) + 64 > profile.shmem_bytes)) {
+        throw SimError(where + ": tma descriptor address must be 64-byte aligned and in shmem");
+    }
+    if (inst.opcode == Opcode::mbar_init_i && (inst.imm <= 0 || inst.imm > 0x7fff)) {
+        throw SimError(where + ": mbar expected count must be 1..32767");
+    }
+    if (inst.opcode == Opcode::mbar_arrive_expect_tx_i && inst.imm < 0) {
+        throw SimError(where + ": mbar tx byte count cannot be negative");
+    }
+    if ((inst.opcode == Opcode::mbar_test_wait_i || inst.opcode == Opcode::mbar_try_wait_i) &&
+        inst.imm != 0 && inst.imm != 1) {
+        throw SimError(where + ": mbar parity must be 0 or 1");
+    }
 }
 
 } // namespace qtxc_internal

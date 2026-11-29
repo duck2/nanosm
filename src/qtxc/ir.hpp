@@ -135,6 +135,34 @@ struct Cfg {
     std::vector<std::size_t> block_of;
 };
 
+struct BlockLoop {
+    uint32_t id = 0;     // 1-based loop id (matches BlockLoops::loop_id)
+    uint32_t depth = 0;  // nesting depth (1 = outermost)
+    uint32_t parent = 0; // enclosing loop id, or 0 for outermost
+    std::vector<std::size_t> blocks;  // basic blocks in this cyclic SCC
+    std::vector<std::size_t> entries; // blocks in `blocks` entered from outside (or block 0)
+};
+
+// Reachability, reverse post-order, and nested cyclic-SCC loop analysis over Cfg::blocks.
+struct BlockLoops {
+    std::vector<bool> reachable;
+    std::vector<std::size_t> rpo;
+    std::vector<std::size_t> rpo_pos;
+    // Innermost cyclic SCC containing each block (0 = outside all loops).
+    std::vector<uint32_t> loop_id;
+    std::vector<BlockLoop> loops;
+    // Parallel to cfg.blocks[b].succs: greatest loop depth entered by this edge (0 = not a loop entry).
+    std::vector<std::vector<uint32_t>> entry_depth;
+
+    [[nodiscard]] uint32_t entry_depth_of(const Cfg& cfg, std::size_t pred, std::size_t succ) const {
+        const auto& succs = cfg.blocks[pred].succs;
+        for (std::size_t k = 0; k < succs.size(); ++k) {
+            if (succs[k] == succ) return entry_depth[pred][k];
+        }
+        return 0;
+    }
+};
+
 struct WrittenBefore {
     std::vector<bool> reached;
     std::vector<BitSet> in;
@@ -142,6 +170,7 @@ struct WrittenBefore {
 
 Cfg build_cfg(const IrProgram& ir);
 Cfg build_cfg(const std::vector<Instruction>& instructions);
+BlockLoops analyze_loops(const Cfg& cfg);
 WrittenBefore written_before(const Cfg& cfg, const std::vector<BitSet>& writes, std::size_t places);
 
 } // namespace qtxc_internal

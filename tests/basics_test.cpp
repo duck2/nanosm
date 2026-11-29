@@ -1009,3 +1009,59 @@ TEST(Basics, early_launch_read_panics) {
     expect_panic(probing, {"the launch copy"}, "an early barrier probe");
 #endif
 }
+
+// Hand assembly: a register index overflowing unsigned long produces the same
+// line-numbered SimError as r256 / ur32, not an uncaught std::out_of_range("stoul").
+TEST(Basics, assembler_rejects_overflowing_register_index) {
+    const auto& profile = canonical_profile();
+    const auto check = [&](const std::string& inst, std::initializer_list<std::string_view> needles,
+                           const std::string& what) {
+        const auto text = hand_asm(profile, "mov r0, 0\n" + inst + "\nhalt\n");
+        const auto message = error_of<nanosm::SimError>([&] { (void)nanosm::assemble_asm(text, profile); }, what);
+        require_mentions(message, needles, what);
+        require(message.find("stoul") == std::string::npos, what + " leaked stoul: " + message);
+    };
+    check("mov r999999999999999999999, 1", {"line 3:", "register must fit eight bits"}, "overflowing vector register");
+    check("umov ur999999999999999999999, 1", {"line 3:", "ur999999999999999999999", "outside this profile's"},
+        "overflowing uniform register");
+}
+
+// qtxc checks mbar immediate bounds per instruction and reports the QTX source
+// line rather than letting the emitted assembly fail later in assemble_asm.
+TEST(Basics, qtxc_refuses_negative_mbar_tx_count_at_source_line) {
+    const auto& profile = canonical_profile();
+    const std::string direct =
+        ".mbar GATE, expect 1\n"
+        "; pad line 2\n"
+        "umov %bar, GATE\n"
+        "mbar.arrive.expect_tx [%bar], -64\n"
+        "halt\n";
+    expect_error<nanosm::SimError>([&] { (void)nanosm::compile_qtx(direct, profile); },
+        {"line 4:", "mbar tx byte count cannot be negative"}, "negative literal mbar.arrive.expect_tx in compile_qtx");
+
+    const std::string named =
+        ".mbar GATE, expect 1\n"
+        ".equ NEG, -8\n"
+        "; pad line 3\n"
+        "umov %bar, GATE\n"
+        "mbar.arrive.expect_tx [%bar], NEG\n"
+        "halt\n";
+    expect_error<nanosm::SimError>([&] { (void)nanosm::compile_qtx(named, profile); },
+        {"line 5:", "mbar tx byte count cannot be negative"}, "negative .equ mbar.arrive.expect_tx in compile_qtx");
+
+    const std::string bad_init =
+        ".mbar GATE, expect 1\n"
+        "umov %bar, GATE\n"
+        "mbar.init [%bar], 0\n"
+        "halt\n";
+    expect_error<nanosm::SimError>([&] { (void)nanosm::compile_qtx(bad_init, profile); },
+        {"line 3:", "mbar expected count must be 1..32767"}, "zero mbar.init in compile_qtx");
+
+    const std::string bad_parity =
+        ".mbar GATE, expect 1\n"
+        "umov %bar, GATE\n"
+        "mbar.try_wait p0, [%bar], 2\n"
+        "halt\n";
+    expect_error<nanosm::SimError>([&] { (void)nanosm::compile_qtx(bad_parity, profile); },
+        {"line 3:", "mbar parity must be 0 or 1"}, "out-of-range mbar.try_wait parity in compile_qtx");
+}

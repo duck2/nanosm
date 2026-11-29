@@ -5,6 +5,7 @@
 
 #include "qtxc/internal.hpp"
 
+#include <limits>
 #include <regex>
 #include <sstream>
 #include <tuple>
@@ -12,6 +13,15 @@
 
 namespace nanosm {
 namespace {
+
+std::optional<uint32_t> parse_reg_index(std::string_view digits) {
+    uint32_t value = 0;
+    for (const char c : digits) {
+        if (value > (std::numeric_limits<uint32_t>::max() - 9u) / 10u) return std::nullopt;
+        value = value * 10u + static_cast<uint32_t>(c - '0');
+    }
+    return value;
+}
 
 std::pair<uint8_t, bool> parse_phys_pred(const std::string& text, uint32_t line) {
     auto value = text;
@@ -71,9 +81,9 @@ struct PhysBinder final : RegBinder {
 
     uint32_t vreg(const std::string& text, uint32_t line) override {
         if (!is_phys_reg(text)) throw SimError("line " + std::to_string(line) + ": expected register, got '" + text + "'");
-        const auto value = std::stoul(text.substr(1));
-        if (value > 255) throw SimError("line " + std::to_string(line) + ": register must fit eight bits");
-        return static_cast<uint32_t>(value);
+        const auto value = parse_reg_index(std::string_view(text).substr(1));
+        if (!value.has_value() || *value > 255) throw SimError("line " + std::to_string(line) + ": register must fit eight bits");
+        return *value;
     }
 
     uint32_t ureg(const std::string& text, uint32_t line) override {
@@ -81,12 +91,12 @@ struct PhysBinder final : RegBinder {
             throw SimError("line " + std::to_string(line) + ": expected uniform register (ur0..ur" +
                 std::to_string(profile.urf_registers - 1) + "), got '" + text + "'");
         }
-        const auto value = std::stoul(text.substr(2));
-        if (value >= profile.urf_registers) {
+        const auto value = parse_reg_index(std::string_view(text).substr(2));
+        if (!value.has_value() || *value >= profile.urf_registers) {
             throw SimError("line " + std::to_string(line) + ": uniform register '" + text +
                 "' is outside this profile's " + std::to_string(profile.urf_registers) + " (urf.registers)");
         }
-        return static_cast<uint32_t>(value);
+        return *value;
     }
 
     uint32_t pred_dst(const std::string& text, const std::string& what, uint32_t line) override {
@@ -327,19 +337,6 @@ Kernel assemble_asm(std::string_view source, const DeviceProfile& profile) {
         }
         if (is_mbar_predicate_writer(inst.opcode) && inst.dst >= 7) throw SimError(at + ": mbar wait predicate destination must be p0..p6");
         check_instruction(inst, profile, at);
-        if (is_tma_opcode(inst.opcode) &&
-            (inst.imm < 0 || inst.imm % 64 != 0 || static_cast<uint64_t>(inst.imm) + 64 > profile.shmem_bytes)) {
-            throw SimError(at + ": tma descriptor address must be 64-byte aligned and in shmem");
-        }
-        if (inst.opcode == Opcode::mbar_init_i && (inst.imm <= 0 || inst.imm > 0x7fff)) {
-            throw SimError(at + ": mbar expected count must be 1..32767");
-        }
-        if (inst.opcode == Opcode::mbar_arrive_expect_tx_i && inst.imm < 0) {
-            throw SimError(at + ": mbar tx byte count cannot be negative");
-        }
-        if ((inst.opcode == Opcode::mbar_test_wait_i || inst.opcode == Opcode::mbar_try_wait_i) && inst.imm != 0 && inst.imm != 1) {
-            throw SimError(at + ": mbar parity must be 0 or 1");
-        }
         if (has_displacement(inst.opcode)) {
             const auto target = static_cast<int64_t>(index + 1) * 8 + inst.imm;
             if (inst.imm % 8 != 0 || target < 0 || static_cast<uint64_t>(target / 8) >= program.instructions.size()) {

@@ -1,9 +1,10 @@
-// Control-flow graph, dataflow reachability, opcode classification, and
-// physical register counting for src/qtxc/.
+// Control-flow graph, block loop analysis, dataflow reachability, opcode
+// classification, and physical register counting for src/qtxc/.
 
 #include "qtxc/internal.hpp"
 
 #include <algorithm>
+#include <limits>
 
 namespace nanosm {
 namespace qtxc_internal {
@@ -130,6 +131,109 @@ Cfg build_cfg_impl(std::size_t count, const Fetch& fetch) {
     return cfg;
 }
 
+void mark_loop_entries(
+    const Cfg& cfg, const std::vector<std::size_t>& nodes, uint32_t depth, uint32_t parent, BlockLoops& info) {
+    if (nodes.empty()) return;
+    const auto num_blocks = cfg.blocks.size();
+    std::vector<bool> in_set(num_blocks, false);
+    for (const auto b : nodes) in_set[b] = true;
+
+    // Iterative Tarjan SCC over the subgraph induced by `nodes`.
+    constexpr uint32_t unvisited = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> disc(num_blocks, unvisited), low(num_blocks, 0);
+    std::vector<bool> on_stack(num_blocks, false);
+    std::vector<std::size_t> tarjan_stack;
+    std::vector<std::vector<std::size_t>> sccs;
+    uint32_t timer = 0;
+
+    struct Frame {
+        std::size_t b = 0;
+        std::size_t next = 0;
+    };
+    std::vector<Frame> dfs;
+    for (const auto start : nodes) {
+        if (disc[start] != unvisited) continue;
+        disc[start] = low[start] = timer++;
+        tarjan_stack.push_back(start);
+        on_stack[start] = true;
+        dfs.push_back({start, 0});
+        while (!dfs.empty()) {
+            auto& top = dfs.back();
+            const auto& succs = cfg.blocks[top.b].succs;
+            if (top.next < succs.size()) {
+                const auto s = succs[top.next++];
+                if (!in_set[s]) continue;
+                if (disc[s] == unvisited) {
+                    disc[s] = low[s] = timer++;
+                    tarjan_stack.push_back(s);
+                    on_stack[s] = true;
+                    dfs.push_back({s, 0});
+                } else if (on_stack[s]) {
+                    low[top.b] = std::min(low[top.b], disc[s]);
+                }
+            } else {
+                const auto b = top.b;
+                dfs.pop_back();
+                if (!dfs.empty()) low[dfs.back().b] = std::min(low[dfs.back().b], low[b]);
+                if (low[b] == disc[b]) {
+                    std::vector<std::size_t> comp;
+                    for (;;) {
+                        const auto w = tarjan_stack.back();
+                        tarjan_stack.pop_back();
+                        on_stack[w] = false;
+                        comp.push_back(w);
+                        if (w == b) break;
+                    }
+                    sccs.push_back(std::move(comp));
+                }
+            }
+        }
+    }
+
+    for (const auto& comp : sccs) {
+        bool cyclic = comp.size() > 1;
+        if (!cyclic) {
+            const auto b = comp[0];
+            const auto& succs = cfg.blocks[b].succs;
+            cyclic = std::find(succs.begin(), succs.end(), b) != succs.end();
+        }
+        if (!cyclic) continue;
+
+        const uint32_t lid = static_cast<uint32_t>(info.loops.size()) + 1;
+        std::vector<bool> in_comp(num_blocks, false);
+        for (const auto b : comp) {
+            in_comp[b] = true;
+            info.loop_id[b] = lid;
+        }
+
+        std::vector<bool> is_entry(num_blocks, false);
+        std::vector<std::size_t> entries;
+        for (const auto v : comp) {
+            if (v == 0) is_entry[v] = true;
+            for (const auto u : cfg.blocks[v].preds) {
+                if (!info.reachable[u] || in_comp[u]) continue;
+                is_entry[v] = true;
+                const auto& succs = cfg.blocks[u].succs;
+                for (std::size_t k = 0; k < succs.size(); ++k) {
+                    if (succs[k] == v) info.entry_depth[u][k] = std::max(info.entry_depth[u][k], depth);
+                }
+            }
+            if (is_entry[v]) entries.push_back(v);
+        }
+        info.loops.push_back({lid, depth, parent, comp, std::move(entries)});
+
+        // Remove entry blocks to break outer cycles and find strictly nested loops.
+        std::vector<std::size_t> inner;
+        inner.reserve(comp.size());
+        for (const auto b : comp) {
+            if (!is_entry[b]) inner.push_back(b);
+        }
+        if (inner.size() < comp.size() && !inner.empty()) {
+            mark_loop_entries(cfg, inner, depth + 1, lid, info);
+        }
+    }
+}
+
 } // namespace
 
 Cfg build_cfg(const IrProgram& ir) {
@@ -148,6 +252,45 @@ Cfg build_cfg(const std::vector<Instruction>& instructions) {
             ? static_cast<int64_t>(i) + 1 + inst.imm / 8 : -1;
         return {inst.opcode, has_write_mask(inst), target};
     });
+}
+
+BlockLoops analyze_loops(const Cfg& cfg) {
+    BlockLoops info;
+    const auto num_blocks = cfg.blocks.size();
+    info.reachable.assign(num_blocks, false);
+    info.rpo_pos.assign(num_blocks, num_blocks);
+    info.loop_id.assign(num_blocks, 0);
+    info.entry_depth.resize(num_blocks);
+    for (std::size_t b = 0; b < num_blocks; ++b) info.entry_depth[b].assign(cfg.blocks[b].succs.size(), 0);
+    if (num_blocks == 0) return info;
+
+    struct Frame {
+        std::size_t b = 0;
+        std::size_t next = 0;
+    };
+    std::vector<Frame> stack{{0, 0}};
+    info.reachable[0] = true;
+    std::vector<std::size_t> postorder;
+    postorder.reserve(num_blocks);
+    while (!stack.empty()) {
+        auto& top = stack.back();
+        const auto& succs = cfg.blocks[top.b].succs;
+        if (top.next < succs.size()) {
+            const auto s = succs[top.next++];
+            if (!info.reachable[s]) {
+                info.reachable[s] = true;
+                stack.push_back({s, 0});
+            }
+        } else {
+            postorder.push_back(top.b);
+            stack.pop_back();
+        }
+    }
+    info.rpo.assign(postorder.rbegin(), postorder.rend());
+    for (std::size_t pos = 0; pos < info.rpo.size(); ++pos) info.rpo_pos[info.rpo[pos]] = pos;
+
+    mark_loop_entries(cfg, info.rpo, 1, 0, info);
+    return info;
 }
 
 // Forward reachability and may-have-been-written analysis from instruction 0.

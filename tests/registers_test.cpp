@@ -971,3 +971,77 @@ TEST(Registers, asm_preserves_written_immediates) {
     const auto direct = nanosm::compile_and_assemble(source, profile);
     require(assembled.words == direct.words, "round-tripped assembly words differ");
 }
+
+// A symbol name shaped like a physical register (r<digits>, ur<digits>, either
+// case) or predicate (p0..p6, PT) is refused on every declaration kind in both
+// QTX and hand assembly, naming the source line.
+TEST(Registers, register_shaped_declarations_refused) {
+    const auto& profile = canonical_profile();
+    struct NameCase {
+        std::string name;
+        std::string kind_needle;
+    };
+    const std::vector<NameCase> names{
+        {"ur0", "reads as a register"},
+        {"UR1", "reads as a register"},
+        {"r0", "reads as a register"},
+        {"R3", "reads as a register"},
+        {"p0", "reads as a predicate"},
+        {"p6", "reads as a predicate"},
+        {"PT", "reads as a predicate"},
+    };
+    const auto check_both = [&](const std::string& decl, const std::string& name, const std::string& needle,
+                                const std::string& label) {
+        const std::string qtx = "; line 1\n" + decl + "\nhalt\n";
+        expect_error<nanosm::SimError>([&] { (void)nanosm::compile_qtx(qtx, profile); },
+            {"line 2:", "'" + name + "'", needle}, "qtx " + label);
+        const std::string as = hand_asm(profile, decl + "\nhalt\n");
+        expect_error<nanosm::SimError>([&] { (void)nanosm::assemble_asm(as, profile); },
+            {"line 2:", "'" + name + "'", needle}, "asm " + label);
+    };
+
+    for (const auto& [name, needle] : names) {
+        check_both(".equ " + name + ", 0x12345678", name, needle, ".equ " + name);
+        check_both(name + ": halt", name, needle, "label " + name);
+        check_both(".param u32 " + name, name, needle, ".param " + name);
+        check_both(".mbar " + name + ", expect 1", name, needle, ".mbar " + name);
+        check_both(".data " + name + ", u32 1", name, needle, ".data " + name);
+        check_both(".shmem " + name + ", bytes=64", name, needle, ".shmem " + name);
+        check_both(".tmem " + name + ", rows=32, cols=64", name, needle, ".tmem " + name);
+    }
+    // Array declarations and early .equ used by a following directive.
+    check_both(".mbar ur0[2], expect 1", "ur0", "reads as a register", ".mbar array ur0");
+    check_both(".shmem R3[2], bytes=64", "R3", "reads as a register", ".shmem array R3");
+    check_both(".tmem p0[2], rows=32, cols=64", "p0", "reads as a predicate", ".tmem array p0");
+    expect_error<nanosm::SimError>([&] {
+        (void)nanosm::compile_qtx(".equ ur0, 64\n.shmem BUF, bytes=ur0\nhalt\n", profile);
+    }, {"line 1:", "'ur0'", "reads as a register"}, "early .equ ur0 before .shmem");
+
+    // Similar names that are not registers or predicates stay allowed.
+    const auto ok = nanosm::compile_and_assemble(
+        ".equ r, 1\n.equ ur, 2\n.equ p7, 3\n.equ pt, 4\n.equ r0_val, 5\n.equ PT_mask, 6\n"
+        "p7_lbl: mov %x, r0_val\nhalt\n", profile);
+    require(!ok.words.empty(), "ordinary look-alike names failed to compile");
+}
+
+// A wide integer constant under an ordinary name survives qtxc -> emit_asm ->
+// assemble_asm -> Machine::run() with the exact 32-bit value stored by every lane.
+TEST(Registers, wide_constant_executes_exact_value) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+        .equ BIG, 0x12345678
+        umov  %seed, 19
+        sread %lane, LANE_ID
+        shli  %addr, %lane, 2
+        mov   %out, BIG
+        sts   [%addr], %out
+        add   %sum, %lane, BIG
+        sts   [%addr + 64], %sum
+        halt
+    )";
+    const auto kernel = nanosm::compile_and_assemble(source, profile);
+    nanosm::Machine machine(profile, kernel, launch_warps(1));
+    machine.run();
+    require_lanes(shmem_lanes(machine, 0), 0x12345678u, "mov wide constant");
+    require_lanes(shmem_lanes(machine, 64), [](uint32_t lane) { return 0x12345678u + lane; }, "add wide constant");
+}

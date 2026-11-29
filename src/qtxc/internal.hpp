@@ -28,6 +28,8 @@ std::string read_file(const std::string& path);
 bool is_identifier(std::string_view text);
 bool is_phys_reg(std::string_view text);
 bool is_phys_ureg(std::string_view text);
+bool is_phys_pred(std::string_view text);
+void check_not_register_name(std::string_view name, uint32_t line, const char* what);
 int32_t parse_value(
     const std::string& text, const std::unordered_map<std::string, int32_t>& constants, uint32_t line);
 bool is_float_literal(const std::string& text, const std::unordered_map<std::string, int32_t>& constants);

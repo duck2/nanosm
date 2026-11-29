@@ -65,9 +65,9 @@ void append_u32(std::vector<uint8_t>& bytes, uint32_t value) {
 // A section's name: an identifier that is not a register, a predicate or a
 // depbar.
 std::string section_name(const std::string& name, uint32_t line, const char* what) {
-    static const std::regex identifier(R"(^[A-Za-z_][A-Za-z0-9_]*$)");
-    static const std::regex reserved(R"(^([rR][0-9]+|[uU][rR][0-9]+|p[0-6]|PT|sb[0-5])$)");
-    if (!std::regex_match(name, identifier) || std::regex_match(name, reserved)) {
+    check_not_register_name(name, line, what);
+    static const std::regex reserved_bar(R"(^sb[0-5]$)");
+    if (!is_identifier(name) || std::regex_match(name, reserved_bar)) {
         throw SimError(at(line) + "bad " + what + " name '" + name +
             "' (a section is named; its address comes from the launch block)");
     }

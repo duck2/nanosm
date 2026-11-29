@@ -179,6 +179,21 @@ bool is_phys_ureg(std::string_view text) {
         (text[1] == 'r' || text[1] == 'R') && all_digits(text.substr(2));
 }
 
+bool is_phys_pred(std::string_view text) {
+    return (text.size() == 2 && text[0] == 'p' && text[1] >= '0' && text[1] <= '6') || text == "PT";
+}
+
+void check_not_register_name(std::string_view name, uint32_t line, const char* what) {
+    if (is_phys_reg(name) || is_phys_ureg(name)) {
+        throw SimError("line " + std::to_string(line) + ": bad " + what + " name '" + std::string(name) +
+            "': the name reads as a register");
+    }
+    if (is_phys_pred(name)) {
+        throw SimError("line " + std::to_string(line) + ": bad " + what + " name '" + std::string(name) +
+            "': the name reads as a predicate");
+    }
+}
+
 int32_t parse_value(
     const std::string& text, const std::unordered_map<std::string, int32_t>& constants, uint32_t line) {
     std::string problem;
@@ -577,6 +592,7 @@ LayoutScan scan_layout(
             const auto args = operands(trim(clean.substr(4)));
             std::string problem;
             if (args.size() == 2) {
+                check_not_register_name(args[0], line, "constant");
                 if (const auto v = evaluate_expression(args[1], early, problem);
                     v.has_value() && *v >= -(int64_t{1} << 31) && *v < (int64_t{1} << 31)) {
                     early.emplace(args[0], static_cast<int32_t>(*v));
@@ -643,6 +659,7 @@ void peel_labels(
         if (colon == std::string::npos) break;
         const auto name = clean.substr(0, colon);
         if (!is_identifier(name)) break;
+        check_not_register_name(name, line, "label");
         if (label_index.contains(name) || constants.contains(name)) {
             throw SimError("line " + std::to_string(line) + ": duplicate symbol '" + name + "'");
         }
@@ -709,6 +726,7 @@ std::string handle_equ_directive(
     std::vector<std::pair<std::string, int32_t>>& list) {
     const auto args = operands(tail);
     expect_count(args, 2, line);
+    check_not_register_name(args[0], line, "constant");
     std::string problem;
     const auto wide = evaluate_expression(args[1], constants, problem);
     if (!wide.has_value() || *wide < -(int64_t{1} << 31) || *wide >= (int64_t{1} << 31)) {
