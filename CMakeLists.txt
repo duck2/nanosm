@@ -129,6 +129,7 @@ set(NANOSM_TEST_SOURCES
     tests/divergence_test.cpp
     tests/registers_test.cpp
     tests/memory_test.cpp
+    tests/schedule_test.cpp
 )
 
 function(add_nanosm_tests NAME LIBRARY)

@@ -243,8 +243,11 @@ whole.
   load (shared memory serves few loads at once); every warp runs the same opening lines,
   one instruction a cycle among them; and qtxc issues instructions in the order written.
   Put what the first `ldg` needs first and the rest of the setup after it.
-- **A branch waits for the warp's loads and stores.** A loop cannot keep a load in flight
-  across its back edge; other warps fill the bus meanwhile.
+- **A branch waits for the predicate it reads and for nothing else.** A load or a store
+  issued before a `bra` or `bra.uni` stays in flight across it; the instruction that reads
+  the loaded register is the one that waits. A loop can keep loads in flight round its back
+  edge by loading into two registers in turn (a second load into one register waits for
+  the first to land). `sync`, `halt` and `wait` wait for the warp's own loads and stores.
 - **A warp's own shared-memory accesses happen in the order written.** An `lds` after an
   `sts` of the same warp sees the store; no `fence.sh` is needed between them.
 - **There is no shuffle between lanes, on purpose.** Lanes combine through shared memory:

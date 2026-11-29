@@ -1,0 +1,486 @@
+// CFG scheduling across branches (src/qtxc/schedule.cpp): bra and bra.uni wait
+// only for their predicate; depbar and fixed-latency state flows along edges;
+// loop-entry edges pay their fixed latency before entering the loop.
+#include "test_support.hpp"
+
+using namespace nanosm_test;
+
+// Load -> bra.uni -> ten dependent addi on another accumulator -> add -> sts.
+// The wait sits on the consuming add, not on bra.uni, overlapping the ten
+// dependent ALU ops with the global load (263 cycles vs 327 drained).
+TEST(Schedule, astra_load_across_bra_uni) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+        sread  %lane, LANE_ID
+        shli   %addr, %lane, 2
+        mov    %acc, 0
+        ldg    %val, [%addr]
+        bra.uni WORK
+WORK:
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        add    %out, %val, %acc
+        sts    [%addr], %out
+        halt
+    )";
+    const auto program = nanosm::compile_qtx(source, profile);
+    const auto find_op = [&](nanosm::Opcode op) {
+        const auto it = std::find_if(program.instructions.begin(), program.instructions.end(),
+            [&](const nanosm::Instruction& inst) { return inst.opcode == op; });
+        require(it != program.instructions.end(), "missing expected instruction");
+        return it;
+    };
+    const auto ldg = find_op(nanosm::Opcode::ldg);
+    const auto bra = find_op(nanosm::Opcode::bra_uni);
+    const auto add = find_op(nanosm::Opcode::add);
+    require(ldg->control.set_depbar < 6, "ldg did not allocate a depbar");
+    require_eq(bra->control.wait_mask, uint8_t{0}, "bra.uni waited on the in-flight load");
+    require_eq(add->control.wait_mask, static_cast<uint8_t>(1u << ldg->control.set_depbar),
+        "consuming add did not wait on the load's depbar");
+
+    auto launch = launch_warps(1);
+    auto& gmem = image_bytes(launch.gmem_image, 64);
+    for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, 100 + lane);
+
+    const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
+    nanosm::Machine machine(profile, kernel, launch);
+    machine.run();
+    require_lanes(shmem_lanes(machine, 0), [](uint32_t lane) { return 110 + lane; }, "stored sums");
+
+    // Compare against the drained schedule (wait moved back onto bra.uni).
+    auto drained = program;
+    const auto bra_idx = static_cast<std::size_t>(bra - program.instructions.begin());
+    const auto add_idx = static_cast<std::size_t>(add - program.instructions.begin());
+    drained.instructions[bra_idx].control.wait_mask =
+        static_cast<uint8_t>((1u << ldg->control.set_depbar) | (1u << ldg->control.read_depbar));
+    drained.instructions[add_idx].control.wait_mask = 0;
+    nanosm::Machine drained_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(drained), profile), launch);
+    drained_machine.run();
+    require_lanes(shmem_lanes(drained_machine, 0), [](uint32_t lane) { return 110 + lane; }, "drained stored sums");
+    require_eq(machine.cycle() + 64, drained_machine.cycle(),
+        "overlapping the ten addi across bra.uni did not save the expected 64 cycles");
+
+#if NANOSM_SANITIZER
+    // Negative control: dropping the consumer wait too triggers a sanitizer RAW panic.
+    {
+        auto missing = program;
+        missing.instructions[add_idx].control.wait_mask = 0;
+        nanosm::Machine bad(profile, nanosm::assemble_asm(nanosm::emit_asm(missing), profile), launch);
+        expect_panic(bad, {"RAW"}, "dropping the consumer wait after bra.uni");
+    }
+#endif
+}
+
+// A barrier retry loop (mbar.try_wait + @!p bra.uni) keeps a warp's load in
+// flight across retries without draining on the branch.
+TEST(Schedule, barrier_retry_loop_keeps_load_in_flight) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+.warps 2
+.mbar GATE, expect 1
+        usread %w, WARP_ID
+        usetp.eq.u32 p0, %w, 0
+@p0     bra.uni READER
+        ; Warp 1 delays briefly so warp 0 exercises the retry branch, then arrives.
+        mov    %d, 0
+        addi   %d, %d, 1
+        addi   %d, %d, 1
+        addi   %d, %d, 1
+        addi   %d, %d, 1
+        umov   %g1, GATE
+        mbar.arrive [%g1]
+        halt
+READER:
+        sread  %lane, LANE_ID
+        shli   %addr, %lane, 2
+        ldg    %x, [%addr]
+        umov   %g0, GATE
+WAIT:
+        mbar.try_wait p1, [%g0], 0
+@!p1    bra.uni WAIT
+        addi   %y, %x, 1
+        stg    [%addr + 64], %y
+        halt
+    )";
+    const auto program = nanosm::compile_qtx(source, profile);
+    const auto ldg = std::find_if(program.instructions.begin(), program.instructions.end(),
+        [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::ldg; });
+    const auto retry = std::find_if(ldg, program.instructions.end(),
+        [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::bra_uni; });
+    const auto use = std::find_if(retry, program.instructions.end(),
+        [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::addi; });
+    require(ldg != program.instructions.end() && retry != program.instructions.end() && use != program.instructions.end(),
+        "missing expected instructions in retry-loop kernel");
+    require_eq(retry->control.wait_mask, uint8_t{0}, "retry branch waited on the in-flight load");
+    require((use->control.wait_mask & (1u << ldg->control.set_depbar)) != 0,
+        "consumer after retry loop did not wait on the load's depbar");
+
+    auto launch = launch_warps(2);
+    auto& gmem = image_bytes(launch.gmem_image, 128);
+    for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, 500 + lane);
+    nanosm::Machine machine(profile, nanosm::assemble_asm(nanosm::emit_asm(program), profile), std::move(launch));
+    machine.run();
+    require_lanes(gmem_lanes(machine, 64), [](uint32_t lane) { return 501 + lane; }, "load across barrier retry loop");
+}
+
+// A loop keeping a load in flight round its back edge, two registers in turn:
+// prologue and loop loads of the same register share one counter, the other
+// register takes a different counter, and the back-edge branch waits for neither.
+TEST(Schedule, pipelined_loop_two_registers_in_turn) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+        sread  %lane, LANE_ID
+        shli   %ptr, %lane, 2
+        mov    %sum, 0
+        umov   %i, 0
+        ldg    %a, [%ptr]
+        addi   %ptr, %ptr, 64
+LOOP:
+        ldg    %b, [%ptr]
+        addi   %ptr, %ptr, 64
+        add    %sum, %sum, %a
+        ldg    %a, [%ptr]
+        addi   %ptr, %ptr, 64
+        add    %sum, %sum, %b
+        uaddi  %i, %i, 1
+        usetp.lt.u32 p0, %i, 3
+@p0     bra.uni LOOP
+        ldg    %b, [%ptr]
+        add    %sum, %sum, %a
+        add    %sum, %sum, %b
+        shli   %out, %lane, 2
+        stg    [%out + 512], %sum
+        halt
+    )";
+    const auto program = nanosm::compile_qtx(source, profile);
+    std::vector<std::size_t> loads, adds;
+    std::size_t back_edge = program.instructions.size();
+    for (std::size_t i = 0; i < program.instructions.size(); ++i) {
+        const auto op = program.instructions[i].opcode;
+        if (op == nanosm::Opcode::ldg) loads.push_back(i);
+        if (op == nanosm::Opcode::add) adds.push_back(i);
+        if (op == nanosm::Opcode::bra_uni) back_edge = i;
+    }
+    require(loads.size() == 4 && adds.size() == 4 && back_edge < program.instructions.size(),
+        "unexpected instruction layout in two-register pipelined loop");
+    const auto bar_a_pro = program.instructions[loads[0]].control.set_depbar;
+    const auto bar_b_loop = program.instructions[loads[1]].control.set_depbar;
+    const auto bar_a_loop = program.instructions[loads[2]].control.set_depbar;
+    require_eq(bar_a_loop, bar_a_pro, "loop load of %a did not reuse prologue %a counter");
+    require(bar_b_loop != bar_a_pro, "in-flight %b load collided with %a counter");
+    require_eq(program.instructions[back_edge].control.wait_mask, uint8_t{0},
+        "back-edge branch drained the in-flight load");
+    require_eq(program.instructions[adds[0]].control.wait_mask, static_cast<uint8_t>(1u << bar_a_pro),
+        "consumer of %a waited on more than %a's counter");
+    require_eq(program.instructions[adds[1]].control.wait_mask, static_cast<uint8_t>(1u << bar_b_loop),
+        "consumer of %b waited on more than %b's counter");
+
+    auto launch = launch_warps(1);
+    auto& gmem = image_bytes(launch.gmem_image, 1024);
+    for (uint32_t step = 0; step < 8; ++step) {
+        for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 64 * step + 4 * lane, (step + 1) * 10 + lane);
+    }
+    nanosm::Machine pipelined(profile, nanosm::assemble_asm(nanosm::emit_asm(program), profile), launch);
+    pipelined.run();
+    require_lanes(gmem_lanes(pipelined, 512), [](uint32_t lane) { return 360 + 8 * lane; }, "pipelined loop sums");
+
+    // Drained baseline: force the back-edge branch to wait on %a's live depbar.
+    auto drained = program;
+    drained.instructions[back_edge].control.wait_mask |= static_cast<uint8_t>(1u << bar_a_loop);
+    nanosm::Machine drained_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(drained), profile), launch);
+    drained_machine.run();
+    require_lanes(gmem_lanes(drained_machine, 512), [](uint32_t lane) { return 360 + 8 * lane; }, "drained loop sums");
+    require(pipelined.cycle() < drained_machine.cycle(),
+        "pipelined loop did not beat drained back-edge baseline: " +
+            std::to_string(pipelined.cycle()) + " vs " + std::to_string(drained_machine.cycle()));
+}
+
+// A slow ex2 before a loop, read by the loop's second instruction, pays its
+// stall before the loop (both when falling into the head and when jumping into
+// a loop body), leaving zero stall on its account inside the loop. Also covers
+// a pre-loop ex2 read right after a one-trip loop.
+TEST(Schedule, pre_loop_ex2_paid_outside_loop) {
+    const auto& profile = canonical_profile();
+    const auto find_op = [](const nanosm::AssemblyProgram& prog, nanosm::Opcode op) {
+        const auto it = std::find_if(prog.instructions.begin(), prog.instructions.end(),
+            [&](const nanosm::Instruction& inst) { return inst.opcode == op; });
+        require(it != prog.instructions.end(), "missing expected instruction");
+        return it;
+    };
+
+    // Fall-through loop entry: LOOP's first instruction is independent (stall=0),
+    // and its second reads %scale. ex2 pays its full remaining distance before
+    // the loop (ex2_dist - 1 = 15 on canonical), leaving zero stall on LOOP[0].
+    {
+        const std::string source = R"(
+            mov    %in, 1.0
+            mov    %acc, 1.0
+            umov   %i, 0
+            ex2    %scale, %in
+        LOOP:
+            mov    %pad, 0
+            fmul   %acc, %acc, %scale
+            uaddi  %i, %i, 1
+            usetp.lt.u32 p0, %i, 4
+        @p0 bra.uni LOOP
+            halt
+        )";
+        const auto program = nanosm::compile_qtx(source, profile);
+        const auto ex2 = find_op(program, nanosm::Opcode::ex2);
+        const auto loop_first = ex2 + 1;
+        require(loop_first < program.instructions.end() && loop_first->opcode == nanosm::Opcode::mov,
+            "mov does not immediately follow ex2");
+        const auto ex2_dist = nanosm::issue_to_visible(*ex2, profile) - nanosm::issue_register_stages;
+        require_eq(ex2->control.stall, static_cast<uint8_t>(ex2_dist - 1),
+            "ex2 before the loop did not carry its exact entry stall");
+        require_eq(loop_first->control.stall, uint8_t{0}, "loop's first instruction stalled for pre-loop ex2");
+
+        const auto kernel = compile(source, profile);
+        nanosm::Machine machine(profile, kernel, launch_warps(1));
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "acc"), nanosm::float_bits(16.0f),
+            "fall-through pre-loop ex2 result");
+    }
+
+    // Jump into loop test (same loop-entry shape as kernels/diverge.qtx):
+    // TEST+1 reads %scale before the loop's own latency covers ex2, so the
+    // entry branch bra.uni TEST pays the stall and TEST[0] stays at stall=0.
+    {
+        const std::string source = R"(
+            mov    %in, 1.0
+            mov    %acc, 1.0
+            umov   %i, 0
+            ex2    %scale, %in
+            bra.uni TEST
+        BODY:
+            fmul   %acc, %acc, %scale
+        TEST:
+            mov    %pad, 0
+            fadd   %chk, %scale, %scale
+            uaddi  %i, %i, 1
+            usetp.le.u32 p0, %i, 4
+        @p0 bra.uni BODY
+            fadd   %acc, %acc, %chk
+            halt
+        )";
+        const auto program = nanosm::compile_qtx(source, profile);
+        const auto ex2 = find_op(program, nanosm::Opcode::ex2);
+        const auto jump_in = ex2 + 1;
+        const auto test_first = find_op(program, nanosm::Opcode::mov);
+        require(jump_in < program.instructions.end() && jump_in->opcode == nanosm::Opcode::bra_uni,
+            "bra.uni does not immediately follow ex2");
+        const auto ex2_dist = nanosm::issue_to_visible(*ex2, profile) - nanosm::issue_register_stages;
+        require_eq(jump_in->control.stall, static_cast<uint8_t>(ex2_dist - 2),
+            "bra.uni entering the loop did not carry the exact pre-loop ex2 stall");
+        require_eq(test_first->control.stall, uint8_t{0},
+            "loop test instruction carried pre-loop ex2 stall");
+
+        const auto kernel = compile(source, profile);
+        nanosm::Machine machine(profile, kernel, launch_warps(1));
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "acc"), nanosm::float_bits(20.0f),
+            "jump-into-loop pre-loop ex2 result");
+    }
+
+    // Pre-loop ex2 unused inside a one-trip loop, read immediately after exit.
+    {
+        const std::string source = R"(
+            mov    %in, 1.0
+            mov    %acc, 3.0
+            ex2    %scale, %in
+            umov   %i, 0
+        LOOP:
+            uaddi  %i, %i, 1
+            usetp.lt.u32 p0, %i, 1
+        @p0 bra.uni LOOP
+            fmul   %out, %acc, %scale
+            halt
+        )";
+        const auto program = nanosm::compile_qtx(source, profile);
+        const auto ex2 = find_op(program, nanosm::Opcode::ex2);
+        const auto pre_loop = ex2 + 1;
+        require(pre_loop < program.instructions.end() && pre_loop->opcode == nanosm::Opcode::umovi &&
+                pre_loop->control.stall > 4,
+            "pre-loop instruction did not cover post-loop consumer of ex2");
+        const auto kernel = compile(source, profile);
+        nanosm::Machine machine(profile, kernel, launch_warps(1));
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "out"), nanosm::float_bits(6.0f),
+            "post-loop consumer of pre-loop ex2");
+    }
+}
+
+// Forced register reuse on a 6-register profile: a register rewritten across
+// bra.uni while (a) a load to it is in flight, and (b) a store reading it is
+// in flight. Right answers and zero sanitizer panic.
+TEST(Schedule, forced_register_reuse_across_bra_uni) {
+    auto small = canonical_profile();
+    small.rf_rows_per_bank = 2; // 6 vector registers for 1 warp
+
+    // (a) Load destination reused across bra.uni while load is in flight.
+    {
+        const std::string source = R"(
+            .warps 1
+            sread  %lane, LANE_ID
+            shli   %addr, %lane, 2
+            mov    %a, 10
+            mov    %b, 20
+            mov    %c, 30
+            mov    %d, 40
+            ldg    %tmp, [%addr]
+            bra.uni NEXT
+        NEXT:
+            mov    %fresh, 77
+            add    %s0, %a, %b
+            add    %s1, %c, %d
+            add    %sum, %s0, %s1
+            add    %sum, %sum, %fresh
+            halt
+        )";
+        const auto program = nanosm::compile_qtx(source, small);
+        require(program.register_count <= 6, "small profile did not force register reuse (load)");
+        const auto tmp_reg = number_of(program.register_names, "tmp");
+        const auto fresh_reg = number_of(program.register_names, "fresh");
+        require_eq(fresh_reg, tmp_reg, "expected %fresh to reuse %tmp's physical register");
+        const auto ldg = std::find_if(program.instructions.begin(), program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::ldg; });
+        const auto bra = std::find_if(ldg, program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::bra_uni; });
+        const auto fresh_write = std::find_if(bra, program.instructions.end(),
+            [&](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::mov && inst.dst == fresh_reg; });
+        require(ldg != program.instructions.end() && bra != program.instructions.end() &&
+                fresh_write != program.instructions.end(), "missing instructions in load-reuse test");
+        require_eq(bra->control.wait_mask, uint8_t{0}, "bra.uni drained in-flight load");
+        require((fresh_write->control.wait_mask & (1u << ldg->control.set_depbar)) != 0,
+            "overwrite of reused load destination did not wait for the load's depbar");
+
+        auto launch = launch_warps(1);
+        auto& gmem = image_bytes(launch.gmem_image, 64);
+        for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, 999 + lane);
+        const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), small);
+        nanosm::Machine machine(small, kernel, std::move(launch));
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "sum"), 177u, "sum after reused load destination");
+    }
+
+    // (b) Store source reused across bra.uni while store is in flight.
+    {
+        const std::string source = R"(
+            .warps 1
+            sread  %lane, LANE_ID
+            shli   %addr, %lane, 2
+            mov    %a, 1
+            mov    %b, 2
+            mov    %c, 3
+            mov    %d, 4
+            mov    %val, 55
+            stg    [%addr], %val
+            bra.uni NEXT
+        NEXT:
+            mov    %fresh, 99
+            add    %s0, %a, %b
+            add    %s1, %c, %d
+            add    %sum, %s0, %s1
+            add    %sum, %sum, %fresh
+            halt
+        )";
+        const auto program = nanosm::compile_qtx(source, small);
+        require(program.register_count <= 6, "small profile did not force register reuse (store)");
+        const auto addr_reg = number_of(program.register_names, "addr");
+        const auto val_reg = number_of(program.register_names, "val");
+        const auto fresh_reg = number_of(program.register_names, "fresh");
+        require(fresh_reg == val_reg || fresh_reg == addr_reg,
+            "expected %fresh to reuse a physical register read by stg");
+        const auto stg = std::find_if(program.instructions.begin(), program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::stg; });
+        const auto bra = std::find_if(stg, program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::bra_uni; });
+        const auto fresh_write = std::find_if(bra, program.instructions.end(),
+            [&](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::mov && inst.dst == fresh_reg; });
+        require(stg != program.instructions.end() && bra != program.instructions.end() &&
+                fresh_write != program.instructions.end(), "missing instructions in store-reuse test");
+        require_eq(bra->control.wait_mask, uint8_t{0}, "bra.uni drained in-flight store");
+        require_eq(fresh_write->control.wait_mask, static_cast<uint8_t>(1u << stg->control.read_depbar),
+            "overwrite of reused store source did not wait on the store's read depbar alone");
+
+        auto launch = launch_warps(1);
+        (void)image_bytes(launch.gmem_image, 64);
+        const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), small);
+        nanosm::Machine machine(small, kernel, std::move(launch));
+        machine.run();
+        require_lanes(gmem_lanes(machine, 0), 55u, "stored old value before overwrite");
+        require_lanes(machine, number_of(kernel.register_names, "sum"), 109u, "sum after reused store source");
+    }
+}
+
+// @p0 bra.uni NEXT with NEXT immediately following: one CFG edge carries both
+// the fall-through (2-cycle) and taken (4-cycle) outcomes, so the scheduler
+// counts down by the smaller interval (2). Both outcomes run clean under the
+// sanitizer with exact results.
+TEST(Schedule, conditional_bra_uni_to_next_instruction) {
+    const auto& profile = canonical_profile();
+    // add produces %x (visible +7), followed by two independent movs so at
+    // @p0 bra.uni NEXT the remaining visibility of %x is 4 cycles: a wrong
+    // 4-cycle countdown would leave stall=0 and panic on the not-taken path
+    // (2 cycles); the 2-cycle minimum sets stall=3.
+    const std::string source = R"(
+        .param u32 TAKE
+        sread  %lane, LANE_ID
+        umov   %tp, TAKE
+        lds.uni %take_v, [%tp]
+        r2ur   %take, %take_v
+        usetp.ne.u32 p0, %take, 0
+        add    %x, %lane, %lane
+        mov    %t0, 1
+        mov    %t1, 2
+    @p0 bra.uni NEXT
+    NEXT:
+        add    %y, %x, %x
+        add    %y, %y, %t0
+        add    %y, %y, %t1
+        halt
+    )";
+    const auto program = nanosm::compile_qtx(source, profile);
+    const auto bra = std::find_if(program.instructions.begin(), program.instructions.end(),
+        [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::bra_uni; });
+    require(bra != program.instructions.end(), "missing bra.uni in fall-through target test");
+    require_eq(bra->imm, 0, "NEXT is not the immediately following instruction");
+    require_eq(bra->control.stall, uint8_t{3},
+        "conditional bra.uni to NEXT did not count down by branch_not_taken_interval (2)");
+
+    const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
+    for (const uint64_t take : {0ull, 1ull}) {
+        auto launch = launch_warps(1);
+        launch.args = {{"TAKE", take}};
+        nanosm::Machine machine(profile, kernel, std::move(launch));
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "y"),
+            [](uint32_t lane) { return 4 * lane + 3; },
+            "outcome TAKE=" + std::to_string(take));
+    }
+
+#if NANOSM_SANITIZER
+    // Dropping the branch stall to 0 (what a 4-cycle taken countdown would emit)
+    // passes on TAKE=1 (4 cycles) and panics on TAKE=0 (2 cycles).
+    auto under_stalled = program;
+    const auto bra_idx = static_cast<std::size_t>(bra - program.instructions.begin());
+    under_stalled.instructions[bra_idx].control.stall = 0;
+    const auto bad_kernel = nanosm::assemble_asm(nanosm::emit_asm(under_stalled), profile);
+    auto taken_launch = launch_warps(1);
+    taken_launch.args = {{"TAKE", uint64_t{1}}};
+    nanosm::Machine taken_machine(profile, bad_kernel, std::move(taken_launch));
+    taken_machine.run();
+    auto fall_launch = launch_warps(1);
+    fall_launch.args = {{"TAKE", uint64_t{0}}};
+    nanosm::Machine fall_machine(profile, bad_kernel, std::move(fall_launch));
+    expect_panic(fall_machine, {"RF RAW hazard"}, "under-stalled @p0 bra.uni NEXT on not-taken outcome");
+#endif
+}

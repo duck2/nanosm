@@ -372,7 +372,10 @@ TEST(Basics, loop_head_pays_the_entry_once) {
             halt
     )";
     const auto qtx = qtx_program(source, profile);
-    require(qtx.instructions[1].control.stall > 1, "qtxc did not pay the ex2 before the loop head");
+    // fadd runs branch_not_taken_interval cycles after the head's branch.
+    const auto ex2_dist = nanosm::issue_to_visible(qtx.instructions[1], profile) - nanosm::issue_register_stages;
+    require_eq(qtx.instructions[1].control.stall, static_cast<uint8_t>(ex2_dist - nanosm::branch_not_taken_interval),
+        "qtxc did not pay the ex2 before the loop head");
     require(qtx.instructions[2].control.stall == 0, "qtxc's branch at the loop head still carries the ex2");
     const auto hand = hand_assemble(hand_asm(profile, R"(
             umov ur1, 0
@@ -384,9 +387,9 @@ TEST(Basics, loop_head_pays_the_entry_once) {
             bra.uni loop {pred=p2, stall=0, set=-, wait=-}
             halt
     )"), profile);
-    require(nanosm::decode(hand.words[1]).control.stall == qtx.instructions[1].control.stall &&
+    require(nanosm::decode(hand.words[1]).control.stall == ex2_dist - 1 &&
             nanosm::decode(hand.words[2]).control.stall == 0,
-        "the hand assembler's stall scheduling does not pay the ex2 before the loop head as qtxc does");
+        "the hand assembler's stall scheduling does not pay the ex2 before the loop head");
     for (const auto& kernel : {compile(source, profile), hand}) {
         nanosm::Machine machine(profile, kernel, launch_warps(1));
         machine.run();
@@ -429,18 +432,21 @@ TEST(Basics, nonuniform_bra_uni_panics) {
 #endif
 }
 
+// A branch waits only for its own predicate; async and fixed-latency state
+// flows across bra / bra.uni to halt or the consumer. sync drains both.
 TEST(Basics, branch_boundary_drains_async_work) {
+    const auto& profile = canonical_profile();
     const auto program = qtx_program(R"(
         mov r0, 0
         ldg r1, [r0]
         bra done
     done:
         halt
-    )", canonical_profile());
-    // The ldg's depbar (sb0) and its read depbar (sb1, its address read by
-    // its command slot after issue).
-    require(program.instructions[2].control.wait_mask == 0b000011,
-        "branch did not drain its live load depbar and read depbar");
+    )", profile);
+    require(program.instructions[2].control.wait_mask == 0,
+        "branch waited on a load it does not read");
+    require(program.instructions[3].control.wait_mask == 0b000011,
+        "halt did not drain the load depbar and read depbar carried across bra");
 
     const auto fixed = qtx_program(R"(
         mov r0, 1
@@ -448,15 +454,24 @@ TEST(Basics, branch_boundary_drains_async_work) {
         bra done
     done:
         halt
-    )", canonical_profile());
-    // The fadd issued one cycle before the branch; the block after it must
-    // issue no earlier than one cycle before the fadd's result is visible (its
-    // first sample is after the issue register): issue_to_visible - 1 cycles
-    // after the fadd, issue_to_visible - 2 after the branch (src/timing.hpp).
-    require(fixed.instructions[2].control.stall ==
-            nanosm::issue_to_visible(fixed.instructions[1], canonical_profile()) -
-                nanosm::issue_register_stages - 1,
-        "branch did not drain a live fadd writeback");
+    )", profile);
+    require(fixed.instructions[2].control.stall == 0,
+        "branch stalled for a live fadd that nothing reads");
+
+    const auto synced = qtx_program(R"(
+        mov r0, 0
+        ssy done
+        ldg r1, [r0]
+        fadd r2, r0, r0
+        sync
+    done:
+        halt
+    )", profile);
+    require(synced.instructions[4].control.wait_mask == 0b000011,
+        "sync did not drain its live load depbar and read depbar");
+    require(synced.instructions[4].control.stall ==
+            nanosm::issue_to_visible(synced.instructions[3], profile) - nanosm::issue_register_stages - 1,
+        "sync did not drain a live fadd writeback");
 }
 
 // qtx's wait is a nop that waits for every live depbar (no drain).
