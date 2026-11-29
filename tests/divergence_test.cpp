@@ -537,12 +537,13 @@ TEST(Divergence, early_write_mask_panics) {
 #endif
 }
 
-// Plain kernels/diverge.qtx (no ssy/sync, bra NEXT in odd arm) lowers to the
-// exact same instruction words as the shipped manual kernel and computes
-// Collatz step counts cleanly.
-TEST(Divergence, plain_diverge_matches_shipped_words) {
+// Plain kernels/diverge.qtx (no ssy/sync, bra NEXT in odd arm) lowers to exact
+// sync targets that do not drain; on kernels/diverge.launch.py's 4-warp inputs
+// it matches the shipped manual kernel's Collatz answers while beating its
+// 6,608 cycles, and the shipped kernel stays unchanged.
+TEST(Divergence, plain_diverge_skips_sync_drains) {
     const auto& profile = canonical_profile();
-    const auto shipped = nanosm::compile_and_assemble_file("kernels/diverge.qtx", profile);
+    const auto shipped_prog = nanosm::compile_qtx_file("kernels/diverge.qtx", profile);
     const std::string plain_source = R"(
 .param ptr IN
 .param ptr OUT
@@ -574,23 +575,55 @@ TEST:   setp.ne.u32 p0, %n, 1
 DONE:   stg    [%out_ptr], %steps
         halt
 )";
-    const auto plain = nanosm::compile_and_assemble(plain_source, profile);
-    require_eq(plain.words, shipped.words, "plain diverge.qtx words vs shipped kernels/diverge.qtx");
+    const auto plain_prog = nanosm::compile_qtx(plain_source, profile);
+    uint32_t plain_syncs = 0, shipped_syncs = 0;
+    for (std::size_t i = 0; i < plain_prog.instructions.size(); ++i) {
+        if (plain_prog.instructions[i].opcode != nanosm::Opcode::sync) continue;
+        ++plain_syncs;
+        require(!plain_prog.sync_targets[i].empty(), "lowered diverge sync lacks exact sync_targets");
+        require_eq(plain_prog.instructions[i].control.wait_mask, uint8_t{0}, "lowered diverge sync drained depbars");
+    }
+    for (std::size_t i = 0; i < shipped_prog.instructions.size(); ++i) {
+        if (shipped_prog.instructions[i].opcode != nanosm::Opcode::sync) continue;
+        ++shipped_syncs;
+        require(shipped_prog.sync_targets[i].empty(), "manual diverge sync got exact sync_targets");
+    }
+    require_eq(plain_syncs, 3u, "plain diverge sync count");
+    require_eq(shipped_syncs, 3u, "shipped diverge sync count");
 
-    auto launch = launch_warps(1);
-    auto& gmem = image_bytes(launch.gmem_image, 4096);
-    for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, lane + 1);
-    launch.args = {{"IN", uint64_t{0}}, {"OUT", uint64_t{256}}};
-    nanosm::Machine machine(profile, plain, std::move(launch));
-    machine.run();
-    require_eq(machine.divergence_depth(0), 0u, "stack depth at halt");
-    require_eq(machine.active_mask(0), uint64_t{0xffff}, "active mask at halt");
-    const auto collatz = [](uint32_t lane) {
-        uint32_t n = lane + 1, steps = 0;
+    const auto make_launch = [] {
+        auto launch = launch_warps(4);
+        auto& gmem = image_bytes(launch.gmem_image, 2048);
+        for (uint32_t i = 0; i < 64; ++i) write_u32(gmem, 4 * i, 1u + (37u * i) % 64u);
+        launch.args = {{"IN", uint64_t{0}}, {"OUT", uint64_t{1024}}};
+        return launch;
+    };
+    const auto collatz = [](uint32_t i) {
+        uint32_t n = 1u + (37u * i) % 64u, steps = 0;
         while (n != 1) { n = (n & 1u) ? 3u * n + 1u : n / 2u; ++steps; }
         return steps;
     };
-    require_lanes(gmem_lanes(machine, 256), collatz, "Collatz step counts");
+    const auto check_run = [&](const nanosm::Machine& machine, const std::string& what) {
+        for (uint32_t w = 0; w < 4; ++w) {
+            require_eq(machine.divergence_depth(w), 0u, what + ": stack depth at halt");
+            require_eq(machine.active_mask(w), uint64_t{0xffff}, what + ": active mask at halt");
+        }
+        for (uint32_t i = 0; i < 64; ++i) {
+            require_eq(machine.read_gmem_u32(1024 + 4 * i), collatz(i), what + ": lane " + std::to_string(i));
+        }
+    };
+
+    nanosm::Machine shipped_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(shipped_prog), profile), make_launch());
+    shipped_machine.run(1000000);
+    check_run(shipped_machine, "shipped diverge.qtx");
+    require_eq(shipped_machine.cycle(), uint64_t{6608}, "shipped kernels/diverge.qtx cycle count moved");
+
+    nanosm::Machine plain_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(plain_prog), profile), make_launch());
+    plain_machine.run(1000000);
+    check_run(plain_machine, "plain diverge.qtx");
+    require(plain_machine.cycle() < shipped_machine.cycle(),
+        "plain diverge.qtx did not beat shipped cycles: " + std::to_string(plain_machine.cycle()) +
+        " vs " + std::to_string(shipped_machine.cycle()));
 }
 
 // All four lowered shapes, each exercised with lanes split, all taken and none
@@ -1586,4 +1619,475 @@ TEST(Divergence, manual_ssy_sync_untouched_and_exact_sync_edges) {
         std::to_string(tight.register_count));
     expect_error<nanosm::SimError>([&] { (void)nanosm::compile_qtx(reuse_manual, small_rf); },
         {".warps 1 leaves each warp"}, "manual over-approximate sync edges exceed 18 registers");
+}
+
+// Per-lane if / else with a global load issued before the branch and read after
+// the join: neither the branch nor either compiler-placed sync waits on the
+// load, and the reader waits. Checked under split, all taken, and none taken.
+TEST(Divergence, sync_schedule_load_before_if_else_read_after_join) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+.param u32 LIMIT
+        sread  %lane, LANE_ID
+        shli   %addr, %lane, 2
+        ld.param.u32 %lim, [LIMIT]
+        setp.lt.u32 p0, %lane, %lim
+        ldg    %val, [%addr]
+@p0     bra    ELSE
+        mov    %acc, 10
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        bra    JOIN
+ELSE:
+        mov    %acc, 20
+        addi   %acc, %acc, 2
+        addi   %acc, %acc, 2
+        addi   %acc, %acc, 2
+        addi   %acc, %acc, 2
+        addi   %acc, %acc, 2
+JOIN:
+        addi   %acc, %acc, 100
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        add    %out, %val, %acc
+        stg    [%addr + 64], %out
+        halt
+)";
+    const auto program = nanosm::compile_qtx(source, profile);
+    std::size_t ldg_idx = program.instructions.size(), bra_idx = ldg_idx, add_idx = ldg_idx;
+    std::vector<std::size_t> syncs;
+    for (std::size_t i = 0; i < program.instructions.size(); ++i) {
+        const auto op = program.instructions[i].opcode;
+        if (op == nanosm::Opcode::ldg) ldg_idx = i;
+        else if (op == nanosm::Opcode::bra) bra_idx = i;
+        else if (op == nanosm::Opcode::sync) syncs.push_back(i);
+        else if (op == nanosm::Opcode::add) add_idx = i;
+    }
+    require(ldg_idx < program.instructions.size() && bra_idx < program.instructions.size() &&
+            add_idx < program.instructions.size() && syncs.size() == 2,
+        "unexpected instruction layout in if/else pre-branch load test");
+    const auto load_bit = static_cast<uint8_t>(1u << program.instructions[ldg_idx].control.set_depbar);
+    require_eq(program.instructions[bra_idx].control.wait_mask, uint8_t{0}, "per-lane bra waited on in-flight load");
+    for (const auto s : syncs) {
+        require(!program.sync_targets[s].empty(), "if/else sync lacks exact targets");
+        require_eq(program.instructions[s].control.wait_mask, uint8_t{0}, "if/else sync waited on in-flight load");
+    }
+    require_eq(program.instructions[add_idx].control.wait_mask, load_bit,
+        "post-join reader did not wait on the load's depbar");
+
+    auto drained = program;
+    const auto drain_mask = static_cast<uint8_t>(load_bit | (1u << program.instructions[ldg_idx].control.read_depbar));
+    for (const auto s : syncs) drained.instructions[s].control.wait_mask = drain_mask;
+    drained.instructions[add_idx].control.wait_mask = 0;
+    const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
+    const auto drained_kernel = nanosm::assemble_asm(nanosm::emit_asm(drained), profile);
+
+    for (const auto& [limit, raw_label] : std::array<std::pair<uint32_t, const char*>, 3>{
+             {{8u, "split"}, {16u, "all taken"}, {0u, "none taken"}}}) {
+        const std::string label(raw_label);
+        auto make_launch = [&] {
+            auto launch = launch_warps(1);
+            auto& gmem = image_bytes(launch.gmem_image, 128);
+            for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, 100 + lane);
+            launch.args = {{"LIMIT", uint64_t{limit}}};
+            return launch;
+        };
+        nanosm::Machine machine(profile, kernel, make_launch());
+        machine.run();
+        require_eq(machine.divergence_depth(0), 0u, label + ": stack depth");
+        require_eq(machine.active_mask(0), uint64_t{0xffff}, label + ": active mask");
+        require_lanes(gmem_lanes(machine, 64), [&](uint32_t lane) {
+            return (lane < limit ? 232u : 217u) + lane;
+        }, "pre-branch load across if/else (" + label + ")");
+
+        nanosm::Machine drained_machine(profile, drained_kernel, make_launch());
+        drained_machine.run();
+        require(machine.cycle() < drained_machine.cycle(),
+            label + ": non-draining sync did not beat drained baseline (" +
+            std::to_string(machine.cycle()) + " vs " + std::to_string(drained_machine.cycle()) + ")");
+    }
+
+#if NANOSM_SANITIZER
+    auto missing = program;
+    missing.instructions[add_idx].control.wait_mask = 0;
+    auto launch = launch_warps(1);
+    auto& gmem = image_bytes(launch.gmem_image, 128);
+    for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, 100 + lane);
+    launch.args = {{"LIMIT", uint64_t{8}}};
+    nanosm::Machine bad(profile, nanosm::assemble_asm(nanosm::emit_asm(missing), profile), std::move(launch));
+    expect_panic(bad, {"RAW"}, "dropping the post-join reader wait");
+#endif
+}
+
+// A global load issued inside the first arm of a per-lane if / else and read
+// after the join stays in flight across both arms' syncs; exact answers in
+// split, all-taken, and none-taken runs.
+TEST(Divergence, sync_schedule_load_in_arm1_read_after_join) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+.param u32 LIMIT
+        sread  %lane, LANE_ID
+        shli   %addr, %lane, 2
+        ld.param.u32 %lim, [LIMIT]
+        setp.lt.u32 p0, %lane, %lim
+        mov    %val, 500
+        mov    %acc, 0
+@p0     bra    ELSE
+        ldg    %val, [%addr]
+        mov    %acc, 10
+        bra    JOIN
+ELSE:
+        mov    %acc, 20
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+        addi   %acc, %acc, 1
+JOIN:
+        addi   %acc, %acc, 100
+        addi   %acc, %acc, 1
+        add    %out, %val, %acc
+        stg    [%addr + 64], %out
+        halt
+)";
+    const auto program = nanosm::compile_qtx(source, profile);
+    std::size_t ldg_idx = program.instructions.size(), add_idx = ldg_idx;
+    std::vector<std::size_t> syncs;
+    for (std::size_t i = 0; i < program.instructions.size(); ++i) {
+        const auto op = program.instructions[i].opcode;
+        if (op == nanosm::Opcode::ldg) ldg_idx = i;
+        else if (op == nanosm::Opcode::sync) syncs.push_back(i);
+        else if (op == nanosm::Opcode::add) add_idx = i;
+    }
+    require(ldg_idx < program.instructions.size() && add_idx < program.instructions.size() && syncs.size() == 2,
+        "unexpected instruction layout in arm1 load test");
+    for (const auto s : syncs) {
+        require_eq(program.instructions[s].control.wait_mask, uint8_t{0}, "sync drained arm1 load");
+    }
+    require_eq(program.instructions[add_idx].control.wait_mask,
+        static_cast<uint8_t>(1u << program.instructions[ldg_idx].control.set_depbar),
+        "post-join reader did not wait on arm1 load depbar");
+
+    const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
+    for (const auto& [limit, raw_label] : std::array<std::pair<uint32_t, const char*>, 3>{
+             {{8u, "split"}, {16u, "all taken"}, {0u, "none taken"}}}) {
+        const std::string label(raw_label);
+        auto launch = launch_warps(1);
+        auto& gmem = image_bytes(launch.gmem_image, 128);
+        for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, 100 + lane);
+        launch.args = {{"LIMIT", uint64_t{limit}}};
+        nanosm::Machine machine(profile, kernel, std::move(launch));
+        machine.run();
+        require_eq(machine.divergence_depth(0), 0u, label + ": stack depth");
+        require_eq(machine.active_mask(0), uint64_t{0xffff}, label + ": active mask");
+        require_lanes(gmem_lanes(machine, 64), [&](uint32_t lane) {
+            return lane < limit ? 626u : 211u + lane;
+        }, "arm1 load read after join (" + label + ")");
+    }
+}
+
+// A per-lane loop keeping a load in flight across its sync, two registers in
+// turn: prologue and loop loads of %a share one depbar, %b takes another, the
+// branch and sync wait for neither, and split / all-taken / none-taken runs
+// produce exact lane sums.
+TEST(Divergence, sync_schedule_per_lane_loop_load_in_flight) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+.param u32 MASK
+.param u32 BASE
+        sread  %lane, LANE_ID
+        ld.param.u32 %mask, [MASK]
+        ld.param.u32 %base, [BASE]
+        and    %trips, %lane, %mask
+        add    %trips, %trips, %base
+        shli   %ptr, %lane, 2
+        mov    %sum, 0
+        mov    %i, 0
+        ldg    %a, [%ptr]
+        addi   %ptr, %ptr, 64
+HEAD:
+        ldg    %b, [%ptr]
+        addi   %ptr, %ptr, 64
+        add    %sum, %sum, %a
+        ldg    %a, [%ptr]
+        addi   %ptr, %ptr, 64
+        add    %sum, %sum, %b
+        addi   %i, %i, 1
+        setp.lt.u32 p0, %i, %trips
+@p0     bra    HEAD
+DONE:
+        add    %sum, %sum, %a
+        shli   %out, %lane, 2
+        stg    [%out + 1024], %sum
+        halt
+)";
+    const auto program = nanosm::compile_qtx(source, profile);
+    std::vector<std::size_t> loads, sum_adds;
+    std::size_t bra_idx = program.instructions.size(), sync_idx = bra_idx;
+    const auto sum_reg = number_of(program.register_names, "sum");
+    for (std::size_t i = 0; i < program.instructions.size(); ++i) {
+        const auto& inst = program.instructions[i];
+        if (inst.opcode == nanosm::Opcode::ldg) loads.push_back(i);
+        else if (inst.opcode == nanosm::Opcode::add && inst.dst == sum_reg) sum_adds.push_back(i);
+        else if (inst.opcode == nanosm::Opcode::bra) bra_idx = i;
+        else if (inst.opcode == nanosm::Opcode::sync) sync_idx = i;
+    }
+    require(loads.size() == 3 && sum_adds.size() == 3 &&
+            bra_idx < program.instructions.size() && sync_idx < program.instructions.size(),
+        "unexpected instruction layout in per-lane pipelined loop test");
+    const auto bar_a_pro = program.instructions[loads[0]].control.set_depbar;
+    const auto bar_b_loop = program.instructions[loads[1]].control.set_depbar;
+    const auto bar_a_loop = program.instructions[loads[2]].control.set_depbar;
+    require_eq(bar_a_loop, bar_a_pro, "loop load of %a did not reuse prologue %a depbar");
+    require(bar_b_loop != bar_a_pro, "in-flight %b load collided with %a depbar");
+    require_eq(program.instructions[bra_idx].control.wait_mask, uint8_t{0}, "loop branch drained in-flight load");
+    require_eq(program.instructions[sync_idx].control.wait_mask, uint8_t{0}, "loop sync drained in-flight load");
+    require_eq(program.instructions[sum_adds[0]].control.wait_mask, static_cast<uint8_t>(1u << bar_a_pro),
+        "loop %a consumer wait mask");
+    require_eq(program.instructions[sum_adds[1]].control.wait_mask, static_cast<uint8_t>(1u << bar_b_loop),
+        "loop %b consumer wait mask");
+    require_eq(program.instructions[sum_adds[2]].control.wait_mask, static_cast<uint8_t>(1u << bar_a_pro),
+        "post-loop %a consumer wait mask");
+
+    const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
+    auto drained = program;
+    drained.instructions[sync_idx].control.wait_mask |= static_cast<uint8_t>(1u << bar_a_loop);
+    const auto drained_kernel = nanosm::assemble_asm(nanosm::emit_asm(drained), profile);
+
+    for (const auto& [mask, base, raw_label] : std::array<std::tuple<uint32_t, uint32_t, const char*>, 3>{
+             {{3u, 1u, "split"}, {0u, 3u, "all taken"}, {0u, 1u, "none taken"}}}) {
+        const std::string label(raw_label);
+        auto make_launch = [&] {
+            auto launch = launch_warps(1);
+            auto& gmem = image_bytes(launch.gmem_image, 2048);
+            for (uint32_t step = 0; step < 12; ++step) {
+                for (uint32_t lane = 0; lane < 16; ++lane) {
+                    write_u32(gmem, 64 * step + 4 * lane, (step + 1) * 10 + lane);
+                }
+            }
+            launch.args = {{"MASK", uint64_t{mask}}, {"BASE", uint64_t{base}}};
+            return launch;
+        };
+        nanosm::Machine machine(profile, kernel, make_launch());
+        machine.run();
+        require_eq(machine.divergence_depth(0), 0u, label + ": stack depth");
+        require_eq(machine.active_mask(0), uint64_t{0xffff}, label + ": active mask");
+        require_lanes(gmem_lanes(machine, 1024), [&](uint32_t lane) {
+            const uint32_t trips = (lane & mask) + base;
+            uint32_t total = 0;
+            for (uint32_t step = 0; step <= 2 * trips; ++step) total += (step + 1) * 10 + lane;
+            return total;
+        }, "per-lane pipelined loop sums (" + label + ")");
+
+        if (mask != 0) {
+            nanosm::Machine drained_machine(profile, drained_kernel, make_launch());
+            drained_machine.run();
+            require(machine.cycle() < drained_machine.cycle(),
+                "split per-lane pipelined loop did not beat drained sync (" +
+                std::to_string(machine.cycle()) + " vs " + std::to_string(drained_machine.cycle()) + ")");
+        }
+    }
+}
+
+// A slow ex2 before a per-lane loop pays its stall once on the entry ssy, not
+// inside the loop; and when consumed after a one-trip loop's exact sync, the
+// loop-entry pass walks through the sync instead of draining at it.
+TEST(Divergence, sync_schedule_pre_loop_ex2_paid_outside_per_lane_loop) {
+    const auto& profile = canonical_profile();
+
+    // (a) Pre-loop ex2 read inside a per-lane loop: paid on ssy, zero inside.
+    {
+        const std::string source = R"(
+.param u32 MASK
+.param u32 BASE
+        sread  %lane, LANE_ID
+        shli   %off, %lane, 2
+        ld.param.u32 %mask, [MASK]
+        ld.param.u32 %base, [BASE]
+        and    %lim, %lane, %mask
+        add    %lim, %lim, %base
+        mov    %in, 1.0
+        mov    %acc, 1.0
+        mov    %i, 0
+        ex2    %scale, %in
+HEAD:
+        mov    %pad, 0
+        fmul   %acc, %acc, %scale
+        addi   %i, %i, 1
+        setp.lt.u32 p0, %i, %lim
+@p0     bra    HEAD
+DONE:
+        stg    [%off], %acc
+        halt
+)";
+        const auto program = nanosm::compile_qtx(source, profile);
+        const auto ex2 = std::find_if(program.instructions.begin(), program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::ex2; });
+        require(ex2 != program.instructions.end() && ex2 + 2 < program.instructions.end(),
+            "missing ex2 in per-lane loop test");
+        const auto ssy = ex2 + 1;
+        const auto head_mov = ex2 + 2;
+        const auto bra = std::find_if(head_mov, program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::bra; });
+        const auto sync = std::find_if(bra, program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::sync; });
+        require(ssy->opcode == nanosm::Opcode::ssy && head_mov->opcode == nanosm::Opcode::mov &&
+                bra != program.instructions.end() && sync != program.instructions.end(),
+            "unexpected instruction layout in pre-loop ex2 test");
+        const auto ex2_dist = nanosm::issue_to_visible(*ex2, profile) - nanosm::issue_register_stages;
+        require_eq(ssy->control.stall, static_cast<uint8_t>(ex2_dist - 2),
+            "entry ssy did not pay the pre-loop ex2 stall");
+        require_eq(head_mov->control.stall, uint8_t{0}, "loop head carried pre-loop ex2 stall");
+        require_eq(bra->control.stall, uint8_t{0}, "loop back-edge branch carried pre-loop ex2 stall");
+        require_eq(sync->control.stall, uint8_t{0}, "loop sync carried pre-loop ex2 stall");
+
+        const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
+        for (const auto& [mask, base, raw_label] : std::array<std::tuple<uint32_t, uint32_t, const char*>, 3>{
+                 {{3u, 1u, "split"}, {0u, 4u, "all taken"}, {0u, 1u, "none taken"}}}) {
+            const std::string label(raw_label);
+            auto launch = launch_warps(1);
+            (void)image_bytes(launch.gmem_image, 64);
+            launch.args = {{"MASK", uint64_t{mask}}, {"BASE", uint64_t{base}}};
+            nanosm::Machine machine(profile, kernel, std::move(launch));
+            machine.run();
+            require_eq(machine.divergence_depth(0), 0u, label + ": stack depth");
+            require_eq(machine.active_mask(0), uint64_t{0xffff}, label + ": active mask");
+            require_lanes(gmem_lanes(machine, 0), [&](uint32_t lane) {
+                const uint32_t trips = (lane & mask) + base;
+                return nanosm::float_bits(static_cast<float>(1u << trips));
+            }, "pre-loop ex2 result (" + label + ")");
+        }
+    }
+
+    // (b) Pre-loop ex2 read past a one-trip per-lane loop's exact sync and three pads.
+    {
+        const std::string source = R"(
+        sread  %lane, LANE_ID
+        shli   %off, %lane, 2
+        setp.lt.u32 p0, %lane, 0
+        mov    %in, 1.0
+        mov    %acc, 3.0
+        ex2    %scale, %in
+HEAD:
+@p0     bra    HEAD
+DONE:
+        mov    %pad0, 0
+        mov    %pad1, 0
+        mov    %pad2, 0
+        fmul   %out, %acc, %scale
+        stg    [%off], %out
+        halt
+)";
+        const auto program = nanosm::compile_qtx(source, profile);
+        const auto ex2 = std::find_if(program.instructions.begin(), program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::ex2; });
+        const auto sync = std::find_if(program.instructions.begin(), program.instructions.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::sync; });
+        require(ex2 != program.instructions.end() && ex2 + 1 < program.instructions.end() &&
+                sync != program.instructions.end(), "missing instructions in post-sync ex2 test");
+        const auto ssy = ex2 + 1;
+        require(ssy->opcode == nanosm::Opcode::ssy, "ssy does not immediately follow ex2");
+        const auto ex2_dist = nanosm::issue_to_visible(*ex2, profile) - nanosm::issue_register_stages;
+        const auto expected_stall = static_cast<uint8_t>(
+            ex2_dist - 1 - 2 * nanosm::branch_not_taken_interval - 3);
+        require_eq(ssy->control.stall, expected_stall, "entry ssy stall walking through exact sync");
+        require_eq(sync->control.stall, uint8_t{0}, "exact sync drained pre-loop ex2");
+
+        auto launch = launch_warps(1);
+        (void)image_bytes(launch.gmem_image, 64);
+        nanosm::Machine machine(profile, nanosm::assemble_asm(nanosm::emit_asm(program), profile), launch);
+        machine.run();
+        require_lanes(gmem_lanes(machine, 0), nanosm::float_bits(6.0f), "post-sync ex2 result");
+
+#if NANOSM_SANITIZER
+        auto short_prog = program;
+        const auto ssy_idx = static_cast<std::size_t>(ssy - program.instructions.begin());
+        short_prog.instructions[ssy_idx].control.stall = static_cast<uint8_t>(expected_stall - 1);
+        nanosm::Machine bad(profile, nanosm::assemble_asm(nanosm::emit_asm(short_prog), profile), launch);
+        expect_panic(bad, {"RF RAW hazard"}, "under-stalled entry ssy across exact sync");
+#endif
+    }
+}
+
+// Forced register reuse across a per-lane if / else on a 6-register profile:
+// Arm 1's load destination and Arm 2's writer share one physical register, Arm 1's
+// sync does not drain, and Arm 2's writer waits on Arm 1's load depbar.
+TEST(Divergence, sync_schedule_forced_reuse_in_arm2_waits_for_arm1_load) {
+    auto small = canonical_profile();
+    small.rf_rows_per_bank = 2; // 6 vector registers for 1 warp
+    const std::string source = R"(
+.warps 1
+.param u32 LIMIT
+        sread  %lane, LANE_ID
+        shli   %addr, %lane, 2
+        ld.param.u32 %lim, [LIMIT]
+        setp.lt.u32 p0, %lane, %lim
+        mov    %a, 10
+        mov    %b, 20
+        mov    %c, 30
+        mov    %d, 40
+@p0     bra    ARM2
+        ldg    %tmp, [%addr]
+        bra    JOIN
+ARM2:
+        mov    %fresh, 77
+        add    %a, %a, %fresh
+JOIN:
+        add    %s0, %a, %b
+        add    %s1, %c, %d
+        add    %sum, %s0, %s1
+        sread  %out_lane, LANE_ID
+        shli   %out_addr, %out_lane, 2
+        stg    [%out_addr + 64], %sum
+        halt
+)";
+    const auto program = nanosm::compile_qtx(source, small);
+    require(program.register_count <= 6, "small profile did not constrain register count to 6");
+    const auto tmp_reg = number_of(program.register_names, "tmp");
+    const auto fresh_reg = number_of(program.register_names, "fresh");
+    require_eq(fresh_reg, tmp_reg, "expected Arm 2's %fresh to share Arm 1's %tmp physical register");
+
+    const auto ldg = std::find_if(program.instructions.begin(), program.instructions.end(),
+        [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::ldg; });
+    const auto sync1 = std::find_if(ldg, program.instructions.end(),
+        [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::sync; });
+    const auto fresh_write = std::find_if(sync1, program.instructions.end(),
+        [&](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::mov && inst.dst == fresh_reg; });
+    require(ldg != program.instructions.end() && sync1 != program.instructions.end() &&
+            fresh_write != program.instructions.end(), "missing instructions in Arm 2 reuse test");
+    require_eq(sync1->control.wait_mask, uint8_t{0}, "Arm 1 sync drained in-flight load");
+    require((fresh_write->control.wait_mask & (1u << ldg->control.set_depbar)) != 0,
+        "Arm 2 writer of shared physical register did not wait on Arm 1 load depbar");
+
+    const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), small);
+    for (const auto& [limit, raw_label] : std::array<std::pair<uint32_t, const char*>, 3>{
+             {{8u, "split"}, {16u, "all taken"}, {0u, "none taken"}}}) {
+        const std::string label(raw_label);
+        auto launch = launch_warps(1);
+        auto& gmem = image_bytes(launch.gmem_image, 128);
+        for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, 999 + lane);
+        launch.args = {{"LIMIT", uint64_t{limit}}};
+        nanosm::Machine machine(small, kernel, std::move(launch));
+        machine.run();
+        require_eq(machine.divergence_depth(0), 0u, label + ": stack depth");
+        require_eq(machine.active_mask(0), uint64_t{0xffff}, label + ": active mask");
+        require_lanes(gmem_lanes(machine, 64), [&](uint32_t lane) {
+            return lane < limit ? 177u : 100u;
+        }, "Arm 2 register reuse result (" + label + ")");
+    }
+
+#if NANOSM_SANITIZER
+    auto missing = program;
+    const auto write_idx = static_cast<std::size_t>(fresh_write - program.instructions.begin());
+    missing.instructions[write_idx].control.wait_mask = 0;
+    auto launch = launch_warps(1);
+    auto& gmem = image_bytes(launch.gmem_image, 128);
+    for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, 4 * lane, 999 + lane);
+    launch.args = {{"LIMIT", uint64_t{8}}};
+    nanosm::Machine bad(small, nanosm::assemble_asm(nanosm::emit_asm(missing), small), std::move(launch));
+    expect_panic(bad, {"RF W"}, "dropping Arm 2 writer wait for Arm 1 load");
+#endif
 }

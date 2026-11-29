@@ -252,9 +252,10 @@ DONE:
 - Where the lanes may be split (an arm; the whole of a loop that lanes leave one by one)
   there can be no `halt` and no instruction that needs every lane (the list above): each is
   a compile error with the line.
-- A split is not free: a `sync` waits for the warp's loads and stores and switches lanes
-  with a redirect. For an arm of two or three instructions, `@p` on the instructions is
-  cheaper.
+- A split is not free: switching to the other lanes is a redirect, as a taken branch is.
+  For an arm of two or three instructions, `@p` on the instructions is cheaper. Loads and
+  stores stay in flight through a `sync` qtxc placed, as through a branch; a `sync` the
+  kernel wrote itself waits for all of the warp's.
 
 ## Barriers and the engines
 
@@ -293,7 +294,8 @@ whole.
   issued before a `bra` or `bra.uni` stays in flight across it; the instruction that reads
   the loaded register is the one that waits. A loop can keep loads in flight round its back
   edge by loading into two registers in turn (a second load into one register waits for
-  the first to land). `sync`, `halt` and `wait` wait for the warp's own loads and stores.
+  the first to land). `halt` and `wait` wait for the warp's own loads and stores, and so
+  does a `sync` the kernel wrote itself.
 - **A warp's own shared-memory accesses happen in the order written.** An `lds` after an
   `sts` of the same warp sees the store; no `fence.sh` is needed between them.
 - **There is no shuffle between lanes, on purpose.** Lanes combine through shared memory:

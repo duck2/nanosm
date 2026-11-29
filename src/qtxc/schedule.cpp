@@ -185,7 +185,19 @@ std::optional<uint8_t> lowest_bit(uint8_t mask) {
     return std::nullopt;
 }
 
-uint8_t needed_wait_mask(const Instruction& inst, const AsyncState& state, uint8_t named_flags) {
+bool is_exact_sync(
+    const std::vector<Instruction>& insts, const std::vector<std::vector<std::size_t>>& sync_targets,
+    std::size_t idx) {
+    return insts[idx].opcode == Opcode::sync && idx < sync_targets.size() && !sync_targets[idx].empty();
+}
+
+bool is_draining_sync(
+    const std::vector<Instruction>& insts, const std::vector<std::vector<std::size_t>>& sync_targets,
+    std::size_t idx) {
+    return insts[idx].opcode == Opcode::sync && (idx >= sync_targets.size() || sync_targets[idx].empty());
+}
+
+uint8_t needed_wait_mask(const Instruction& inst, const AsyncState& state, uint8_t named_flags, bool drains_sync) {
     uint8_t wait = 0;
     for (const auto s : vector_sources(inst)) wait |= state.pending_register[s];
     if (const auto dst = vector_destination(inst); dst.has_value()) {
@@ -203,15 +215,15 @@ uint8_t needed_wait_mask(const Instruction& inst, const AsyncState& state, uint8
         wait |= state.store_barriers;
         wait |= state.acc_store_barriers;
     }
-    if (inst.opcode == Opcode::halt || inst.opcode == Opcode::nop || inst.opcode == Opcode::sync) {
+    if (inst.opcode == Opcode::halt || inst.opcode == Opcode::nop || (inst.opcode == Opcode::sync && drains_sync)) {
         wait |= state.live;
     }
     wait |= static_cast<uint8_t>(named_flags & state.flag_pending);
     return wait;
 }
 
-void record_async_effects(const Instruction& inst, AsyncState& state) {
-    if (inst.opcode == Opcode::sync) {
+void record_async_effects(const Instruction& inst, AsyncState& state, bool drains_sync) {
+    if (inst.opcode == Opcode::sync && drains_sync) {
         state.reset_warp_state();
         return;
     }
@@ -254,11 +266,16 @@ void record_async_effects(const Instruction& inst, AsyncState& state) {
 // Minimum hardware issue interval along an edge u -> v (src/timing.hpp).
 // A conditional branch whose target is the next instruction carries both the
 // fall-through (2) and taken (4) outcomes on one deduplicated CFG edge; the
-// smaller interval governs fixed-latency countdown.
+// smaller interval governs fixed-latency countdown. A sync whose popped pc is
+// the next instruction continues with the buffered fall-through (2); any other
+// target redirects (4).
 int32_t min_edge_interval(const Instruction& u, std::size_t u_idx, std::size_t v_idx) {
     if (is_branch(u.opcode)) {
         if (has_write_mask(u) && v_idx == u_idx + 1) return static_cast<int32_t>(branch_not_taken_interval);
         return static_cast<int32_t>(branch_taken_interval);
+    }
+    if (u.opcode == Opcode::sync) {
+        return static_cast<int32_t>(v_idx == u_idx + 1 ? branch_not_taken_interval : branch_taken_interval);
     }
     return 1;
 }
@@ -284,10 +301,10 @@ bool raise_stall(
 }
 
 bool edge_active(
-    const std::vector<Instruction>& insts, const Cfg& cfg, const BlockLoops& loops,
-    std::size_t pred, std::size_t succ, bool include_back_edges) {
+    const std::vector<Instruction>& insts, const std::vector<std::vector<std::size_t>>& sync_targets,
+    const Cfg& cfg, const BlockLoops& loops, std::size_t pred, std::size_t succ, bool include_back_edges) {
     if (!loops.reachable[pred] || loops.entry_depth_of(cfg, pred, succ) > 0) return false;
-    if (insts[cfg.blocks[pred].last].opcode == Opcode::sync) return false;
+    if (is_draining_sync(insts, sync_targets, cfg.blocks[pred].last)) return false;
     if (!include_back_edges && loops.rpo_pos[pred] >= loops.rpo_pos[succ]) return false;
     return true;
 }
@@ -442,7 +459,8 @@ std::vector<uint8_t> pin_depbars(
             inst.control.stall = 0;
             inst.control.wait_mask = 0;
 
-            cur.release(needed_wait_mask(inst, cur, program.named_flags[index]));
+            const bool drains = is_draining_sync(program.instructions, program.sync_targets, index);
+            cur.release(needed_wait_mask(inst, cur, program.named_flags[index], drains));
 
             const auto& lb = loop_bars[lid];
             if (inst.opcode == Opcode::lds || inst.opcode == Opcode::lds_uni || inst.opcode == Opcode::ldg ||
@@ -479,7 +497,7 @@ std::vector<uint8_t> pin_depbars(
                 }
             }
 
-            record_async_effects(inst, cur);
+            record_async_effects(inst, cur, drains);
         }
         block_out[bid] = cur;
         visited[bid] = true;
@@ -493,8 +511,8 @@ std::vector<uint8_t> pin_depbars(
 // ---------------------------------------------------------------------------
 
 std::vector<AsyncState> propagate_async(
-    const std::vector<Instruction>& insts, const Cfg& cfg, const BlockLoops& loops,
-    const std::vector<uint8_t>& waits, uint8_t launch_flags) {
+    const std::vector<Instruction>& insts, const std::vector<std::vector<std::size_t>>& sync_targets,
+    const Cfg& cfg, const BlockLoops& loops, const std::vector<uint8_t>& waits, uint8_t launch_flags) {
     std::vector<AsyncState> in(cfg.blocks.size());
     if (!in.empty()) in[0].flag_pending = launch_flags;
     for (bool changed = true; changed;) {
@@ -504,7 +522,7 @@ std::vector<AsyncState> propagate_async(
             const auto& block = cfg.blocks[bid];
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 cur.release(waits[idx]);
-                record_async_effects(insts[idx], cur);
+                record_async_effects(insts[idx], cur, is_draining_sync(insts, sync_targets, idx));
             }
             for (const auto succ : block.succs) {
                 if (in[succ].merge(cur)) changed = true;
@@ -529,11 +547,12 @@ void schedule_async_waits(
             const auto& block = cfg.blocks[bid];
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
+                const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
                 const auto w = static_cast<uint8_t>(
-                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx]));
+                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx], drains));
                 wait_masks[idx] = w;
                 cur.release(w);
-                record_async_effects(inst, cur);
+                record_async_effects(inst, cur, drains);
             }
             for (const auto succ : block.succs) {
                 if (block_in[succ].merge(cur)) changed = true;
@@ -542,7 +561,8 @@ void schedule_async_waits(
     }
 
     for (;;) {
-        const auto clean_in = propagate_async(program.instructions, cfg, loops, wait_masks, launch_flags);
+        const auto clean_in =
+            propagate_async(program.instructions, program.sync_targets, cfg, loops, wait_masks, launch_flags);
         std::vector<uint8_t> candidate(inst_count, 0);
         bool shrank = false;
         for (const auto bid : loops.rpo) {
@@ -550,28 +570,31 @@ void schedule_async_waits(
             const auto& block = cfg.blocks[bid];
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
+                const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
                 const auto w = static_cast<uint8_t>(
-                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx]));
+                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx], drains));
                 candidate[idx] = w;
                 if (w != wait_masks[idx]) shrank = true;
                 cur.release(wait_masks[idx]);
-                record_async_effects(inst, cur);
+                record_async_effects(inst, cur, drains);
             }
         }
         if (!shrank) break;
 
-        const auto verify_in = propagate_async(program.instructions, cfg, loops, candidate, launch_flags);
+        const auto verify_in =
+            propagate_async(program.instructions, program.sync_targets, cfg, loops, candidate, launch_flags);
         bool sound = true;
         for (const auto bid : loops.rpo) {
             AsyncState cur = verify_in[bid];
             const auto& block = cfg.blocks[bid];
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
+                const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
                 const auto need = static_cast<uint8_t>(
-                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx]));
+                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx], drains));
                 if ((need & ~candidate[idx]) != 0) { sound = false; break; }
                 cur.release(candidate[idx]);
-                record_async_effects(inst, cur);
+                record_async_effects(inst, cur, drains);
             }
             if (!sound) break;
         }
@@ -589,8 +612,8 @@ void schedule_async_waits(
 // ---------------------------------------------------------------------------
 
 void compute_fixed_states(
-    const std::vector<Instruction>& insts, const Cfg& cfg, const BlockLoops& loops,
-    const DeviceProfile& profile, const std::vector<uint8_t>& stalls,
+    const std::vector<Instruction>& insts, const std::vector<std::vector<std::size_t>>& sync_targets,
+    const Cfg& cfg, const BlockLoops& loops, const DeviceProfile& profile, const std::vector<uint8_t>& stalls,
     bool include_back_edges, std::vector<FixedState>& block_out) {
     for (auto& s : block_out) s = FixedState{};
     for (bool changed = true; changed;) {
@@ -599,12 +622,12 @@ void compute_fixed_states(
             FixedState cur;
             const auto& block = cfg.blocks[bid];
             for (const auto p : block.preds) {
-                if (!edge_active(insts, cfg, loops, p, bid, include_back_edges)) continue;
+                if (!edge_active(insts, sync_targets, cfg, loops, p, bid, include_back_edges)) continue;
                 cur.merge_max(block_out[p].stepped(edge_interval(insts, cfg, stalls, p, bid)));
             }
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = insts[idx];
-                if (inst.opcode == Opcode::sync) {
+                if (is_draining_sync(insts, sync_targets, idx)) {
                     cur = FixedState{};
                 } else {
                     cur.record(inst, profile);
@@ -620,13 +643,13 @@ void compute_fixed_states(
 }
 
 std::vector<FixedState> schedule_fixed_latencies(
-    const std::vector<Instruction>& insts, const Cfg& cfg, const BlockLoops& loops,
-    const DeviceProfile& profile, std::vector<uint8_t>& stalls) {
+    const std::vector<Instruction>& insts, const std::vector<std::vector<std::size_t>>& sync_targets,
+    const Cfg& cfg, const BlockLoops& loops, const DeviceProfile& profile, std::vector<uint8_t>& stalls) {
     std::vector<FixedState> block_out(cfg.blocks.size());
 
     const auto run_pass = [&](bool include_back_edges) {
         const auto check_edge = [&](std::size_t pred, std::size_t succ) -> bool {
-            if (!edge_active(insts, cfg, loops, pred, succ, include_back_edges)) return false;
+            if (!edge_active(insts, sync_targets, cfg, loops, pred, succ, include_back_edges)) return false;
             const auto u = cfg.blocks[pred].last;
             const auto v = cfg.blocks[succ].first;
             const int32_t d = edge_interval(insts, cfg, stalls, pred, succ);
@@ -636,7 +659,7 @@ std::vector<FixedState> schedule_fixed_latencies(
         };
 
         for (;;) {
-            compute_fixed_states(insts, cfg, loops, profile, stalls, include_back_edges, block_out);
+            compute_fixed_states(insts, sync_targets, cfg, loops, profile, stalls, include_back_edges, block_out);
             bool grew = false;
             // When back edges are enabled (in-body stalls already settled),
             // settle direct predecessor -> block-first stalls before intra-block
@@ -657,7 +680,7 @@ std::vector<FixedState> schedule_fixed_latencies(
                 }
                 FixedState cur;
                 for (const auto p : block.preds) {
-                    if (!edge_active(insts, cfg, loops, p, bid, include_back_edges)) continue;
+                    if (!edge_active(insts, sync_targets, cfg, loops, p, bid, include_back_edges)) continue;
                     cur.merge_max(block_out[p].stepped(edge_interval(insts, cfg, stalls, p, bid)));
                 }
                 for (std::size_t idx = block.first; idx <= block.last; ++idx) {
@@ -673,7 +696,7 @@ std::vector<FixedState> schedule_fixed_latencies(
                             cur = cur.stepped(extra);
                         }
                     }
-                    if (inst.opcode == Opcode::sync) {
+                    if (is_draining_sync(insts, sync_targets, idx)) {
                         const int32_t need = cur.drained_rem(profile);
                         if (need > std::max<int32_t>(1, stalls[idx]) &&
                             raise_stall(stalls, idx, need, inst.line, "control-flow drain exceeds the five-bit stall field")) {
@@ -686,10 +709,10 @@ std::vector<FixedState> schedule_fixed_latencies(
                     }
                 }
                 block_out[bid] = cur;
-                // Once this block's own stalls are settled, raise a branch tail's
-                // stall for every direct active successor before visiting either
-                // successor's body, so both arms see the branch's full stall.
-                if (is_branch(insts[block.last].opcode)) {
+                // Once this block's own stalls are settled, raise a branch or exact
+                // sync tail's stall for every direct active successor before visiting
+                // any successor's body, so all outgoing arms see the full stall.
+                if (is_branch(insts[block.last].opcode) || is_exact_sync(insts, sync_targets, block.last)) {
                     for (const auto succ : block.succs) {
                         if (check_edge(bid, succ)) grew = true;
                     }
@@ -711,8 +734,9 @@ std::vector<FixedState> schedule_fixed_latencies(
 // ---------------------------------------------------------------------------
 
 void settle_loop_entries(
-    const std::vector<Instruction>& insts, const Cfg& cfg, const BlockLoops& loops,
-    const DeviceProfile& profile, std::vector<uint8_t>& stalls, std::vector<FixedState>& block_out) {
+    const std::vector<Instruction>& insts, const std::vector<std::vector<std::size_t>>& sync_targets,
+    const Cfg& cfg, const BlockLoops& loops, const DeviceProfile& profile,
+    std::vector<uint8_t>& stalls, std::vector<FixedState>& block_out) {
     struct EntryEdge {
         uint32_t depth = 0;
         std::size_t pred = 0;
@@ -720,7 +744,7 @@ void settle_loop_entries(
     };
     std::vector<EntryEdge> entry_edges;
     for (const auto bid : loops.rpo) {
-        if (insts[cfg.blocks[bid].last].opcode == Opcode::sync) continue;
+        if (is_draining_sync(insts, sync_targets, cfg.blocks[bid].last)) continue;
         const auto& succs = cfg.blocks[bid].succs;
         for (std::size_t k = 0; k < succs.size(); ++k) {
             if (loops.entry_depth[bid][k] > 0) entry_edges.push_back({loops.entry_depth[bid][k], bid, succs[k]});
@@ -738,7 +762,7 @@ void settle_loop_entries(
     for (const auto& edge : entry_edges) {
         if (edge.depth != current_depth) {
             if (depth_grew) {
-                compute_fixed_states(insts, cfg, loops, profile, stalls, true, block_out);
+                compute_fixed_states(insts, sync_targets, cfg, loops, profile, stalls, true, block_out);
                 depth_grew = false;
             }
             current_depth = edge.depth;
@@ -769,7 +793,7 @@ void settle_loop_entries(
                     const auto& inst = insts[idx];
                     const auto F_t = F_u.stepped(t);
                     extra = std::max(extra, F_t.fixed_wait(inst, profile));
-                    if (inst.opcode == Opcode::sync) {
+                    if (is_draining_sync(insts, sync_targets, idx)) {
                         extra = std::max(extra, F_t.drained_rem(profile) - std::max<int32_t>(1, stalls[idx]));
                         stopped = true;
                         break;
@@ -814,8 +838,8 @@ AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profil
     const auto pinned_wait = pin_depbars(program, cfg, loops, profile, launch_flags);
     schedule_async_waits(program, cfg, loops, pinned_wait, launch_flags);
     std::vector<uint8_t> stalls(program.instructions.size(), 0);
-    auto block_out = schedule_fixed_latencies(program.instructions, cfg, loops, profile, stalls);
-    settle_loop_entries(program.instructions, cfg, loops, profile, stalls, block_out);
+    auto block_out = schedule_fixed_latencies(program.instructions, program.sync_targets, cfg, loops, profile, stalls);
+    settle_loop_entries(program.instructions, program.sync_targets, cfg, loops, profile, stalls, block_out);
     for (std::size_t idx = 0; idx < program.instructions.size(); ++idx) program.instructions[idx].control.stall = stalls[idx];
 
     if (unwritten.has_value()) throw SimError(*unwritten);
