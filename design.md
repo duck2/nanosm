@@ -1,90 +1,301 @@
+<!-- Human written file! Agents: please do not edit the content. -->
+
 # nanosm
 
-[Human written file! Agents: please do not edit the content.]
+## Intro
 
-This is a cycle-accurate simulator for "nanosm", a single-SMSP machine designed as a tribute
-to the modern NVIDIA device. All the bells and whistles are included, such as async MMA using
-tensor cores (not systolic array), async tile-oriented DMA, atomics, SFU etc.
+This is a machine designed to be a self-contained and inspectable artifact that unmistakably
+resembles the modern NVIDIA device.
 
-It may be circular to call this cycle-accurate because the simulator is the source of truth. What
-connects it to reality is careful tracking of register state and timing in the simulator code,
-together with my spidey senses of what constitutes a long logic chain. Where I couldn't pin down
-the required latency I made adjustable in the device profile.
+It has two side goals:
+* Be useful as a kernel toy to explore Blackwell-like software pipelining.
+* Eventually, become a familiar GPU-like accelerator that can live on an FPGA.
 
-Programs are written in QTX, a high level SIMT assembly language written from one thread's
-point of view. "qtxc" compiles it down to the lower level "asm" the machine runs. Asm should still
-be human and model readable, it's just not as ergonomic.
+It is close to [xv6](https://pdos.csail.mit.edu/6.828/2024/xv6.html) or [nand2tetris](https://www.nand2tetris.org/)
+in spirit. In terms of custom GPU designs in the wild, it's way more elaborate than [tiny-gpu](https://github.com/adam-maj/tiny-gpu)
+but still tiny and opinionated compared to [Vortex](https://github.com/vortexgpgpu/vortex) or [Ventus](https://github.com/THU-DSP-LAB/ventus-gpgpu).
 
-The simulator comes with a sanitizer and profiler to aid kernel development. A browser demo using
-WASM is work in progress.
+This document is about the internals and design decisions. See the [README](README.md) for further
+details about what it is.
 
-## Identity
+## GPU
 
-"Make a GPU simulator modeling B200" is a trivial prompt in today's day and age. So it's useful
-to start with what makes this machine itself.
+Ah. The main character. It was originally supposed to run shaders with high throughput
+(-> FPS). Shaders are written from a pixel's point of view, which eventually became the SIMT programming
+model. Texture access in shaders goes out to DRAM, so the machine found ways to hide the variable
+latency and get good at sparse memory access.
 
-The design tries to fit into a single mind (model or human) while deeply respecting the Nvidia
-machine, its character and its history. In particular, it's modeled after a Blackwell SMSP, with
-choices that prioritize the CUTLASS machine, while preserving the marks of the CUDA machine.
+Over time the machine started to look useful for other workloads that needed to crunch numbers in
+a shader-like way, so CUDA became a thing and the machine kept growing to cover more use cases.
+Eventually it was needed for CV models, so it got a matmul engine, then it was needed for LLMs,
+and you know the rest of the story.
 
-This means modern ML kernels like FA4 gets the best effort from the machine and
-ideally run close to theoretical limits. CUDA-like irregular code runs without crazy hacks, but
-there is no effort to make it fast. Running graphics is a non-goal.
+The compelling part of the story is how Blackwell, with all its robotic attachments to carry LLMs
+efficiently, is still visibly a GPU. It takes a solid design to keep your machine's distinct character
+when an ocean of customers show up asking for more and more tok/s. That's why I set out to
+copy the architecture into a tiny replica and maybe learn a few things in the process.
 
-The SIMT GPU identity is preserved with most design decisions leaning towards "the GPU spirit".
-This means familiar GPU concepts are applicable:
+## Choosing scope
 
-- Programmed from a single thread's point of view down to the ISA
-- In-order execution, latency hidden by warp scheduling
-- Lack of a scoreboard. Hazards are handled by compiler-inserted stall counts and depbars.
-- A byte-addressed "shared memory" as a scratchpad and communication point
-- Divergence stack for per-thread control flow
+"A tiny replica" means we need to leave out some stuff while keeping the GPU silhouette. The
+first part to go is, unfortunately, graphics. Custom GPUs rendering graphics were already done
+to death before LLMs, and given how well graphics specs are defined, it's close to impossible
+to make something unique in that space.
 
-Most of the unfamiliar/modern GPU concepts are also applicable:
+The second part to go is trying to execute irregular CUDA well. Going for broad generality
+pushes the device towards becoming a vector CPU. That is not something we want. Not to mention that
+GPGPU designs to run such code also existed before LLMs. (see: Vortex and Ventus above)
 
-- Async large-tile matrix instruction using a parallel dot product engine ("tensor core")
-- Dedicated accumulator memory (TMEM) for the tensor core
-- Async tile-oriented DMA (TMA) with four dimensions and descriptor reuse
-- Atomics in shared memory (not in global memory)
-- Barriers in shared memory with native "try_wait"
+Keeping a machine that can be simulated cycle by cycle requires us to shrink it. Then we are
+stuck with a single SM or single SMSP. I went with a single SMSP here. That seems to make the
+L2 cache completely useless. The L1 cache could have some use but I chose to cut it as well.
+This burns the bridges with graphics performance, but what to do.
 
-Some GPU concepts do not apply due to scale or complexity constraints:
+So we end up with the robotic attachments from Hopper/Blackwell, which are the async MMA and TMA
+engines. Those are typically driven by tile-based kernels written with CUTLASS or CuTe DSL.
+Tile kernels need surprisingly few niceties from the CUDA era, mainly atomics and barriers,
+and of course we keep the core GPU mechanics such as a SIMT execution model, warp scheduling
+and shared memory.
 
-- No L1/L2 cache.
-- No memory access coalescer.
-- Async/atomics ops are launched per warp (per-thread or elected in Nvidia)
-- Communication between divergent threads not guaranteed (pre-Volta stack)
-
-Other differences:
-
-- No operand collection step. Instead, the RF has 3 R and 3 W ports (this is subject to change)
-- Special function unit uses stall counts (uses depbars in Nvidia)
-- No constant memory or cmem[ur] path.
-- Kernel launch is a homebrew process (due to the lack of cmem[ur])
+The result is a machine with a neat subset of features that could _plausibly_ run modern
+tile-based kernels. Note that "neat" doesn't mean "easy"... it ended up taking several months
+*with* AI help to piece a v0 together.
 
 ## Device profiles
 
-Nanosm takes a "device profile" to simulate which defines ... a bunch of parameters about the
-machine. (TODO: document profiles better) This way it can model scenarios such as:
+Given the initial goals, we want our device to be able to take two kinds of shape in terms of design
+parameters and constraints such as bus bandwidth, arithmetic latencies etc:
 
-- an "H100-like" configuration (however close we can get)
-- a small implementation on consumer-grade FPGA
-- a performance-focused implementation on a chunkier FPGA
+* Canonical profile:
+  * Physically plausible
+  * Roughly models a target GPU, like [VPR](https://github.com/verilog-to-routing/vtr-verilog-to-routing)'s "Stratix IV-like" profile
+  * Presents fun and realistic challenges in a kernel toy
+* Implementation-specific profiles:
+  * Whatever you ended up with when porting it to a real FPGA.
+  * Formed by resource constraints (no more fun...)
+  * A HW/SW co-design arena in the future?
 
-A possible implementation would need to co-design with qtxc and the simulator by tuning the device
-parameters against both the hardware costs and benchmark performance (TODO: add benchmarks).
-I'm hoping a device profile would be helpful in that case.
+Currently the profile includes the parts I anticipated to move in a real device, or the corners
+an FPGA version would like to cut etc. You can see [docs/profile.md](docs/profile.md) for what is parameterized.
+I expect quite a few changes to that if there is a concrete RTL implementation.
+
+I'm also thinking about adding problem-specific profiles to pose extra challenges.
+
+## QTX
+
+To write later. For now, see the agent-maintained [docs/qtx.md](docs/qtx.md).
 
 ## ISA
 
-To write later. For now, agents should be able to understand the ISA from the machine and qtxc
-code.
+To write later. For now, see the agent-maintained [docs/isa.md](docs/isa.md).
+
+## Launch shenanigans
+
+The real Nvidia GPU has an advantage in launch that is hard for this device to replicate
+without any L1/L2 cache. The host loads some pointers into device memory during launch and
+they are used to fetch data from global memory.
+
+In Nvidia, the L1 cache gets a partition that functions as the "constant memory" (CMEM).
+CMEM access looks transparent from the programs' point of view. It triggers a fetch from
+global memory the first time and returns from cache afterwards. Real GPUs get to
+amortize this thanks to their coalescer, L2 and many cores but those are the exact things
+we don't have.
+
+The homebrew solution for this we currently have is this: the program gets an epilogue that
+loads parameters/constants from global memory, and we fire a [depbar](#depbar) for each section
+that completes the fetch so warps can get started while the load is in progress.
 
 ## Internals
 
-The core doesn't contain a lot of entropy. It is based on an in-order vector processor with many
-examples in the wild. Most of the additional machinery comes from the async engines and efforts
-to arbitrate memory access between the engines.
+Here are all the things we need to wire together:
+
+* [SIMT core](#simt-core)
+* [Register file (RF)](#rf)
+* [Shared memory (shmem)](#shmem)
+* [Tensor core (MMA unit)](#tensor-core)
+* [MMA accumulator memory (TMEM)](#tmem)
+* [Tile mover (TMA)](#tma)
+* [Load-store unit (LSU)](#lsu)
+* [Uniform register file (URF)](#urf)
+
+None of those units are super complicated by themselves. The complexity comes from one core
+being tasked to juggle resources between the units without deadlocks or starvation.
+
+## SIMT core
+
+This is the issue unit + vector core, often known as the "CUDA core" in Nvidia devices. The vector
+core has 16 lanes in the canonical profile.
+
+The core issues (i.e. decides to execute) one instruction (ix) every cycle in program order for each
+warp. There is no separate issue for scalar instructions.
+
+It starts many "warps" on the same program, each with an independent context (see: [RF](#rf))
+On every cycle it picks one ready warp and issues its instruction. A warp is ready if its ix:
+
+* is a fixed-latency ix, and the write calendar is available on its return
+* is a variable-latency ix, and the variable-latency ix queue has space in it.
+* and if it has a uniform parameter, the [uniform RF](#urf) is available.
+* and its stall count has reached zero.
+* and if waiting on a depbar, that particular depbar is cleared. 
+
+### Stall counts and depbars
+
+The machine uses these two tools to enforce RF ordering and prevent race conditions between
+readers and writers (see: [Hazard](https://en.wikipedia.org/wiki/Hazard_(computer_architecture)))
+
+Both mechanisms are handled by the QTX compiler automatically.
+
+Stall counts are inserted when an ix depends on a write by the previous fixed-latency ix.
+
+<!-- claude: please insert simple qtx/asm example here -->
+
+The depbar mechanism is known as the [scoreboard](https://modal.com/gpu-glossary/perf/scoreboard-stall) in Nvidia terminology.
+I avoided calling it a scoreboard so it's not confused with hardware-managed scoreboards in CPU arch.
+There are 6 depbars available for each warp. Depbars are fired by:
+
+* a load (lds/ldg) when its data lands in RF
+* a store (sts/stg) when its data is committed
+* an MMA instruction when all its operands are read from shmem
+* launch (see [Launch shenanigans](#launch-shenanigans))
+
+The ldg/stg instructions also fire a "read depbar" when they complete reading their operands.
+
+Instructions can wait for depbars if they depend on any of the events listed above.
+
+### Arithmetic units
+
+This refers to the integer ALU, the FPU and the SFU. They are modeled as pipelines with
+fixed latency. The throughput is 1 per lane for ALU/FPU and 1/4 for the SFU.
+
+Note that Nvidia's SFU has variable latency and it uses depbars instead. This machine has much
+simpler special function units and doesn't care about float64 math so we are currently able
+to handle it with stall counts.
+
+Beyond that, there is nothing special about them: they are modeled as black boxes with latency
+defined in the [device profile](#device-profiles).
+
+### Write calendar
+
+The issue unit reserves RF write slots in advance for stall counted instructions. In order to
+avoid starving other RF writers (ldg, lds, acc.ld) it inserts bubbles when there is a pending
+non-ALU/SFU write.
+
+### Shared memory access slots
+
+Since shared memory access may take multiple cycles, there are dedicated staging registers and
+state machines called "slots". lds/sts instructions block at the issue stage if no slot is available.
+
+<!-- PROMPT (from claude, at cimbo's request, 2026-11-25): WARP SCHEDULING AND ISSUE TIMING.
+     Write this section. Your own points from today, so they are not lost:
+
+     - "being able to issue continuously shouldn't depend on whether ready is registered.
+        bc like. we could have 1000 registers between ready and pick. does that mean we
+        could issue every 1000 cycles. too fragile."
+     - Your picture of issue: "select first ready warp round-robin, issue ... that priority
+        encoder would already take 1 cycle." Today issue does three jobs in that cycle:
+        decodes sixteen raw instruction words, works out sixteen ready bits (about fifteen
+        "is there room" questions, nine of them answered by other units' decisions of the
+        same cycle), then picks and issues.
+     - A HYPOTHESIS, NOT A RESULT (claude overstated it as "the realization"; Astra called
+        that out): NVIDIA's scheduler (greedy on the same warp, then youngest; Huerta et al.,
+        section 5.1) might be easier to build than pure round robin, because the issuing
+        warp could continue off a one-warp check while the wide pick is registered. The
+        paper states the behaviours only; no timing result supports the reason.
+        What was measured and argued against it the same day:
+          * Neon: the 16-way pick is only 3 to 4 of the 8 to 9 LUT levels; the fast path
+            still needs the resource checks; and a pick made earlier is stale as soon as
+            the running warp takes a slot. NVIDIA avoids that by NOT checking those
+            resources at issue (a stage and a queue after issue), not by being greedy.
+          * Astra built "greedy + registered fallback" in a scratch copy: no compiler rule
+            needed, but a nominated warp failed its recheck 43 times of 293 in four-warp
+            vadd, and diverge got 16.5% slower. Plain round robin with a registered local
+            ready bit already sustains one instruction a cycle with two or more ready warps.
+     - The direction from your talk with Neon: keep "nothing waits after issue" for
+        fixed-latency instructions (the stall counts depend on it), and give variable-latency
+        ones a small queue per unit after the register read and the address add, so issue
+        asks for one credit instead of many kinds of room. Queues kept separate by what
+        backs them up: shared memory and barriers; the load / store unit; the uniform-only
+        TMA and tensor-core commands.
+     - Two things hardware needs that the model does not account for: a decoded form of
+        each warp's next instruction (decode happens for free every cycle today), and what
+        happens when a warp is picked and then is not ready (count room from registers and
+        debit at the pick so it cannot happen, or lose the cycle).
+     - Numbers on hand: the pick and instruction mux alone mapped to 8 to 9 LUT levels on
+        7-series (trash/issue-depth-2026-11-20); a ready bit registered from current state
+        took a one-warp run of 128 independent instructions from 136 to 264 cycles (Astra);
+        NVIDIA buffers five memory instructions per sub-core and a shared load takes 23 to
+        24 cycles from issue (Huerta, section 5.4), against two load slots and about 12 here.
+     - Not decided yet: round robin or greedy as nanosm's policy; where the register goes;
+        whether readiness bits are written into the instruction word by the compiler.
+     Material: trash/issue-audit.md, and chan from 2026-11-25. Delete this prompt when the
+     section is written. -->
+
+### Warp scheduling and issue timing
+
+(to write)
+
+<!-- PROMPT (from claude, at cimbo's request, 2026-11-27): WHY IS ISSUE SO COMPLICATED.
+     Write this section. Your own points, so they are not lost:
+
+     - "the thing is I just want to make sure the crit path wouldn't be in issue bc breaking
+        up issue isn't trivial like breaking up arithmetic somewhere and adding latency. it
+        messes with everything."
+     - "9 levels of lut6. how. we don't even have that many inputs going into the pin."
+     - "inhibited just wants to insert a bubble. that decision can be delayed for a cycle."
+     - "it's kinda ok to register the write calendar ok output ... bc they are coming from
+        the future."
+     - "6-7 levels are almost ok. like. almost. we would ideally want ~4 but what to do."
+
+     The one fact the section hangs on: every other long path in the machine is feed-forward
+     and has a latency number in the profile (register-file read, ALU / FPU / SFU, the
+     write port, shared memory, the tensor core, the load / store unit, fetch and decode),
+     so a stage there moves a number. Issue is a LOOP that must close in one cycle if a warp
+     is to issue back to back:
+
+         stored bits -> ready (per warp) -> pick (16 warps) -> winner -> next stored bits
+
+     What RFC18 did about it (trash/rfc18.md; five steps, committed):
+       1-3  memory instructions wait in queues; issue asks only for a queue entry
+       4    instructions are decoded once, when their packet lands
+       5    every "is there room" question reads registers only; the two register-file
+            inhibits arrive a cycle late from a stored bit per bank
+     Known not to work: a register between ready and pick (one warp then issues every other
+     cycle: 136 -> 264 cycles on Astra's probe).
+
+     Where the depth is (synthesis only, 7-series LUT6 levels, no routing; Astra's specimen
+     and trash/issue-levels-2026-11-27/):
+         ~50-input AND per warp        -> ready        3 levels with care
+         32-input first-set-bit        -> winner       3
+         ~33-input OR back into a bit  -> next state   2
+       about 8 with care, 10 as Yosys maps the plain text, 12 with the inhibits in the same
+       cycle. Each next-state bit depends on ~550 register bits, so the floor from counting
+       inputs alone is 4.
+
+     The plan for hardware, none of which the simulator can see (it models cycles, not
+     depth); the full list is in trash/backlog.md, "Issue in RTL":
+       - the winner registered in front of the wide instruction mux (fanout, not depth)
+       - one stored "own ok" bit per warp (stall, sleep, probe, depbar wait)
+       - one stored "my calendar entry is free" bit per warp, and the calendar booking
+         written a cycle late; both exact because no two fixed write delays differ by one
+         (the profile check added 2026-11-27)
+       - the next cursor taken from inside the pick; the queue-full update folded
+       Neon's count with all of them: about 7 levels, 6 with a carry chain. Not built, not
+       placed, not routed.
+
+     Still open: a target clock for the FPGA profile; place and route of the loop with the
+     register file present; several issuers (your remark: "probably we take the nvidia path
+     and assign warps to smsps statically which gives them a static allocation of ports").
+     Delete this prompt when the section is written. -->
+
+### Why issue is complicated
+
+(to write)
+
+## Device profiles
+
+
+
+## Internals
 
 ## Register file (RF)
 
@@ -108,24 +319,7 @@ stop issuing to inject a bubble.
 It works ~the same for writes. The difference is sync writers may have different issue-to-write
 times, which is handled using the write calendar in the issue unit.
 
-## SIMT
 
-This is the issue unit + vector core, often known as the "CUDA core" in Nvidia devices.
-There is no separate scalar issue. Non-vector instructions just take up an issue slot in here.
-
-Whereas the vector core is very simple, the issue unit has to decide a number of things and is
-nontrivial:
-
-### Write calendar
-
-The issue unit reserves RF write slots in advance for stall counted instructions. In order to
-avoid starving other RF writers (ldg, lds, acc.ld) it inserts bubbles when there is a pending
-non-ALU/SFU write.
-
-### Shared memory access slots
-
-Since shared memory access may take multiple cycles, there are dedicated staging registers and
-state machines called "slots". lds/sts instructions block at the issue stage if no slot is available.
 
 ### Other stuff
 
