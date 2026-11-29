@@ -3,8 +3,9 @@
 // The toolchain's public interface (src/qtxc/): qtx -> scheduled assembly
 // (compile_qtx), assembly -> Kernel (assemble_asm), the hex text both ways,
 // and the checks a kernel passes at load. The simulator includes it for those
-// checks and for SimError, which lives here for now. How each step works is in the .cpp files
-// next to it; internal.hpp is theirs, not part of this interface.
+// checks and for SimError, which lives here for now. How each step works is in
+// the .cpp files next to it; ir.hpp and internal.hpp are theirs, not part of
+// this interface.
 //
 // The three layers. qtx has semantic instructions and no control bits.
 // Assembly is scheduled qtx: every instruction with its register numbers and
@@ -55,41 +56,13 @@ struct AssemblyProgram {
     std::vector<KernelSection> sections;
     std::vector<LaunchFlag> flags;
     // qtx only, one per instruction: the launch flags (a depbar mask) of the
-    // sections the instruction's text names. The scheduler turns them into
+    // sections the instruction's source named. The scheduler turns them into
     // waits (schedule.cpp); assembly's waits are the author's.
     std::vector<uint8_t> named_flags;
-    // qtx's registers (registers.cpp). A qtx register is a name, %x; the
-    // parser gives each a place in its file's list (vector or uniform) and
-    // the instructions hold those places until allocate_registers turns
-    // them into numbers. `group`: the `.reg %a<8>` / `.ureg %c<2>` it is a
-    // member of (neighbouring registers), or none. `scratch`: one qtxc made
-    // for a copy.
-    struct QtxRegister {
-        std::string name; // without the %
-        uint32_t line = 0;
-        std::string where; // the instruction or directive that first named it
-        int32_t group = -1;
-        uint32_t member = 0;
-        bool scratch = false;
-    };
-    struct QtxGroup {
-        std::string stem;
-        bool uniform = false;
-        uint32_t first = 0; // the place of its member 0 in its file's list
-        uint32_t size = 0;
-        uint32_t line = 0;
-    };
-    std::vector<QtxRegister> vector_registers;
-    std::vector<QtxRegister> uniform_registers;
-    // Predicates with a name (%odd): an instruction's predicate field holds
-    // 8 + the name's place here until allocation; p0 .. p6 (and %p0 .. %p6)
-    // are themselves.
-    std::vector<QtxRegister> predicate_names;
-    std::vector<QtxGroup> register_groups;
     // After allocation (qtx), or as an assembly's `.name` lines say: each
-    // name and its number. `notes`: one per instruction, a comment the
-    // assembly carries (a copy qtxc inserted); `warnings`: what the compiler
-    // has to tell the author; `copies`: the copies it inserted.
+    // name and its physical number. `notes`: one per instruction, a comment
+    // the assembly carries; `warnings`: diagnostics emitted during compilation;
+    // `copies`: bank-conflict copies inserted by register allocation.
     std::vector<RegisterName> register_names;
     std::vector<std::string> notes;
     std::vector<std::string> warnings;
@@ -114,31 +87,20 @@ std::string emit_hex(const Kernel& kernel, const std::vector<MmaShape>* mma_shap
 Kernel load_hex(std::string_view source);
 Kernel load_hex_file(const std::string& path);
 void validate_kernel(const Kernel& kernel);
-// Kernel load: every instruction passes the rules qtxc and the assembler
-// apply per source line (src/qtxc/checks.cpp check_instruction: what the
-// profile supports, write masks, the divergence stack, the one-round RF read,
-// mma.async shapes, acc.ld / acc.st words per row, ldg.v8 / stg.v8 sectors),
-// else a SimError naming the pc (an instruction the profile has no unit for
-// -- mbar.try_wait, tma -- is refused for the kernel, without one). And
-// every uniform register an instruction names (src/isa.hpp uniform_sources
-// -- a tma's last coordinate register included -- and uniform_destination)
-// is below the profile's urf.registers, else a SimError naming the pc and
-// the instruction (qtxc and the assembler refuse it per source line).
+// Kernel load: every instruction passes the rules qtxc and the assembler apply
+// per source line (checks.cpp check_instruction) and every uniform register
+// named is below the profile's urf.registers, else a SimError naming the pc.
 void check_kernel(const Kernel& kernel, const DeviceProfile& profile);
-
-// Kernel load and assembly: what the kernel declares beside its code
-// (`.warps`, its sections `.param` / `.mbar` / `.data`, its launch flags)
-// fits this profile: the launch block is inside shared memory, every section
-// sits where the block rule puts it (src/isa.hpp launch_block) and the flags
-// are the profile's and cover the block.
+// Kernel load and assembly: `.warps`, sections, and `.flag` fit the profile
+// and match launch_block.
 void check_kernel_image(const Kernel& kernel, const DeviceProfile& profile);
 
 Kernel compile_and_assemble(std::string_view source, const DeviceProfile& profile, bool check_unwritten_reads = true);
 Kernel compile_and_assemble_file(const std::string& path, const DeviceProfile& profile);
 
 // Hand assembly: raise each stall to what the kernel's fixed-latency register
-// and predicate dependencies need under `profile` (the distances qtxc
-// schedules with, src/timing.hpp); depbars and waits stay the author's.
+// and predicate dependencies need under `profile` (src/timing.hpp); depbars
+// and waits stay the author's.
 Kernel schedule_fixed_stalls(Kernel kernel, const DeviceProfile& profile);
 
 } // namespace nanosm

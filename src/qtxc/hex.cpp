@@ -9,6 +9,7 @@
 
 #include <iomanip>
 #include <sstream>
+#include <tuple>
 
 namespace nanosm {
 
@@ -44,16 +45,8 @@ Kernel load_hex(std::string_view source) {
             if (!kernel.profile_name.empty()) {
                 throw SimError("line " + std::to_string(line) + ": duplicate .profile");
             }
-            const auto args = operands(trim(clean.substr(8)));
-            expect_count(args, 2, line);
-            std::size_t consumed = 0;
-            try {
-                kernel.profile_fingerprint = std::stoull(args[1], &consumed, 0);
-                if (consumed != args[1].size()) throw std::invalid_argument("suffix");
-            } catch (const std::exception&) {
-                throw SimError("line " + std::to_string(line) + ": bad profile fingerprint");
-            }
-            kernel.profile_name = args[0];
+            std::tie(kernel.profile_name, kernel.profile_fingerprint) =
+                parse_profile_directive(trim(clean.substr(8)), line);
             continue;
         }
         if (clean.starts_with(".registers")) {

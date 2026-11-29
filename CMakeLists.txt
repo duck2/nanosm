@@ -26,11 +26,12 @@ set(NANOSM_SOURCES
     src/isa.cpp
     src/image.cpp
     src/profile.cpp
-    src/qtxc/parse.cpp
+    src/qtxc/parse_common.cpp
+    src/qtxc/parse_qtx.cpp
     src/qtxc/directives.cpp
     src/qtxc/expressions.cpp
     src/qtxc/objects.cpp
-    src/qtxc/metadata.cpp
+    src/qtxc/cfg.cpp
     src/qtxc/registers.cpp
     src/qtxc/checks.cpp
     src/qtxc/schedule.cpp

@@ -214,9 +214,9 @@ void validate_kernel(const Kernel& kernel) {
     if (kernel.register_count > 256) throw SimError("kernel register count exceeds 256");
     if (kernel.words.empty()) throw SimError("kernel contains no instructions");
     check_words(kernel);
-    AssemblyProgram decoded;
-    decoded.instructions.reserve(kernel.words.size());
-    for (const auto word : kernel.words) decoded.instructions.push_back(decode(word));
+    std::vector<Instruction> decoded;
+    decoded.reserve(kernel.words.size());
+    for (const auto word : kernel.words) decoded.push_back(decode(word));
     if (kernel.register_count != register_count(decoded)) {
         throw SimError("kernel register count does not match its instructions");
     }

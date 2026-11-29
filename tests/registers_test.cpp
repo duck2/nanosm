@@ -838,3 +838,136 @@ TEST(Registers, masked_wide_mov) {
     require_lanes(machine, number_of(kernel.register_names, "m"),
         [](uint32_t lane) { return lane < 5 ? nanosm::float_bits(1.5f) : 7u; }, "%m after the masked mov");
 }
+
+// Virtual register and predicate IDs are 32-bit: more than 256 vector names,
+// more than 256 uniform names, and more than 240 predicate names compile and
+// run cleanly whenever live values fit the physical register files.
+TEST(Registers, virtual_names_exceed_8bit_cap) {
+    const auto& profile = canonical_profile();
+    std::string source = "sread %lane, LANE_ID\nmov %sum, 0\numov %usum, 0\n";
+    for (int i = 0; i < 300; ++i) {
+        const auto n = std::to_string(i);
+        source += "addi %v" + n + ", %lane, " + n + "\n";
+        source += "add  %sum, %sum, %v" + n + "\n";
+        source += "umov %u" + n + ", " + n + "\n";
+        source += "uadd %usum, %usum, %u" + n + "\n";
+        source += "setp.eq.u32 %p_" + n + ", %lane, 0\n";
+        source += "@%p_" + n + " addi %sum, %sum, 1\n";
+    }
+    source += "halt\n";
+    const auto kernel = compile(source, profile);
+    nanosm::Machine machine(profile, kernel, launch_warps(1));
+    machine.run();
+    const uint32_t tri = 300u * 299u / 2u;
+    require_lanes(machine, number_of(kernel.register_names, "sum"),
+        [&](uint32_t lane) { return 300u * lane + tri + (lane == 0 ? 300u : 0u); },
+        "sum across 300 virtual vector and predicate names");
+    require_eq(machine.read_ureg(0, number_of(kernel.register_names, "usum")), tri,
+        "sum across 300 virtual uniform names");
+}
+
+// A trailing label after halt stays at instructions.size() even when
+// bank-conflict copies grow the instruction stream.
+TEST(Registers, trailing_label_after_copies) {
+    const auto& profile = canonical_profile();
+    std::string source = "sread %lane, LANE_ID\nmov %sum, 0\n";
+    for (int i = 0; i < 9; ++i) {
+        source += "addi %v" + std::to_string(i) + ", %lane, " + std::to_string(i) + "\n";
+    }
+    for (int i = 0; i < 9; ++i) {
+        for (int j = i + 1; j < 9; ++j) {
+            source += "add %t, %v" + std::to_string(i) + ", %v" + std::to_string(j) + "\n";
+            source += "add %sum, %sum, %t\n";
+        }
+    }
+    source += "halt\nEND:\n";
+    const auto program = nanosm::compile_qtx(source, profile);
+    require(program.copies > 0, "expected bank-conflict copies for 9 pairwise-read registers");
+    const auto end_label = std::find_if(program.labels.begin(), program.labels.end(),
+        [](const nanosm::AssemblyLabel& l) { return l.name == "END"; });
+    require(end_label != program.labels.end(), "END label missing");
+    require_eq(end_label->instruction_index, program.instructions.size(),
+        "trailing label moved inside the instruction stream after copies");
+    const auto text = nanosm::emit_asm(program);
+    require(text.find("END:") == std::string::npos, "trailing END: label emitted before the end:\n" + text);
+    (void)nanosm::assemble_asm(text, profile);
+}
+
+// Scheduled assembly keeps immediates as the author wrote them (names, floats,
+// section addresses, expressions) wherever qtxas parses the same spelling back,
+// and round-trips cleanly through assemble_asm.
+TEST(Registers, asm_preserves_written_immediates) {
+    const auto& profile = canonical_profile();
+    const std::string source = R"(
+        .param u32 OUT
+        .param desc QDESC
+        .mbar FULL[2], expect 1
+        .shmem TILE, rows=64, cols=16, elem=2
+        .tmem ACC, rows=64, cols=64
+        .equ BIG, 0x12345678
+        .equ STEP, 16
+        .equ SHIFT, 2
+        .equ PAR, 0
+        .ureg %c<2>
+
+        ld.param.u32 %out, [OUT]
+        umov %big, BIG
+        umov %flt, 1.5
+        umov %bar, FULL[0]
+        umov %tile, TILE
+        umov %acc, ACC
+        umov %c0, 0
+        umov %c1, 0
+        mov  %a, STEP
+        mov  %z, 0.0
+        mov  %m1, 0xFFFFFFFF
+        mov  %w, BIG
+        add  %b, %a, STEP
+        add  %c, STEP, %a
+        sub  %d, %a, STEP
+        add  %e, %a, 0xFFFFFFFF
+        shl  %f, %a, SHIFT
+        add  %g, %a, BIG
+        fadd %h, %a, 1.5
+        uadd %u1, STEP, %big
+        usub %u2, %big, STEP
+        setp.lt.u32 p0, %a, STEP
+        usetp.eq.u32 p1, %u1, STEP
+        sts  [%a + STEP], %b
+        lds  %r, [%a - STEP]
+        mbar.arrive.expect_tx [%bar], TILE.bytes
+        mbar.test_wait p2, [%bar], PAR
+        tma.load.2d [%tile], [QDESC, %c0], [%bar]
+        mma.async.init.m64n64k8 [%acc], [%tile, TILE.row_bytes], [%tile]
+        acc.ld %k, [%acc, ACC.row_words]
+        halt
+    )";
+    const auto program = nanosm::compile_qtx(source, profile);
+    const auto text = nanosm::emit_asm(program);
+    for (const char* expected : {
+             ", OUT {",
+             ", BIG {",
+             ", 1.5 {",
+             ", FULL[0] {",
+             ", TILE {",
+             ", ACC {",
+             ", STEP {",
+             ", SHIFT {",
+             " + STEP],",
+             " - STEP] {",
+             ", TILE.bytes {",
+             ", PAR {",
+             "[QDESC, ur",
+             ", TILE.row_bytes], [ur",
+             ", ACC.row_words] {",
+         }) {
+        require(text.find(expected) != std::string::npos,
+            std::string("emitted assembly did not preserve '") + expected + "':\n" + text);
+    }
+    require(text.find("mov r") != std::string::npos, "expected mov instruction:\n" + text);
+    require(text.find(", 0.0 {") == std::string::npos, "un-round-trippable float immediate on mov:\n" + text);
+    require(text.find("0xFFFFFFFF") == std::string::npos, "un-round-trippable wrapped immediate:\n" + text);
+    const auto assembled = nanosm::assemble_asm(text, profile);
+    const auto direct = nanosm::compile_and_assemble(source, profile);
+    require(assembled.words == direct.words, "round-tripped assembly words differ");
+}
