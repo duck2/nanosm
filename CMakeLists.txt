@@ -32,6 +32,7 @@ set(NANOSM_SOURCES
     src/qtxc/expressions.cpp
     src/qtxc/objects.cpp
     src/qtxc/cfg.cpp
+    src/qtxc/divergence.cpp
     src/qtxc/registers.cpp
     src/qtxc/checks.cpp
     src/qtxc/schedule.cpp

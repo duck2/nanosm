@@ -70,7 +70,16 @@ struct AssemblyProgram {
     // The kernel's own memory by name (`.shmem` / `.tmem`, objects.cpp), in
     // declaration order, each with its address.
     std::vector<MemoryObject> objects;
+    // Exact instruction-index targets for compiler-placed sync instructions
+    // (parallel to instructions; empty for non-sync or author-written sync).
+    std::vector<std::vector<std::size_t>> sync_targets;
 };
+
+// Instructions that require every lane active (the sanitizer's
+// check_uniform_mask set: bra.uni, r2ur, TMA, tensor-core/accumulator engine
+// ops, and queued memory/barrier/atomic instructions reading a uniform
+// register).
+bool requires_uniform_mask(Opcode opcode);
 
 // The unit tests' bare kernels in physical registers read registers nothing
 // wrote on purpose; they compile with check_unwritten_reads false. Every other

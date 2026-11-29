@@ -223,6 +223,23 @@ void check_words(const Kernel& kernel) {
 
 } // namespace
 
+bool requires_uniform_mask(Opcode opcode) {
+    if (!is_known_opcode(opcode)) return false;
+    if (opcode == Opcode::bra_uni || opcode == Opcode::r2ur) return true;
+    const auto unit = opcode_info(opcode).unit;
+    if (unit == IssueUnit::tma || unit == IssueUnit::mma ||
+        unit == IssueUnit::acc_load || unit == IssueUnit::acc_store) {
+        return true;
+    }
+    if (unit == IssueUnit::shared_read || unit == IssueUnit::shared_write || unit == IssueUnit::lsu) {
+        const auto& form = form_info(opcode);
+        for (std::size_t slot = 1; slot < 4; ++slot) {
+            if (form.operands[slot].file == RegisterFile::uniform) return true;
+        }
+    }
+    return false;
+}
+
 void validate_kernel(const Kernel& kernel) {
     if (kernel.profile_name.empty()) throw SimError("kernel has no profile name");
     if (kernel.register_count > 256) throw SimError("kernel register count exceeds 256");

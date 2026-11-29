@@ -169,6 +169,7 @@ void place_objects(std::vector<MemoryObject>& objects, uint32_t shmem_limit, uin
 std::string format_object_directive(const MemoryObject& object);
 
 std::optional<std::string> unwritten_read(const IrProgram& ir, const Cfg& cfg);
+void lower_divergence(IrProgram& ir, const DeviceProfile& profile);
 AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile);
 
 void check_instruction(const Instruction& inst, const DeviceProfile& profile, const std::string& where);

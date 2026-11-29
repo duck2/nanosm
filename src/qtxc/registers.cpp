@@ -780,6 +780,7 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile) 
     program.instructions.reserve(ir.insts.size());
     program.named_flags.reserve(ir.insts.size());
     program.notes.reserve(ir.insts.size());
+    program.sync_targets.resize(ir.insts.size());
 
     const auto phys_pred = [&](uint32_t p) -> uint8_t {
         return p >= pred_named_base ? predicate_number[p - pred_named_base] : static_cast<uint8_t>(p);
@@ -816,6 +817,13 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile) 
         }
         inst.text = format_asm_instruction(inst, src, program.labels, profile);
         check_rf_read_round(inst, profile, "internal: qtxc's register numbers, line " + std::to_string(inst.line));
+        if (!src.sync_labels.empty()) {
+            auto& targets = program.sync_targets[i];
+            targets.reserve(src.sync_labels.size());
+            for (const auto lbl : src.sync_labels) {
+                targets.push_back(program.labels[static_cast<std::size_t>(lbl)].instruction_index);
+            }
+        }
         program.instructions.push_back(std::move(inst));
         program.named_flags.push_back(src.named_flags);
         program.notes.push_back(src.note);

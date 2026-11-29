@@ -584,6 +584,7 @@ IrProgram parse_qtx(std::string_view written, const DeviceProfile& profile) {
             halt.opcode = Opcode::halt;
             halt.line = line;
             halt.source = "halt";
+            halt.implicit_halt = true;
             fe.ir.insts.push_back(std::move(halt));
         }
     }

@@ -61,6 +61,8 @@ struct IrInst {
     std::string note;          // assembly comment (bank copy or constant load)
     std::array<std::string, 2> imm_text{}; // written immediate(s) for asm emission (e.g. name, float, offset, mma A/B spacing)
     bool is_const_load = false;
+    bool implicit_halt = false;            // true for the implicit halt appended at end of file
+    std::vector<int32_t> sync_labels;      // exact label targets for compiler-placed sync; empty for manual sync
 };
 
 struct IrProgram {
@@ -169,7 +171,9 @@ struct WrittenBefore {
 };
 
 Cfg build_cfg(const IrProgram& ir);
-Cfg build_cfg(const std::vector<Instruction>& instructions);
+Cfg build_cfg(
+    const std::vector<Instruction>& instructions,
+    const std::vector<std::vector<std::size_t>>* exact_sync = nullptr);
 BlockLoops analyze_loops(const Cfg& cfg);
 WrittenBefore written_before(const Cfg& cfg, const std::vector<BitSet>& writes, std::size_t places);
 

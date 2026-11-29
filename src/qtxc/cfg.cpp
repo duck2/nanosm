@@ -40,6 +40,7 @@ struct InstFlow {
     Opcode opcode{};
     bool masked = false;
     int64_t target = -1; // target instruction index for branches / ssy, else -1
+    std::vector<std::size_t> exact_sync; // compiler-placed sync targets, else empty
 };
 
 template <typename Fetch>
@@ -73,6 +74,11 @@ Cfg build_cfg_impl(std::size_t count, const Fetch& fetch) {
                 for (auto k = t; k <= i; ++k) ++cfg.loop_depths[k];
             }
         }
+        if (f.opcode == Opcode::sync && !f.exact_sync.empty()) {
+            for (const auto t : f.exact_sync) {
+                if (t < count) leader[t] = true;
+            }
+        }
         if ((transfers_control(f.opcode) || f.opcode == Opcode::halt) && i + 1 < count) {
             leader[i + 1] = true;
         }
@@ -99,6 +105,12 @@ Cfg build_cfg_impl(std::size_t count, const Fetch& fetch) {
                 succs.push_back(static_cast<std::size_t>(f.target));
             }
             if (f.masked && has_next) succs.push_back(i + 1);
+        } else if (f.opcode == Opcode::sync && !f.exact_sync.empty()) {
+            for (const auto t : f.exact_sync) {
+                if (t < count && std::find(succs.begin(), succs.end(), t) == succs.end()) {
+                    succs.push_back(t);
+                }
+            }
         } else {
             if (f.opcode == Opcode::sync) succs = cfg.sync_targets;
             if (has_next) succs.push_back(i + 1);
@@ -241,16 +253,29 @@ Cfg build_cfg(const IrProgram& ir) {
         const auto& inst = ir.insts[i];
         const int64_t target = has_displacement(inst.opcode) && inst.target_label >= 0
             ? static_cast<int64_t>(ir.target_of(inst)) : -1;
-        return {inst.opcode, ir_has_mask(inst), target};
+        std::vector<std::size_t> exact;
+        if (inst.opcode == Opcode::sync && !inst.sync_labels.empty()) {
+            exact.reserve(inst.sync_labels.size());
+            for (const auto lbl : inst.sync_labels) {
+                exact.push_back(ir.labels[static_cast<std::size_t>(lbl)].instruction_index);
+            }
+        }
+        return {inst.opcode, ir_has_mask(inst), target, std::move(exact)};
     });
 }
 
-Cfg build_cfg(const std::vector<Instruction>& instructions) {
+Cfg build_cfg(
+    const std::vector<Instruction>& instructions,
+    const std::vector<std::vector<std::size_t>>* exact_sync) {
     return build_cfg_impl(instructions.size(), [&](std::size_t i) -> InstFlow {
         const auto& inst = instructions[i];
         const int64_t target = has_displacement(inst.opcode)
             ? static_cast<int64_t>(i) + 1 + inst.imm / 8 : -1;
-        return {inst.opcode, has_write_mask(inst), target};
+        std::vector<std::size_t> exact;
+        if (inst.opcode == Opcode::sync && exact_sync != nullptr && i < exact_sync->size()) {
+            exact = (*exact_sync)[i];
+        }
+        return {inst.opcode, has_write_mask(inst), target, std::move(exact)};
     });
 }
 

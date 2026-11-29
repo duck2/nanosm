@@ -159,7 +159,7 @@ source (for `fma`, either multiplicand) may be a uniform register.
 | compare, per lane | `setp.{eq,ne,lt,le,gt,ge}.{u32,s32} p, a, b\|imm`; `setp.{eq,ne,lt,le,gt,ge}.f32 p, a, b\|f` (on the FPU: its predicate comes later than an integer compare's). A NaN makes every float compare false except `ne`, which it makes true; -0 equals +0. |
 | uniform | `umov d, a\|imm`; `uadd usub ushl ushr uand uor uxor d, a, b\|imm`; `uaddi ushli ushri uandi uori uxori d, a, imm`; `usetp.{...}.{u32,s32} p, a, b\|imm` |
 | branch | `bra.uni L`; `@p bra.uni L` (every lane must agree); `halt` (the end of the file is one too) |
-| divergence | `ssy L`; `@p bra L`; `sync` (written by hand today: `kernels/diverge.qtx`). `@p bra L` splits the lanes and pushes an entry that only a `sync` pops; in a kernel with no `ssy` it is refused. |
+| per-lane branch | `@p bra L`: each lane takes it or not ("Per-lane branches" below). `ssy L` and `sync`, the stack operations under it, are qtxc's to write; a kernel may write them itself instead (`kernels/diverge.qtx`). |
 | shared memory | `lds d, [a + imm]`; `sts [a + imm], s`; `lds.uni d, [u + imm]`; `atom.{add,and,xor,exch}.uni d, [u + imm], u2`; `fence.sh` |
 | global memory | `ldg d, [a + imm]`; `stg [a + imm], s` (a word per lane); `ldg.v8 d0, [a + imm]`; `stg.v8 [a + imm], s0` (a sector of eight words per lane); `ldg.uni d, [u + imm]`. The `imm` of `lds`, `sts`, `ldg`, `stg`, `ldg.v8`, `stg.v8` is signed 19-bit (-262144 .. 262143). |
 | barriers | `mbar.init [u], count`; `mbar.arrive [u]`; `mbar.arrive.expect_tx [u], bytes`; `mbar.try_wait p, [u], parity`; `mbar.test_wait p, [u], parity` |
@@ -193,12 +193,14 @@ Small print that the table leaves out:
 - In `fma d, a, b, c` either multiplicand may be uniform or a float literal; the addend
   `c` may not.
 - No uniform instruction takes `@p` (a conditional `bra.uni` is the exception: its
-  predicate is the condition). Inside an `ssy` .. `sync` arm, where only some lanes are
-  active, uniform arithmetic (`umov`, `uadd`, `usetp`, ...) still runs: it happens once in
-  every arm that issues it, and `usetp` writes its predicate in the active lanes only. What
-  is a sanitizer `PANIC` there is anything that acts for the whole warp or reads lane 0:
-  `r2ur`, `bra.uni`, `lds.uni` / `ldg.uni`, the atomics, the barrier instructions, the TMA
-  and the tensor core. A per-lane instruction with a uniform source is fine.
+  predicate is the condition). Where a per-lane branch has split the lanes and only some
+  are active, uniform arithmetic (`umov`, `uadd`, `usetp`, ...) still runs: it happens once
+  in every arm that issues it, and `usetp` writes its predicate in the active lanes only.
+  What cannot run there is anything that acts for the whole warp or reads lane 0: `r2ur`,
+  `bra.uni`, `lds.uni` / `ldg.uni` (so `ld.param` too), the atomics, the barrier
+  instructions, the TMA and the tensor core (`acc.ld` and `acc.st` included). qtxc
+  refuses it with the line; in a kernel that writes its own `ssy` / `sync` it is a
+  sanitizer `PANIC`. A per-lane instruction with a uniform source is fine.
 - `.reg %x<8>` names `%x0` .. `%x7` by appending the digit, so `.reg %s0<8>` gives `%s00`
   .. `%s07`; write `.reg %s0_<8>` for `%s0_0`.
 - A write under `@p` keeps the register's old value wanted once the name has been written:
@@ -209,6 +211,50 @@ Small print that the table leaves out:
   keep theirs untouched; so a register is free again once its name is dead, divergent code
   or not. (qtxc shares a register between names only when the kernel would not fit
   otherwise; with `.warps`, it tries sharing before refusing the warp count.)
+
+## Per-lane branches
+
+`@p bra L` is a branch each lane takes or not. Write it the way the code reads; qtxc adds
+the `ssy` and `sync` that run one group of lanes, then the other, then bring them back
+together (the assembly shows them, marked `; qtxc:`). Four shapes, which may sit inside
+one another:
+
+```
+@p0     bra SKIP            ; an if: lanes where p0 is set skip the arm
+        ...
+SKIP:
+
+@p0     bra ELSE            ; an if / else
+        ...                 ;   lanes where p0 is clear
+        bra JOIN
+ELSE:   ...                 ;   lanes where p0 is set
+JOIN:
+
+LOOP:   ...                 ; a loop lanes leave one by one, tested at the bottom
+@p0     bra LOOP
+
+LOOP:   ...                 ; or with a way out at the top or in the middle
+@p0     bra DONE
+        ...
+        bra LOOP
+DONE:
+```
+
+- A loop may have several ways out and a test at the bottom as well, if they all leave to
+  the same place. It has one way in.
+- Anything else is refused with the line: a branch into the middle of an arm, a branch out
+  of two of these at once, ways out of one loop that go to different places. The stack
+  can be written by hand for such a kernel (`ssy`, `sync`: `kernels/diverge.qtx`); a
+  kernel that writes either is left exactly as written.
+- The divergence stack is `core.divergence_stack_entries` deep (8 in `nanosm-v0`). An
+  if holds two entries while its first arm runs; a loop holds one, and a second for a
+  moment as lanes leave. qtxc adds them up and refuses a kernel that nests too deep.
+- Where the lanes may be split (an arm; the whole of a loop that lanes leave one by one)
+  there can be no `halt` and no instruction that needs every lane (the list above): each is
+  a compile error with the line.
+- A split is not free: a `sync` waits for the warp's loads and stores and switches lanes
+  with a redirect. For an arm of two or three instructions, `@p` on the instructions is
+  cheaper.
 
 ## Barriers and the engines
 

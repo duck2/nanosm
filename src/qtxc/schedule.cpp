@@ -1,5 +1,5 @@
 // QTX compilation pipeline and instruction scheduler (src/qtxc/):
-//   compile_qtx: parse_qtx -> split-without-ssy check -> unwritten-read check
+//   compile_qtx: parse_qtx -> lower_divergence -> unwritten-read check
 //                -> allocate_and_lower -> CFG depbar & fixed-latency scheduling.
 //   schedule_fixed_stalls: block-local fixed-latency stall pass for hand assembly.
 
@@ -304,21 +304,6 @@ std::vector<uint8_t> known_landed_flags(const Cfg& cfg, const std::vector<uint8_
         }
     }
     return landed;
-}
-
-void refuse_split_without_ssy(const IrProgram& ir, const DeviceProfile& profile) {
-    if (profile.core_divergence_stack_entries == 0) return;
-    for (const auto& inst : ir.insts) {
-        if (inst.opcode == Opcode::ssy) return;
-    }
-    for (const auto& inst : ir.insts) {
-        if (!ir_is_divergent_branch(inst) || inst.predicate == pred_pt) continue;
-        const auto name = inst.predicate < 7 ? "p" + std::to_string(inst.predicate)
-            : "%" + ir.pred_regs.at(inst.predicate - pred_named_base).name;
-        throw SimError("line " + std::to_string(inst.line) + ": '@" + (inst.predicate_invert ? "!" : "") +
-            name + " " + inst.source + "' splits the warp's lanes and the kernel has no ssy; a per-lane branch needs "
-            "an ssy / sync pair around it (kernels/diverge.qtx), or bra.uni if every lane agrees");
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -817,11 +802,11 @@ void settle_loop_entries(
 AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profile, bool check_unwritten_reads) {
     validate_device_profile(profile);
     auto ir = parse_qtx(source, profile);
-    refuse_split_without_ssy(ir, profile);
+    lower_divergence(ir, profile);
     const auto unwritten = check_unwritten_reads ? unwritten_read(ir, build_cfg(ir)) : std::nullopt;
     auto program = allocate_and_lower(ir, profile);
 
-    const auto cfg = build_cfg(program.instructions);
+    const auto cfg = build_cfg(program.instructions, &program.sync_targets);
     const auto loops = analyze_loops(cfg);
     uint8_t launch_flags = 0;
     for (const auto& flag : program.flags) launch_flags |= static_cast<uint8_t>(1u << flag.bar);
