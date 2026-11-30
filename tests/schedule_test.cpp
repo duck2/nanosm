@@ -558,7 +558,8 @@ NEXT:
 // fence.g is a nop that waits for the store counter (sts / stg) and the
 // tma.store counter live there, and for nothing else: not a global load's
 // counter, nor its late-read counter. After it those counters are known down:
-// an arrival does not wait for the store again, nor `halt`.
+// an arrival does not wait for the store again, nor `halt`. A global load is
+// waited for by the arrival after it (a release).
 TEST(Schedule, fence_g_waits_for_the_store_counters) {
     struct Scheduled {
         nanosm::AssemblyProgram program;
@@ -603,13 +604,13 @@ TEST(Schedule, fence_g_waits_for_the_store_counters) {
     using nanosm::Opcode;
 
     // After an stg, with a global load in flight: the store's counter, not the
-    // load's nor the late reads'; halt still waits for the load.
+    // load's nor the late reads'; the arrival waits for the load.
     {
         const auto s = schedule("ldg r2, [r0 + 64]\nstg [r0], r1\n");
         require(s.set(Opcode::ldg) != s.set(Opcode::stg) && s.at(Opcode::ldg).control.read_depbar < 6,
             "the ldg and the stg have counters of their own, and a late-read one");
         fence_waits(s, s.set(Opcode::stg), "stg with an ldg in flight");
-        require((s.wait(Opcode::halt) & s.set(Opcode::ldg)) != 0, "halt does not wait for the ldg");
+        require((s.wait(Opcode::mbar_arrive) & s.set(Opcode::ldg)) != 0, "the arrival does not wait for the ldg");
     }
     // After a tma.store: its counter.
     {
@@ -627,10 +628,163 @@ TEST(Schedule, fence_g_waits_for_the_store_counters) {
     {
         const auto s = schedule("ldg r2, [r0 + 64]\n");
         fence_waits(s, 0, "an ldg only");
-        require((s.wait(Opcode::halt) & s.set(Opcode::ldg)) != 0, "halt does not wait for the ldg");
+        require((s.wait(Opcode::mbar_arrive) & s.set(Opcode::ldg)) != 0, "the arrival does not wait for the ldg");
     }
     // The scheduled assembly shows the nop and its wait.
     require(nanosm::emit_asm(schedule("stg [r0], r1\n").program).find("        nop {pred=PT, stall=0, set=-, wait=sb") !=
             std::string::npos,
         "the scheduled asm does not show fence.g's nop");
+}
+
+namespace {
+
+// The first instruction of `program` with one of `opcodes`, by index.
+std::size_t first_of(const nanosm::AssemblyProgram& program, std::initializer_list<nanosm::Opcode> opcodes) {
+    const auto& insts = program.instructions;
+    const auto found = std::find_if(insts.begin(), insts.end(), [&](const nanosm::Instruction& inst) {
+        return std::find(opcodes.begin(), opcodes.end(), inst.opcode) != opcodes.end();
+    });
+    require(found != insts.end(), "no " + opcode_name(*opcodes.begin()));
+    return static_cast<std::size_t>(found - insts.begin());
+}
+
+// The counter bit an instruction sets.
+uint8_t set_bit_of(const nanosm::AssemblyProgram& program, nanosm::Opcode opcode) {
+    const auto& inst = program.instructions[first_of(program, {opcode})];
+    require(inst.control.set_depbar < 6, opcode_name(opcode) + " sets no depbar");
+    return static_cast<uint8_t>(1u << inst.control.set_depbar);
+}
+
+// The wait mask of the program's arrival, any form.
+uint8_t arrival_wait(const nanosm::AssemblyProgram& program) {
+    using nanosm::Opcode;
+    return program.instructions[first_of(program,
+        {Opcode::mbar_arrive, Opcode::mbar_arrive_expect_tx_i, Opcode::mbar_arrive_expect_tx_r})].control.wait_mask;
+}
+
+// `body`, then `arrival` on the barrier at 64 (ur0; ur3 holds 0), then halt.
+nanosm::AssemblyProgram arrival_after(const std::string& body, const std::string& arrival) {
+    return qtx_program(R"(
+            umov ur0, 64
+            mbar.init [ur0], 1
+            umov ur2, 0
+            umov ur3, 0
+            mov r0, 0
+            mov r1, 7
+)" + body + arrival + "\nhalt\n", canonical_profile());
+}
+
+const std::vector<std::string> bare_arrivals = {
+    "mbar.arrive [ur0]", "mbar.arrive.expect_tx [ur0], 0", "mbar.arrive.expect_tx [ur0], ur3"};
+
+// An arrival's spelling with `suffix` (".release", ".relaxed") after its name.
+std::string spelled(const std::string& arrival, const std::string& suffix) {
+    const auto space = arrival.find(' ');
+    return arrival.substr(0, space) + suffix + arrival.substr(space);
+}
+
+} // namespace
+
+// An arrival is a release: as well as the warp's stores it waits for its
+// global and accumulator loads still to land, so whoever it wakes may
+// overwrite what they read: ldg, ldg.v8, ldg.uni, acc.ld, acc.ld.v8. Not for
+// an lds or lds.uni, neither its result nor its late read (the machine takes a
+// warp's shared reads before its arrival). Every form of the arrival alike.
+TEST(Schedule, a_release_arrival_waits_for_the_warps_global_and_accumulator_loads) {
+    using nanosm::Opcode;
+    const std::vector<std::pair<std::string, Opcode>> loads = {
+        {"ldg r2, [r0 + 64]\n", Opcode::ldg}, {"ldg.v8 r8, [r0 + 64]\n", Opcode::ldg_v8},
+        {"ldg.uni r2, [ur2 + 64]\n", Opcode::ldg_uni}, {"acc.ld r2, [ur2, 64]\n", Opcode::acc_ld},
+        {"acc.ld.v8 r8, [ur2, 64]\n", Opcode::acc_ld_v8}};
+    for (const auto& arrival : bare_arrivals) {
+        for (const auto& [load, opcode] : loads) {
+            const auto program = arrival_after(load, arrival);
+            require((arrival_wait(program) & set_bit_of(program, opcode)) != 0,
+                arrival + " after " + opcode_name(opcode) + ": does not wait for the load's counter");
+        }
+        for (const auto& [load, opcode] : std::vector<std::pair<std::string, Opcode>>{
+                 {"lds r2, [r0 + 512]\n", Opcode::lds}, {"lds.uni r2, [ur2 + 512]\n", Opcode::lds_uni}}) {
+            const auto program = arrival_after(load, arrival);
+            require_eq(arrival_wait(program), uint8_t{0}, arrival + " after " + opcode_name(opcode) + " only: its wait");
+            require(set_bit_of(program, opcode) != 0, opcode_name(opcode) + " sets no counter");
+        }
+        // Stores as before: the stg's counter.
+        const auto program = arrival_after("stg [r0], r1\n", arrival);
+        require((arrival_wait(program) & set_bit_of(program, Opcode::stg)) != 0, arrival + ": does not wait for the stg");
+    }
+}
+
+// `.release` spelled out is the bare arrival word for word; `.relaxed` after
+// an stg and an ldg waits for neither, and halt then waits for both.
+TEST(Schedule, release_is_the_bare_arrival_and_relaxed_waits_for_no_stores_or_loads) {
+    using nanosm::Opcode;
+    for (const auto& arrival : bare_arrivals) {
+        for (const std::string body : {"ldg r2, [r0 + 64]\nstg [r0], r1\n", "acc.ld r2, [ur2, 64]\nsts [r0 + 512], r1\n",
+                 "lds r2, [r0 + 512]\n", ""}) {
+            require_eq(nanosm::emit_asm(arrival_after(body, spelled(arrival, ".release"))),
+                nanosm::emit_asm(arrival_after(body, arrival)), spelled(arrival, ".release") + " after '" + body + "'");
+        }
+        const auto relaxed = arrival_after("ldg r2, [r0 + 64]\nstg [r0], r1\n", spelled(arrival, ".relaxed"));
+        require_eq(arrival_wait(relaxed), uint8_t{0}, spelled(arrival, ".relaxed") + " after an ldg and an stg: its wait");
+        const auto both = static_cast<uint8_t>(set_bit_of(relaxed, Opcode::ldg) | set_bit_of(relaxed, Opcode::stg));
+        const auto halt = relaxed.instructions[first_of(relaxed, {Opcode::halt})].control.wait_mask;
+        require_eq(static_cast<uint8_t>(halt & both), both, spelled(arrival, ".relaxed") + ": halt's wait for the two");
+        // The same machine instruction: the relaxed text differs from the
+        // bare one in the arrival's wait only.
+        const auto bare = arrival_after("ldg r2, [r0 + 64]\nstg [r0], r1\n", arrival);
+        const auto at = first_of(bare, {Opcode::mbar_arrive, Opcode::mbar_arrive_expect_tx_i, Opcode::mbar_arrive_expect_tx_r});
+        require_eq(relaxed.instructions[at].text, bare.instructions[at].text, spelled(arrival, ".relaxed") + ": its text");
+        require(relaxed.instructions[at].opcode == bare.instructions[at].opcode, spelled(arrival, ".relaxed") + ": its opcode");
+    }
+}
+
+// From Astra: a load pending on one path only is waited for at the join. One
+// path issues an ldg.uni, the other branches past it; they join at
+// mbar.arrive.expect_tx, which waits for the load's counter (and the relaxed
+// one does not).
+TEST(Schedule, an_arrival_at_a_join_waits_for_a_load_on_one_path) {
+    for (const std::string suffix : {"", ".release", ".relaxed"}) {
+        const auto program = qtx_program(R"(
+            umov ur0, 64
+            mbar.init [ur0], 1
+            usread ur2, WARP_ID
+            usetp.eq.u32 p1, ur2, 0
+@p1         bra.uni JOIN
+            ldg.uni r2, [ur2 + 64]
+JOIN:       mbar.arrive.expect_tx)" + suffix + R"( [ur0], 0
+            halt
+)", canonical_profile());
+        const auto load = set_bit_of(program, nanosm::Opcode::ldg_uni);
+        const bool waits = (arrival_wait(program) & load) != 0;
+        require(waits == (suffix != ".relaxed"), "mbar.arrive.expect_tx" + suffix + " at the join: waits for the ldg.uni " +
+            (waits ? "" : "not ") + "(wait mask " + std::to_string(arrival_wait(program)) + ")");
+    }
+}
+
+// From Astra: `.relaxed` drops the publication waits and nothing else. A
+// relaxed arrival whose line names a launch-made `.mbar` for the first time
+// waits for that barrier's launch flag, as a bare one does. (An arrival's
+// barrier operand is a uniform register, so in qtx it is the umov before it
+// that names the barrier; the arrival's own line can name one only in its
+// byte count, as here.) Once the flag is known landed, the umov that names M
+// and the arrival on M wait for nothing.
+TEST(Schedule, a_relaxed_arrival_still_waits_for_the_launch_flag_it_names) {
+    for (const std::string suffix : {"", ".relaxed"}) {
+        const auto program = qtx_program(R"(
+.mbar M, expect 1
+            umov ur0, 64
+            mbar.init [ur0], 1
+            mbar.arrive.expect_tx)" + suffix + R"( [ur0], 64 + 0 * M
+            umov ur1, M
+            mbar.arrive)" + suffix + R"( [ur1]
+            halt
+)", canonical_profile());
+        const auto& insts = program.instructions;
+        const auto flag = program.named_flags.at(2);
+        require(flag != 0 && program.named_flags.at(3) == flag, suffix + ": the arrival and the umov name M's flag");
+        require(insts[2].opcode == nanosm::Opcode::mbar_arrive_expect_tx_i, suffix + ": instruction 2 is the arrival");
+        require_eq(insts[2].control.wait_mask, flag, "mbar.arrive.expect_tx" + suffix + " naming M the first time: its wait");
+        require_eq(insts[3].control.wait_mask, uint8_t{0}, suffix + ": the umov after the flag landed: its wait");
+        require_eq(insts[4].control.wait_mask, uint8_t{0}, "mbar.arrive" + suffix + " on M: its wait");
+    }
 }

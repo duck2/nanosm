@@ -1,7 +1,8 @@
 // QTX frontend (src/qtxc/): parses QTX source text into IrProgram with 32-bit
 // virtual register IDs, symbolic branch targets, lowered QTX pseudo-ops
-// (ld.param, wait, fence.g, not, fneg, fabs, natural constant operands), and launch-flag
-// tracking. Standard forms delegate to parse_standard_op.
+// (ld.param, wait, fence.g, not, fneg, fabs, natural constant operands, an
+// arrival's .release / .relaxed), and launch-flag tracking. Standard forms
+// delegate to parse_standard_op.
 
 #include "qtxc/internal.hpp"
 
@@ -52,6 +53,21 @@ bool is_shift(Opcode op) {
         return true;
     default: return false;
     }
+}
+
+// An arrival is mbar.arrive or mbar.arrive.expect_tx, bare or with `.release`
+// (the same: an arrival is a release) or `.relaxed`. Returns the instruction
+// an arrival's spelling names and sets `relaxed`; any other op comes back as
+// written.
+std::string arrival_instruction(const std::string& op, uint32_t line, bool& relaxed) {
+    if (!op.starts_with("mbar.arrive.")) return op;
+    for (const std::string base : {"mbar.arrive.expect_tx", "mbar.arrive"}) {
+        if (op == base) return op;
+        if (op == base + ".release") return base;
+        if (op == base + ".relaxed") { relaxed = true; return base; }
+    }
+    throw SimError("line " + std::to_string(line) + ": unknown opcode '" + op +
+        "': an arrival is mbar.arrive or mbar.arrive.expect_tx, bare, .release or .relaxed");
 }
 
 void check_shift_count(int64_t count, const std::string& text, const std::string& source, uint32_t line) {
@@ -406,8 +422,15 @@ IrProgram parse_qtx(std::string_view written, const DeviceProfile& profile) {
         inst.source = clean;
         fe.current_text = clean;
 
+        bool relaxed = false;
+        const auto standard_op = arrival_instruction(op, line, relaxed);
+        if (standard_op != op && ir_has_mask(inst)) {
+            throw SimError("line " + std::to_string(line) + ": " + cannot_be_masked(op));
+        }
+        inst.relaxed_arrival = relaxed;
+
         ParsedOp parsed;
-        const auto mnemonic_op = opcode_for_mnemonic(op);
+        const auto mnemonic_op = opcode_for_mnemonic(standard_op);
         const auto form = mnemonic_op.has_value() ? opcode_info(*mnemonic_op).form : Form::no_operands;
 
         if (op == "nop") {
@@ -559,7 +582,7 @@ IrProgram parse_qtx(std::string_view written, const DeviceProfile& profile) {
                 return is_float_literal(t, fe.constants) ? fe.scratch_constant(t, line) : fe.read_source(t, either, line);
             };
             with_uniform_source(inst, {read_fma(args[1], true), read_fma(args[2], true), read_fma(args[3], false)});
-        } else if (parse_standard_op(fe, op, args, clean, fe.constants, profile, line, parsed)) {
+        } else if (parse_standard_op(fe, standard_op, args, clean, fe.constants, profile, line, parsed)) {
             inst.opcode = parsed.opcode;
             inst.regs = parsed.regs;
             inst.imm = parsed.imm;

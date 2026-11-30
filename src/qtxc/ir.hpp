@@ -63,6 +63,7 @@ struct IrInst {
     bool is_const_load = false;
     bool implicit_halt = false;            // true for the implicit halt appended at end of file
     bool global_fence = false;             // a nop written fence.g: it waits for the store counters only
+    bool relaxed_arrival = false;          // an arrival written .relaxed: it waits for no stores or loads of the warp
     std::vector<int32_t> sync_labels;      // exact label targets for compiler-placed sync; empty for manual sync
 };
 

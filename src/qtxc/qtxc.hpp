@@ -63,6 +63,10 @@ struct AssemblyProgram {
     // waits for the counters of the warp's sts / stg / stg.v8 and of its
     // tma.stores; a nop written `wait` waits for every live counter.
     std::vector<bool> global_fences;
+    // qtx only, one per instruction: true for an mbar.arrive or
+    // mbar.arrive.expect_tx written `.relaxed`, which does not wait for the
+    // warp's stores and loads; one written bare or `.release` does.
+    std::vector<bool> relaxed_arrivals;
     // After allocation (qtx), or as an assembly's `.name` lines say: each
     // name and its physical number. `notes`: one per instruction, a comment
     // the assembly carries; `warnings`: diagnostics emitted during compilation;

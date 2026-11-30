@@ -168,7 +168,9 @@ race`, but only when a store is still on its way as the command reaches its engi
 cycles after it issues: a few instructions or a barrier wait in between and the run
 passes, until the timing changes. Between warps, the writing warp does `mbar.arrive` and
 the issuing warp waits on that barrier: qtxc makes an `mbar.arrive` or an
-`mbar.arrive.expect_tx` wait for the warp's own `sts`, `stg` and `acc.st`. Without the
+`mbar.arrive.expect_tx` wait for the warp's own `sts`, `stg` and `acc.st`, and for its
+`ldg` and `acc.ld` still to land; one written `.relaxed` waits for none of them, neither the
+stores nor the loads. Without the
 barrier, a store that lands after the matmul has read the tile gives wrong numbers and
 no message (`docs/qtx.md`, "Handing memory over").
 

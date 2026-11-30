@@ -126,6 +126,7 @@ struct AsyncState {
     uint8_t acc_store_barriers = 0;
     uint8_t tma_store_barriers = 0;
     uint8_t read_barriers = 0;
+    uint8_t global_load_barriers = 0;
     uint8_t acc_load_mask = 0;
     uint8_t acc_store_mask = 0;
 
@@ -145,6 +146,7 @@ struct AsyncState {
         or_into(acc_store_barriers, other.acc_store_barriers);
         or_into(tma_store_barriers, other.tma_store_barriers);
         or_into(read_barriers, other.read_barriers);
+        or_into(global_load_barriers, other.global_load_barriers);
         or_into(acc_load_mask, other.acc_load_mask);
         or_into(acc_store_mask, other.acc_store_mask);
         return changed;
@@ -161,6 +163,7 @@ struct AsyncState {
         acc_store_barriers &= keep;
         tma_store_barriers &= keep;
         read_barriers &= keep;
+        global_load_barriers &= keep;
         acc_load_mask &= keep;
         acc_store_mask &= keep;
     }
@@ -173,6 +176,7 @@ struct AsyncState {
         acc_store_barriers = 0;
         tma_store_barriers = 0;
         read_barriers = 0;
+        global_load_barriers = 0;
         acc_load_mask = 0;
         acc_store_mask = 0;
     }
@@ -197,8 +201,11 @@ bool is_draining_sync(
     return insts[idx].opcode == Opcode::sync && (idx >= sync_targets.size() || sync_targets[idx].empty());
 }
 
-uint8_t needed_wait_mask(
-    const Instruction& inst, const AsyncState& state, uint8_t named_flags, bool drains_sync, bool global_fence) {
+// What instruction `idx` of a qtx program waits for, given the counters `state`
+// says are live before it.
+uint8_t needed_wait_mask(const AssemblyProgram& program, std::size_t idx, const AsyncState& state) {
+    const auto& inst = program.instructions[idx];
+    const bool drains_sync = is_draining_sync(program.instructions, program.sync_targets, idx);
     uint8_t wait = 0;
     for (const auto s : vector_sources(inst)) wait |= state.pending_register[s];
     if (const auto dst = vector_destination(inst); dst.has_value()) {
@@ -212,26 +219,34 @@ uint8_t needed_wait_mask(
         wait |= state.acc_store_mask;
         if (inst.opcode == Opcode::acc_st || inst.opcode == Opcode::acc_st_v8) wait |= state.acc_load_mask;
     }
-    // An arrival, with or without expect_tx, publishes the warp's earlier stores to
-    // whoever the barrier wakes: it waits until they are in memory. Not for a
-    // tma.store's counter: a warp that arms the barrier of its next tma.load
-    // right after a tma.store does not wait for the store to drain; `fence.g`
-    // (or `wait`) before the arrival publishes the store's bytes.
-    if (inst.opcode == Opcode::mbar_arrive || inst.opcode == Opcode::mbar_arrive_expect_tx_i ||
-        inst.opcode == Opcode::mbar_arrive_expect_tx_r) {
+    // An arrival, with or without expect_tx, is a release unless written
+    // `.relaxed`: it hands what the warp did before it to whoever the barrier
+    // wakes. It waits until the warp's stores (sts, stg, stg.v8, acc.st) are in
+    // memory and its global and accumulator loads (ldg, ldg.v8, ldg.uni, acc.ld)
+    // have their data, so the woken warp may overwrite what they read. Not for
+    // an lds: the machine takes the warp's shared reads before its arrival
+    // (an lds that shares a counter with a global load is waited for with it).
+    // Not for a tma.store's counter: a warp that arms the barrier of its next
+    // tma.load right after a tma.store does not wait for the store to drain;
+    // `fence.g` (or `wait`) before the arrival publishes the store's bytes.
+    if ((inst.opcode == Opcode::mbar_arrive || inst.opcode == Opcode::mbar_arrive_expect_tx_i ||
+         inst.opcode == Opcode::mbar_arrive_expect_tx_r) &&
+        !program.relaxed_arrivals[idx]) {
         wait |= state.store_barriers;
         wait |= state.acc_store_barriers;
+        wait |= state.global_load_barriers;
+        wait |= state.acc_load_mask;
     }
     // `fence.g` is a nop that waits for the store counters (sts, stg, stg.v8)
     // and the tma.store counter; `wait` is one that waits for every live one.
-    if (inst.opcode == Opcode::nop && global_fence) {
+    if (inst.opcode == Opcode::nop && program.global_fences[idx]) {
         wait |= state.store_barriers;
         wait |= state.tma_store_barriers;
     } else if (inst.opcode == Opcode::halt || inst.opcode == Opcode::nop ||
                (inst.opcode == Opcode::sync && drains_sync)) {
         wait |= state.live;
     }
-    wait |= static_cast<uint8_t>(named_flags & state.flag_pending);
+    wait |= static_cast<uint8_t>(program.named_flags[idx] & state.flag_pending);
     return wait;
 }
 
@@ -249,6 +264,9 @@ void record_async_effects(const Instruction& inst, AsyncState& state, bool drain
         inst.opcode == Opcode::ldg_v8 || inst.opcode == Opcode::ldg_uni || is_atomic(inst.opcode)) {
         const auto bit = set_bit(inst.control.set_depbar);
         for (unsigned j = 0; j < register_span(inst.opcode); ++j) state.pending_register[inst.dst + j] |= bit;
+        if (inst.opcode == Opcode::ldg || inst.opcode == Opcode::ldg_v8 || inst.opcode == Opcode::ldg_uni) {
+            state.global_load_barriers |= bit;
+        }
         if (inst.opcode == Opcode::lds || inst.opcode == Opcode::ldg || inst.opcode == Opcode::ldg_v8) {
             const auto rbit = set_bit(inst.control.read_depbar);
             state.read_barriers |= rbit;
@@ -476,7 +494,7 @@ std::vector<uint8_t> pin_depbars(
             inst.control.wait_mask = 0;
 
             const bool drains = is_draining_sync(program.instructions, program.sync_targets, index);
-            cur.release(needed_wait_mask(inst, cur, program.named_flags[index], drains, program.global_fences[index]));
+            cur.release(needed_wait_mask(program, index, cur));
 
             const auto& lb = loop_bars[lid];
             if (inst.opcode == Opcode::lds || inst.opcode == Opcode::lds_uni || inst.opcode == Opcode::ldg ||
@@ -566,8 +584,7 @@ void schedule_async_waits(
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
                 const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
-                const auto w = static_cast<uint8_t>(pinned_wait[idx] |
-                    needed_wait_mask(inst, cur, program.named_flags[idx], drains, program.global_fences[idx]));
+                const auto w = static_cast<uint8_t>(pinned_wait[idx] | needed_wait_mask(program, idx, cur));
                 wait_masks[idx] = w;
                 cur.release(w);
                 record_async_effects(inst, cur, drains);
@@ -589,8 +606,7 @@ void schedule_async_waits(
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
                 const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
-                const auto w = static_cast<uint8_t>(pinned_wait[idx] |
-                    needed_wait_mask(inst, cur, program.named_flags[idx], drains, program.global_fences[idx]));
+                const auto w = static_cast<uint8_t>(pinned_wait[idx] | needed_wait_mask(program, idx, cur));
                 candidate[idx] = w;
                 if (w != wait_masks[idx]) shrank = true;
                 cur.release(wait_masks[idx]);
@@ -608,8 +624,7 @@ void schedule_async_waits(
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
                 const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
-                const auto need = static_cast<uint8_t>(pinned_wait[idx] |
-                    needed_wait_mask(inst, cur, program.named_flags[idx], drains, program.global_fences[idx]));
+                const auto need = static_cast<uint8_t>(pinned_wait[idx] | needed_wait_mask(program, idx, cur));
                 if ((need & ~candidate[idx]) != 0) { sound = false; break; }
                 cur.release(candidate[idx]);
                 record_async_effects(inst, cur, drains);

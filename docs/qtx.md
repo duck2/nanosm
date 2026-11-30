@@ -167,7 +167,7 @@ source (for `fma`, either multiplicand) may be a uniform register.
 | divergent branch | `@p bra L`: each lane takes it or not ("Divergent branches" below). `ssy L` and `sync`, the stack operations under it, are qtxc's to write; a kernel may write them itself instead (`kernels/diverge.qtx`). |
 | shared memory | `lds d, [a + imm]`; `sts [a + imm], s`; `lds.uni d, [u + imm]`; `atom.{add,and,xor,exch}.uni d, [u + imm], u2`; `fence.sh` |
 | global memory | `ldg d, [a + imm]`; `stg [a + imm], s` (a word per lane); `ldg.v8 d0, [a + imm]`; `stg.v8 [a + imm], s0` (a sector of eight words per lane); `ldg.uni d, [u + imm]`. The `imm` of `lds`, `sts`, `ldg`, `stg`, `ldg.v8`, `stg.v8` is signed 19-bit (-262144 .. 262143). |
-| barriers | `mbar.init [u], count`; `mbar.arrive [u]`; `mbar.arrive.expect_tx [u], bytes`; `mbar.try_wait p, [u], parity`; `mbar.test_wait p, [u], parity` |
+| barriers | `mbar.init [u], count`; `mbar.arrive [u]`; `mbar.arrive.expect_tx [u], bytes`, each also written `.release` (the same) or `.relaxed` (`mbar.arrive.relaxed [u]`: "What an instruction waits for"); `mbar.try_wait p, [u], parity`; `mbar.test_wait p, [u], parity` |
 | TMA | `tma.load.Nd [buffer], [DESC, coord0], [barrier]`; `tma.store.Nd [DESC, coord0], [buffer], [barrier]` |
 | tensor core | `mma.async.SHAPE [acc], [a, spacing], [b, spacing]`; `mma.async.init.SHAPE`; `mma.commit [barrier]`; `acc.ld`, `acc.st`, `acc.ld.v8`, `acc.st.v8` |
 | other | `ld.param.u32 d, [NAME]`, `ld.param.f32`; `wait`; `fence.g` |
@@ -292,7 +292,7 @@ instruction raises and its unit lowers. A warp has six, `sb0` .. `sb5`:
 | an instruction that reads a register | a load still to write it |
 | an instruction that writes a register | a load still to write it, and a load or store still to read it |
 | `acc.ld`, `acc.st` | the warp's earlier `acc.st`; an `acc.st` also for its earlier `acc.ld` |
-| `mbar.arrive`, `mbar.arrive.expect_tx` | the warp's stores (`sts`, `stg`, `acc.st`), so that whoever the arrival wakes sees them. Not its loads, not its `tma.store`s |
+| `mbar.arrive`, `mbar.arrive.expect_tx`, bare or `.release` | the warp's stores (`sts`, `stg`, `stg.v8`, `acc.st`), so that whoever the arrival wakes sees them, and its loads from global and tensor memory still to land (`ldg`, `ldg.v8`, `ldg.uni`, `acc.ld`), so that it may overwrite what they read. Not its `lds` (the machine takes the warp's shared reads before its arrival), unless the `lds` shares a global load's counter (an `lds` and an `ldg` of one register on two paths that join share one); not its `tma.store`s. Written `.relaxed`, an arrival waits for none of these, neither the stores nor the loads |
 | an instruction that names a `.param`, `.mbar` or `.data` line | the launch flag that covers it, the first time |
 | `halt`, `wait`, a `sync` the kernel wrote itself | every counter raised by work this warp issued, a `tma.store`'s included (not a launch flag it has not named) |
 | `fence.g` | the counter of the warp's `sts`, `stg` and `stg.v8`, and that of its `tma.store`s. Not its loads, not a launch flag. An `acc.st` delays it only when all six counters were in use and the `acc.st` had to share the stores' |
@@ -367,6 +367,13 @@ by the kernel, as in PTX, and the machine checks little of it:
   `mma.async` in one warp does not wait for another warp's `sts`, `acc.st` or matmul.
   Matmuls from two warps into one accumulator run in the order they were issued, which a
   barrier must decide.
+- **An arrival hands the warp's memory over.** Whoever `mbar.arrive` or
+  `mbar.arrive.expect_tx` wakes sees what the warp stored (`sts`, `stg`, `acc.st`) and may
+  overwrite what it loaded (`lds`, `ldg`, `acc.ld`): "I am done reading the buffer, refill
+  it" needs nothing more. A `tma.store` or a matmul is not covered (`fence.g`, or the
+  engine's barrier). Written `.relaxed`, the arrival hands over nothing, neither the stores
+  nor the loads, and the warp goes on without waiting for them: for an arrival that only
+  says the loads were issued, say, with nothing to publish.
 - **The sanitizer is a net with holes here.** It stops a run when a warp's access and an
   engine's overlap at that cycle; a few instructions more in between and the same
   missing fence passes. It does not look at global memory, nor at two warps' ordinary
@@ -434,6 +441,7 @@ from NVIDIA's PTX ISA manual; where a row says "none", the machine has no such t
 | `atom.shared.add.u32` | `atom.add.uni`, `.and`, `.xor`, `.exch`: one access for the warp, at a uniform address |
 | `bar.sync` | none. Warps wait for each other with `mbar.*` |
 | `mbarrier.init`, `.arrive`, `.arrive.expect_tx`, `.try_wait.parity`, `.test_wait.parity` | `mbar.init`, `mbar.arrive`, `mbar.arrive.expect_tx`, `mbar.try_wait`, `mbar.test_wait` |
+| `mbarrier.arrive` / `.arrive.expect_tx` with `.release` (the default) or `.relaxed` | `mbar.arrive` / `mbar.arrive.expect_tx`, bare or `.release`, or `.relaxed`. The release waits for the warp's stores and for its `ldg`s and `acc.ld`s still to land; `.relaxed` for neither the stores nor the loads |
 | `fence.mbarrier_init` after `mbarrier.init` | `fence.sh` after `mbar.init`, before a TMA instruction or an `mma.commit` uses the barrier. A barrier declared with `.mbar` needs neither: the launch makes it |
 | `cp.async.bulk.tensor.Nd` (the TMA) | `tma.load.Nd`, `tma.store.Nd` |
 | `cp.async.bulk.commit_group`, `cp.async.bulk.wait_group 0` after a store (the destination is written) | `fence.g` after the `tma.store`. It also waits for the warp's `stg`s and `sts`s. There are no groups and no count |

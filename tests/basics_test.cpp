@@ -556,6 +556,32 @@ TEST(Basics, fence_g_refusals) {
         {"line 2: fence.g is qtx", "nop {wait="}, "fence.g in assembly");
 }
 
+// An arrival's .release / .relaxed: qtx's, refused in hand assembly (which
+// writes the plain arrival and its wait); in qtx another suffix, or the two
+// in the wrong order, is refused as written, and so is a mask on a suffixed
+// arrival.
+TEST(Basics, arrival_suffix_refusals) {
+    const auto& profile = canonical_profile();
+    for (const std::string arrival : {"mbar.arrive.release [ur0]", "mbar.arrive.relaxed [ur0]",
+             "mbar.arrive.expect_tx.release [ur0], 64", "mbar.arrive.expect_tx.relaxed [ur0], 64"}) {
+        const auto op = arrival.substr(0, arrival.find(' '));
+        const auto bare = op.substr(0, op.rfind('.'));
+        expect_error([&] { (void)nanosm::assemble_asm(hand_asm(profile, "umov ur0, 64\n" + arrival + "\nhalt"), profile); },
+            {"line 3: " + op + " is qtx", "assembly writes " + bare + " ", "{wait="}, arrival + " in assembly");
+        (void)qtx_program("umov ur0, 64\nmbar.init [ur0], 1\n" + arrival + "\nhalt\n", profile);
+    }
+    for (const std::string arrival : {"mbar.arrive.acquire [ur0]", "mbar.arrive.relaxed.expect_tx [ur0], 64",
+             "mbar.arrive.expect_tx.release.relaxed [ur0], 64", "mbar.arrive. [ur0]"}) {
+        const auto op = arrival.substr(0, arrival.find(' '));
+        expect_error([&] { (void)qtx_program("umov ur0, 64\n" + arrival + "\nhalt\n", profile); },
+            {"line 2: unknown opcode '" + op + "'", "bare, .release or .relaxed"}, arrival + " in qtx");
+    }
+    const auto masked = error_of([&] {
+        (void)qtx_program("umov ur0, 64\nsetp.eq.u32 p0, r0, 0\n@p0 mbar.arrive.relaxed [ur0]\nhalt\n", profile);
+    }, "a masked relaxed arrival");
+    require_mentions(masked, {"line 3: mbar.arrive.relaxed cannot be masked (@p)"}, "a masked relaxed arrival");
+}
+
 TEST(Basics, mbar_try_wait_sleeps_and_engine_completion_wakes) {
     auto launch = launch_warps(1);
     image_bytes(launch.test_shmem, 128);

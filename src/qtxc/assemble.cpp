@@ -229,6 +229,11 @@ AssemblyProgram parse_asm(std::string_view written, const DeviceProfile& profile
             throw SimError("line " + std::to_string(line) + ": wait is qtx; assembly writes nop {wait=sb0|...}");
         } else if (op == "fence.g") {
             throw SimError("line " + std::to_string(line) + ": fence.g is qtx; assembly writes nop {wait=sb0|...}");
+        } else if (op == "mbar.arrive.release" || op == "mbar.arrive.relaxed" ||
+                   op == "mbar.arrive.expect_tx.release" || op == "mbar.arrive.expect_tx.relaxed") {
+            const auto bare = op.substr(0, op.rfind('.'));
+            throw SimError("line " + std::to_string(line) + ": " + op + " is qtx; assembly writes " + bare +
+                " with the counters it waits for, {wait=sb0|...}");
         } else if (op == "mov") {
             expect_count(args, 2, line);
             inst.dst = static_cast<uint8_t>(binder.vreg(args[0], line));

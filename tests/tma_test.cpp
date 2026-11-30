@@ -1301,3 +1301,81 @@ TEST(Tma, tma_store_depbar_arrive_does_not_wait_halt_does) {
         require(landed_at_halt.value_or(false), "the store's bytes were not in memory when halt issued");
     }
 }
+
+namespace {
+
+// The audit's g11a: warp 0 loads its word of X (store_dst, 16 words of 7)
+// with ldg behind two ldg.v8 of filler, then `arrival` on FREE (shmem 192)
+// says X may be overwritten, then stores what it loaded at store_res. Warp 1
+// waits on FREE and overwrites X with one tma.store of 1000 + i from shmem
+// 1024. Returns the 16 words warp 0 loaded.
+std::vector<uint32_t> load_then_free(const std::string& arrival) {
+    const auto source = R"(
+        usread ur0, WARP_ID
+        sread r0, LANE_ID
+        shli r1, r0, 2
+        shli r2, r0, 5
+        umov ur1, 192
+        usetp.ne.u32 p1, ur0, 0
+@p1     bra.uni WRITER
+        addi r3, r2, 65536
+        ldg.v8 r10, [r3]
+        ldg.v8 r18, [r3 + 512]
+        addi r4, r1, )" + std::to_string(store_dst) + R"(
+        ldg r5, [r4]
+        )" + arrival + R"( [ur1]
+        addi r6, r1, )" + std::to_string(store_res) + R"(
+        stg [r6], r5
+        addi r7, r2, 12288
+        stg.v8 [r7], r10
+        stg.v8 [r7 + 512], r18
+        halt
+WRITER:
+)" + wait_on("ur1", "FREE") + R"(
+        umov ur4, 1024
+        umov ur3, )" + std::to_string(tma_mbar) + R"(
+        umov ur8, 0
+        tma.store.1d [0, ur8], [ur4], [ur3]
+)" + wait_on("ur3", "STORED") + "halt\n";
+    auto launch = launch_warps(2);
+    auto& shmem = image_bytes(launch.test_shmem, 8192);
+    write_tma_descriptor(shmem, 0, plain_tma_1d(16, store_dst));
+    write_mbar(shmem, tma_mbar, mbar_state(1, 0, 64));
+    write_mbar(shmem, 192, mbar_state(1, 1));
+    for (uint32_t i = 0; i < 16; ++i) write_u32(shmem, 1024 + 4 * i, 1000 + i);
+    auto& gmem = image_bytes(launch.gmem_image, 0x50000);
+    for (uint32_t i = 0; i < 16; ++i) {
+        write_u32(gmem, store_dst + 4 * i, 7);
+        write_u32(gmem, store_res + 4 * i, 0xdead);
+    }
+    for (uint32_t i = 0; i < 2048; ++i) write_u32(gmem, 0x10000 + 4 * i, i);
+    const auto& profile = canonical_profile();
+    nanosm::Machine machine(profile, compile(source, profile), std::move(launch));
+    machine.run(50000);
+    require(machine.done(), arrival + ": the run did not end");
+    for (uint32_t i = 0; i < 16; ++i) {
+        require_eq(machine.read_gmem_u32(store_dst + 4 * i), 1000 + i, arrival + ": X's word " + std::to_string(i) + " at the end");
+    }
+    std::vector<uint32_t> loaded;
+    for (uint32_t i = 0; i < 16; ++i) loaded.push_back(machine.read_gmem_u32(store_res + 4 * i));
+    return loaded;
+}
+
+} // namespace
+
+// A warp loads a buffer with ldg and arrives to say it is done reading; the
+// warp it wakes overwrites the buffer with a tma.store, which no queue orders
+// behind the load. The bare arrival (a release) waits for the load: every
+// lane has the old 7, and so with `.release`. A relaxed arrival does not: the
+// overwrite reaches X before the load reads it, and every lane loads the new
+// word.
+TEST(Tma, a_release_arrival_keeps_a_global_load_ahead_of_the_overwrite_it_allows) {
+    for (const std::string arrival : {"mbar.arrive", "mbar.arrive.release"}) {
+        const auto loaded = load_then_free(arrival);
+        for (uint32_t i = 0; i < 16; ++i) require_eq(loaded[i], 7u, arrival + ": lane " + std::to_string(i) + " loaded");
+    }
+    const auto relaxed = load_then_free("mbar.arrive.relaxed");
+    for (uint32_t i = 0; i < 16; ++i) {
+        require_eq(relaxed[i], 1000 + i, "mbar.arrive.relaxed: lane " + std::to_string(i) + " loaded");
+    }
+}

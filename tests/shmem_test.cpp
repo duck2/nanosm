@@ -1720,3 +1720,82 @@ INSTANTIATE_TEST_SUITE_P(Unit, FullQueue,
             &nanosm::TraceSummary::lsu_queue_full_cycles,
             [](uint32_t lane, uint32_t k) { return 5 * (lane + 1 + k) + 2; }}),
     [](const auto& info) { return info.param.unit; });
+
+// What qtxc's arrival rule leans on (an arrival does not wait for the warp's
+// lds): the machine takes a warp's shared reads before its arrival. Warp 0
+// loads 16 distinct words of 7 with lds and arrives on FREE (shmem 192) at
+// once; warp 1 waits on FREE (asleep in try_wait, or polling with test_wait)
+// and stores 77 over every word. The words are one to a bank (1024 + 4 l: one
+// round) or all on one bank (1024 + 64 l: sixteen rounds). At
+// shmem.read_latency_cycles 2 and 32 the loaded registers hold 7 and the
+// words end 77, and the arrival issues before the load's counter comes down:
+// it is not delayed to the load's completion.
+TEST(Shmem, an_arrival_after_an_lds_lets_another_warp_overwrite_what_it_read) {
+    for (const auto& [latency, stride, probe] : std::vector<std::tuple<uint32_t, uint32_t, std::string>>{
+             {2, 4, "try_wait"}, {32, 4, "try_wait"}, {2, 64, "try_wait"}, {32, 64, "try_wait"},
+             {2, 4, "test_wait"}, {32, 4, "test_wait"}, {2, 64, "test_wait"}, {32, 64, "test_wait"}}) {
+        const std::string source = R"(
+        usread ur0, WARP_ID
+        sread r0, LANE_ID
+        shli r1, r0, 2
+        shli r5, r0, )" + std::to_string(stride == 4 ? 2 : 6) + R"(
+        umov ur1, 192
+        usetp.ne.u32 p1, ur0, 0
+@p1     bra.uni WRITER
+        lds r2, [r5 + 1024]
+        mbar.arrive [ur1]
+        addi r3, r1, 8192
+        stg [r3], r2
+        halt
+WRITER:
+        mov r4, 77
+FREE:   mbar.)" + probe + R"( p0, [ur1], 0
+@!p0    bra.uni FREE
+        sts [r5 + 1024], r4
+        halt
+)";
+        auto profile = canonical_profile();
+        profile.shmem_read_latency_cycles = latency;
+        nanosm::validate_device_profile(profile);
+        const auto what = "shmem.read_latency_cycles " + std::to_string(latency) + ", stride " +
+            std::to_string(stride) + ", " + probe + ": ";
+        const auto kernel = compile(source, profile);
+        const auto pc_of = [&](nanosm::Opcode opcode) {
+            for (std::size_t index = 0; index < kernel.words.size(); ++index) {
+                if (nanosm::decode(kernel.words[index]).opcode == opcode) return static_cast<uint32_t>(8 * index);
+            }
+            throw std::runtime_error("no " + opcode_name(opcode) + " in the kernel");
+        };
+        const auto lds_pc = pc_of(nanosm::Opcode::lds);
+        const auto arrive_pc = pc_of(nanosm::Opcode::mbar_arrive);
+        const auto sts_pc = pc_of(nanosm::Opcode::sts);
+        const auto lds = nanosm::decode(kernel.words[lds_pc / 8]).control;
+        require(lds.set_depbar < 6 && (nanosm::decode(kernel.words[arrive_pc / 8]).control.wait_mask >> lds.set_depbar & 1) == 0,
+            what + "the arrival waits for the lds's counter");
+
+        auto launch = launch_warps(2);
+        auto& shmem = image_bytes(launch.test_shmem, 2048);
+        write_mbar(shmem, 192, mbar_state(1, 1));
+        for (uint32_t lane = 0; lane < 16; ++lane) write_u32(shmem, 1024 + stride * lane, 7);
+        image_bytes(launch.gmem_image, 8192 + 64);
+        nanosm::Machine machine(profile, kernel, std::move(launch), nanosm::TraceOptions{.timeline = true});
+        std::optional<uint64_t> landed;
+        bool raised = false;
+        while (!machine.done()) {
+            tick_capped(machine);
+            const auto value = machine.depbar_value(0, lds.set_depbar);
+            if (value != 0) raised = true;
+            if (raised && value == 0 && !landed.has_value()) landed = machine.cycle();
+        }
+        require(landed.has_value(), what + "the lds's counter never came down");
+        const auto lds_issue = warp_issue_cycles(machine, 0, lds_pc);
+        const auto arrive_issue = warp_issue_cycles(machine, 0, arrive_pc);
+        const auto sts_issue = warp_issue_cycles(machine, 1, sts_pc);
+        require(lds_issue.size() == 1 && arrive_issue.size() == 1 && sts_issue.size() == 1,
+            what + "the lds, the arrival and the sts issue once each");
+        require_lanes(gmem_lanes(machine, 8192), 7u, what + "the words warp 0 loaded");
+        require_lanes(shmem_lanes(machine, 1024, stride), 77u, what + "the words at the end");
+        require(arrive_issue[0] < *landed, what + "the arrival issued at c" + std::to_string(arrive_issue[0]) +
+            ", after the lds's counter came down at c" + std::to_string(*landed));
+    }
+}
