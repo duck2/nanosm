@@ -388,6 +388,16 @@ tile's leaves the phase open and the waiter waiting.
 
 ## Good to know before the first kernel
 
+- **The warps share one issue slot.** The machine issues one instruction a cycle in all,
+  round robin over the warps that are ready. With N warps ready each gets about one cycle
+  in N, so a warp on the kernel's critical path runs N times slower than it would alone.
+  There is no priority. A warp with nothing useful to do should sleep on a barrier
+  (`mbar.try_wait`), which takes it out of the round; starting fewer warps is the other
+  lever.
+- **Nothing loads into a uniform register.** `lds.uni` and `ldg.uni` take a uniform
+  address and write a vector register, the same word in every lane; `r2ur` then takes
+  lane 0 into a uniform register. The uniform instructions have no multiply and no
+  modulo.
 - **A scalar `ldg` or `stg` moves a whole sector for each lane's word.** Nothing merges
   requests. `ldg.v8` / `stg.v8` move the sector's eight words, so streaming code gives each
   lane eight neighbouring words. The run summary's byte counters show the difference.

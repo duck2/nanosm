@@ -18,7 +18,7 @@ endif()
 # OFF twin of the library, C API and unit tests, and ctest proves the two
 # byte-identical (scripts/sanitizer_off_check.py).
 option(NANOSM_SANITIZER "Build the ownership/hazard sanitizer (OFF: compiled to no-ops)" ON)
-# Warnings are errors only when asked for (the gate scripts ask): a newer compiler's new
+# Warnings are errors only when asked for (the gates ask): a newer compiler's new
 # warning should not stop someone else's build.
 option(NANOSM_WERROR "Treat compiler warnings as errors" OFF)
 
@@ -160,7 +160,7 @@ enable_testing()
 # Every unit test is its own ctest entry (gtest_discover_tests, listed when
 # ctest runs), so ctest -j spreads them over the cores. Labels: "unit" for
 # the fast unit tests, "slow" for suites ending in "Slow" and for the heavy
-# targets below; `ctest -LE slow` is the fast set (scripts/build.ps1 -Fast).
+# targets below; `ctest -LE slow` is the fast set.
 include(GoogleTest)
 function(discover_nanosm_tests NAME PREFIX)
     gtest_discover_tests(${NAME}
@@ -207,9 +207,9 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 if(NANOSM_SANITIZER)
-    # The OFF twin's unit tests are not ctest entries here: scripts/build_nosan.ps1
-    # runs every one of them as its own entry, and the check below runs the
-    # whole twin executable against the ON one.
+    # The OFF twin's unit tests are not ctest entries here: a build configured
+    # with -DNANOSM_SANITIZER=OFF runs every one of them as its own entry, and
+    # the check below runs the whole twin executable against the ON one.
     if(Python3_Interpreter_FOUND)
         # Sanitizer ON vs OFF: every launch's stdout and Perfetto trace and the
         # unit-test output must be byte-identical. Computation that depends on

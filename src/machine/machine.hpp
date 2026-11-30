@@ -201,6 +201,26 @@ RoundRobinGrant round_robin_grant(const std::vector<uint8_t>& ready, uint32_t cu
 uint32_t mma_operand_address(const Config& config, const MmaShape& shape, uint32_t base, uint32_t spacing,
     bool a_operand, uint32_t outer, uint32_t k);
 
+// Outside Machine so their default member initializers exist while Machine is
+// still being defined (Clang needs that for a Bounded<> of them in a member).
+
+// One controller request an LSU command will emit (scalar/uniform plan;
+// vector requests are computed from the block base).
+struct LsuSector {
+    uint64_t sector_address = 0;
+    uint32_t lane = 0;
+    uint32_t word_offset = 0;
+};
+
+// A shmem write: its bytes land at the clock edge of the cycle it reaches
+// the RAM; every read of shmem in that cycle sees the old word (READ_FIRST).
+// (At most 8 bytes: an mbar's two words. A store's lane and an atomic
+// write a word; a placement piece 1, 2 or 4 bytes.)
+struct ShmemWrite {
+    uint32_t address = 0;
+    Bounded<uint8_t, 8> bytes;
+};
+
 class Machine {
 public:
     Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace_options = {});
@@ -1150,14 +1170,6 @@ private:
 
     enum class LsuKind : uint8_t { vector_load, vector_store, scalar_load, scalar_store, uniform_load };
 
-    // One controller request an LSU command will emit (scalar/uniform plan;
-    // vector requests are computed from the block base).
-    struct LsuSector {
-        uint64_t sector_address = 0;
-        uint32_t lane = 0;
-        uint32_t word_offset = 0;
-    };
-
     // An admitted ldg/stg/ldg.v8/stg.v8/ldg.uni. Owner of one command slot
     // (lsu.active_commands) from the cycle it leaves the queue: a load until
     // its last register write is granted, a store until the cycle after its
@@ -1609,15 +1621,6 @@ private:
     // =======================================================================
     // Register contents that change together (one Reg each, below)
     // =======================================================================
-
-    // A shmem write: its bytes land at the clock edge of the cycle it reaches
-    // the RAM; every read of shmem in that cycle sees the old word (READ_FIRST).
-    // (At most 8 bytes: an mbar's two words. A store's lane and an atomic
-    // write a word; a placement piece 1, 2 or 4 bytes.)
-    struct ShmemWrite {
-        uint32_t address = 0;
-        Bounded<uint8_t, 8> bytes;
-    };
 
     struct DepbarEvent {
         uint32_t warp = 0;

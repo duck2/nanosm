@@ -153,6 +153,11 @@ A matmul runs while the warps go on. Two things tell a kernel where it is:
 | `acc.ld` or `acc.st` of any word of its result | no, until its commit's barrier has completed |
 | `acc.ld` / `acc.st` of other accumulators, TMA loads into other buffers | yes (`kernels/fa32.qtx` does both) |
 
+For this rule the sanitizer takes an operand to be whole rows: every byte from the first row
+a command reads to the last, the pieces of those rows it does not read included. A store by
+another warp into a neighbouring piece of the same rows stops the run as a race. Keep what
+is written meanwhile in a tile of its own.
+
 The sanitizer stops a run that breaks a "no" while the matmul is still at it: `acc.ld`
 before the wait gives `accumulator transfer ... races accepted MMA work ... wait on the
 mma.commit mbar phase first`. It looks at the machine, not at the barrier: an `acc.ld`
@@ -190,7 +195,10 @@ round.
 From a step's last round, its result is in tensor memory 2 + 2 + 8 + 2 = 14 cycles later.
 That is `shmem.port_a_depth` + `shmem.read_latency_cycles` + `mma.result_latency_cycles` +
 `tmem.port_depth`. The next command's steps start as soon as the previous command's last
-step has been granted. Measured in the example, two `m32n64k8` commands:
+step has been granted. A commit between two commands is different: the command behind an
+`mma.commit` starts only when the commit has left the queue, which is when the results before
+it are in tensor memory, so each commit costs the tensor core about 20 idle cycles. Commit
+after a batch of commands, not after each. Measured in the example, two `m32n64k8` commands:
 
 ```
  1032  mma.async.init issued (the second command at 1039)

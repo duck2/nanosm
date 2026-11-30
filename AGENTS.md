@@ -13,12 +13,19 @@ people.
 
 ## Build and run
 
-    powershell -File scripts/build.ps1           # build
-    powershell -File scripts/build.ps1 -Test     # build, then every test (-Fast: the fast ones)
-    python -B -m nanosm kernels/vadd.launch.py   # run one kernel and check its answer
+    cmake -S . -B build -G Ninja -DNANOSM_WERROR=ON     # configure (once)
+    cmake --build build                                 # build
+    ctest --test-dir build -j 16 --output-on-failure    # every test (-LE slow: the fast ones)
+    python -B -m nanosm kernels/vadd.launch.py          # run one kernel and check its answer
 
-`scripts/build_nosan.ps1` is the same with the sanitizer compiled out. Run both with `-Test`
-before a change to `src/` is done. A change to a kernel needs only its launch script to pass.
+The same with `-B build_nosan -DNANOSM_SANITIZER=OFF` has the sanitizer compiled out. Build
+and test both before a change to `src/` is done. A change to a kernel needs only its launch
+script to pass. It builds with GCC and with Clang (`-B build_clang
+-DCMAKE_CXX_COMPILER=clang++`), and the two must give the same cycles.
+
+On Windows the compiler's own directory (MSYS2's `mingw64\bin`) has to come before any other
+directory on the PATH that carries a `libstdc++-6.dll`, Git's `mingw64\bin` for one; otherwise
+the compiler and everything it builds exit at once without a message.
 
 ## Rules
 
