@@ -23,6 +23,8 @@ and test both before a change to `src/` is done. A change to a kernel needs only
 script to pass. It builds with GCC and with Clang (`-B build_clang
 -DCMAKE_CXX_COMPILER=clang++`), and the two must give the same cycles.
 
+The WebAssembly build and its JavaScript launches: `docs/web.md`.
+
 On Windows the compiler's own directory (MSYS2's `mingw64\bin`) has to come before any other
 directory on the PATH that carries a `libstdc++-6.dll`, Git's `mingw64\bin` for one; otherwise
 the compiler and everything it builds exit at once without a message.

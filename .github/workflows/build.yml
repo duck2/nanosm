@@ -1,0 +1,107 @@
+# Builds and tests nanosm on Linux: natively with GCC and with Clang (warnings as
+# errors, every ctest), and as WebAssembly with the Emscripten version named in
+# web/emsdk-version, whose JavaScript launches must give the native cycles.
+name: build
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  native:
+    name: Linux ${{ matrix.compiler }}
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cxx: g++-14
+          - compiler: clang
+            cxx: clang++-18
+    # Each compiler's launch cycles, for the comparison job below.
+    outputs:
+      gcc: ${{ steps.cycles.outputs.gcc }}
+      clang: ${{ steps.cycles.outputs.clang }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Ninja
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+      - name: Configure
+        run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DNANOSM_WERROR=ON
+      - name: Build
+        run: cmake --build build
+      - name: Test
+        run: ctest --test-dir build -j "$(nproc)" --output-on-failure
+      - name: Python launches
+        id: cycles
+        run: |
+          cycles=""
+          for launch in kernels/vadd.launch.py kernels/pipeline_tma.launch.py \
+                        docs/examples/tensor-core/matmul.launch.py; do
+            python3 -B -m nanosm "$launch" > launch.txt
+            cat launch.txt
+            cycles="$cycles $(basename "$launch" .launch.py)=$(awk '$1 == "cycles" { print $2; exit }' launch.txt)"
+          done
+          echo "${{ matrix.compiler }}=${cycles# }" >> "$GITHUB_OUTPUT"
+
+  wasm:
+    name: Linux WebAssembly
+    runs-on: ubuntu-24.04
+    outputs:
+      cycles: ${{ steps.cycles.outputs.wasm }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install Ninja
+        run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
+      # emsdk at the release's own tag: its scripts, that Emscripten and the Node
+      # that release ships with.
+      - name: Install Emscripten
+        run: |
+          version="$(tr -d '[:space:]' < web/emsdk-version)"
+          git clone --depth 1 --branch "$version" https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install "$version"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$version"
+      - name: Configure
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcc --version
+          emcmake cmake -S . -B build_wasm -G Ninja -DCMAKE_BUILD_TYPE=Release -DNANOSM_WERROR=ON
+      - name: Build
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          cmake --build build_wasm
+          ls -l build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm
+      - name: JavaScript launches
+        id: cycles
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          "$EMSDK_NODE" --version
+          cycles=""
+          for name in vadd pipeline_tma matmul; do
+            "$EMSDK_NODE" "web/launch/$name.launch.mjs" > launch.txt
+            cat launch.txt
+            cycles="$cycles $name=$(awk '$1 == "cycles" { print $2; exit }' launch.txt)"
+          done
+          echo "wasm=${cycles# }" >> "$GITHUB_OUTPUT"
+
+  cycles:
+    name: Same cycles, native and WebAssembly
+    needs: [native, wasm]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Compare
+        env:
+          GCC: ${{ needs.native.outputs.gcc }}
+          CLANG: ${{ needs.native.outputs.clang }}
+          WASM: ${{ needs.wasm.outputs.cycles }}
+        run: |
+          printf 'gcc   %s\nclang %s\nwasm  %s\n' "$GCC" "$CLANG" "$WASM"
+          test -n "$GCC" && test "$GCC" = "$CLANG" && test "$GCC" = "$WASM"

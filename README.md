@@ -125,7 +125,7 @@ I try to keep it hand-written and up to date.
 
 ## Build and run
 
-Needs CMake 3.20 or later, Ninja, a C++20 compiler (built with GCC) and Python 3.
+Needs CMake 3.20 or later, Ninja, a C++20 compiler (GCC or Clang) and Python 3.
 
 ```sh
 cmake -S . -B build -G Ninja
@@ -133,7 +133,9 @@ cmake --build build
 python -B -m nanosm kernels/vadd.launch.py
 ```
 
-Run `powershell -File scripts/build.ps1` for a Windows build.
+On Windows the same commands work with MSYS2's `mingw64\bin` ahead of everything else on
+the PATH. `ctest --test-dir build -j 16` runs the tests. The WebAssembly build is in
+[docs/web.md](docs/web.md).
 
 ### Compile, run and trace a kernel
 

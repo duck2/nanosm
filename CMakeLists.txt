@@ -22,6 +22,16 @@ option(NANOSM_SANITIZER "Build the ownership/hazard sanitizer (OFF: compiled to 
 # warning should not stop someone else's build.
 option(NANOSM_WERROR "Treat compiler warnings as errors" OFF)
 
+# Under Emscripten (emcmake, web/emsdk-version): the code reports errors by
+# throwing, so every target, GoogleTest included, is built with WebAssembly
+# exception handling; a machine's memories outgrow the default heap; and the
+# stack is the 2 MiB a native Windows build has (Emscripten's default, 64 KiB,
+# overflows, and past its end a Release build writes over the heap unchecked).
+if(EMSCRIPTEN)
+    add_compile_options(-fwasm-exceptions)
+    add_link_options(-fwasm-exceptions -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2MB)
+endif()
+
 set(NANOSM_SOURCES
     src/isa.cpp
     src/image.cpp
@@ -78,7 +88,13 @@ function(add_nanosm_library NAME SANITIZER)
 endfunction()
 
 function(add_nanosm_capi NAME LIBRARY)
-    add_library(${NAME} SHARED src/capi.cpp)
+    if(EMSCRIPTEN)
+        # A shared library there is a side module; the C API is linked into its
+        # programs instead.
+        add_library(${NAME} STATIC src/capi.cpp)
+    else()
+        add_library(${NAME} SHARED src/capi.cpp)
+    endif()
     target_link_libraries(${NAME} PRIVATE ${LIBRARY})
     target_include_directories(${NAME} PUBLIC src)
     target_compile_definitions(${NAME} PRIVATE NANOSM_CAPI_BUILD)
@@ -92,17 +108,29 @@ else()
 endif()
 add_nanosm_capi(nanosm_capi nanosm)
 
-add_executable(qtxc tools/qtxc.cpp)
-target_link_libraries(qtxc PRIVATE nanosm)
+if(EMSCRIPTEN)
+    # The machine and qtxc behind the C API, as an ES module (nanosm_wasm.mjs,
+    # default export: the module factory) and its .wasm, for web/nanosm.mjs.
+    # Every input crosses as bytes in linear memory, so it has no file system.
+    add_executable(nanosm_wasm src/capi.cpp)
+    target_link_libraries(nanosm_wasm PRIVATE nanosm)
+    set_target_properties(nanosm_wasm PROPERTIES SUFFIX .mjs)
+    target_link_options(nanosm_wasm PRIVATE
+        --no-entry -sMODULARIZE=1 -sEXPORT_ES6=1 -sFILESYSTEM=0
+        -sEXPORTED_FUNCTIONS=_malloc,_free -sEXPORTED_RUNTIME_METHODS=HEAPU8)
+else()
+    add_executable(qtxc tools/qtxc.cpp)
+    target_link_libraries(qtxc PRIVATE nanosm)
 
-add_executable(qtxas tools/qtxas.cpp)
-target_link_libraries(qtxas PRIVATE nanosm)
+    add_executable(qtxas tools/qtxas.cpp)
+    target_link_libraries(qtxas PRIVATE nanosm)
+
+    # Replays a .launch.json (nanosm.launch's write_image) without Python.
+    add_executable(nanosm_run src/main.cpp)
+    target_link_libraries(nanosm_run PRIVATE nanosm)
+endif()
 
 set(DEVICE_PROFILE ${CMAKE_SOURCE_DIR}/profiles/nanosm-v0.json)
-
-# Replays a .launch.json (nanosm.launch's write_image) without Python.
-add_executable(nanosm_run src/main.cpp)
-target_link_libraries(nanosm_run PRIVATE nanosm)
 
 # GoogleTest, vendored (third_party/googletest/VENDORED.md): no network at
 # build time.
@@ -133,16 +161,26 @@ set(NANOSM_TEST_SOURCES
     tests/schedule_test.cpp
 )
 
+# Under Emscripten a test binary runs in Node and reads the repository's files
+# through Node's own file system (NODERAWFS), exiting with its status.
+function(add_node_file_access NAME)
+    if(EMSCRIPTEN)
+        target_link_options(${NAME} PRIVATE -sNODERAWFS=1 -sEXIT_RUNTIME=1)
+    endif()
+endfunction()
+
 function(add_nanosm_tests NAME LIBRARY)
     add_executable(${NAME} ${NANOSM_TEST_SOURCES})
     target_link_libraries(${NAME} PRIVATE ${LIBRARY} GTest::gtest_main)
     target_include_directories(${NAME} PRIVATE third_party tests)
+    add_node_file_access(${NAME})
 endfunction()
 
 add_nanosm_tests(nanosm_tests nanosm)
 
 add_executable(nanosm_capi_tests tests/capi_tests.cpp)
 target_link_libraries(nanosm_capi_tests PRIVATE nanosm_capi)
+add_node_file_access(nanosm_capi_tests)
 
 if(NANOSM_SANITIZER)
     # The sanitizer-OFF twin, for the regression check below.
@@ -182,8 +220,9 @@ discover_nanosm_tests(nanosm_tests "")
 add_test(NAME nanosm_capi_tests COMMAND nanosm_capi_tests)
 set_tests_properties(nanosm_capi_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
+# The Python launches load the native C API library: not under Emscripten.
 find_package(Python3 COMPONENTS Interpreter QUIET)
-if(Python3_Interpreter_FOUND)
+if(Python3_Interpreter_FOUND AND NOT EMSCRIPTEN)
     # One launch script per kernel, each checking its own answer.
     foreach(kernel pipeline pipeline_tma pipeline_tma_wide fa fa32 vadd diverge diverge_masked)
         add_test(
@@ -210,7 +249,7 @@ if(NANOSM_SANITIZER)
     # The OFF twin's unit tests are not ctest entries here: a build configured
     # with -DNANOSM_SANITIZER=OFF runs every one of them as its own entry, and
     # the check below runs the whole twin executable against the ON one.
-    if(Python3_Interpreter_FOUND)
+    if(Python3_Interpreter_FOUND AND NOT EMSCRIPTEN)
         # Sanitizer ON vs OFF: every launch's stdout and Perfetto trace and the
         # unit-test output must be byte-identical. Computation that depends on
         # sanitizer state fails here.
