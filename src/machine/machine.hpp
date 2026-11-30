@@ -712,10 +712,8 @@ private:
         bool commit = false;
         bool init = false;
         MmaShape shape;          // from the opcode (m 32 or 64, n 64, k 8)
-        uint32_t warp = 0;
         uint32_t c_pointer = 0;  // urC as read: the result's logical tmem word, rows of n words
-        uint8_t depbar = 0;
-        uint32_t a_base = 0;     // the operand's first 16-byte piece in its row 0
+        uint32_t a_base = 0;    // the operand's first 16-byte piece in its row 0
         uint32_t b_base = 0;
         uint32_t a_spacing = 0;  // bytes from one operand row to the next (the instruction's)
         uint32_t b_spacing = 0;
@@ -3155,7 +3153,7 @@ private:
     [[nodiscard]] MmaRead grant_mma_round(MmaPipeline& mma);
     [[nodiscard]] std::optional<uint32_t> mma_element_address(const MmaStep& step, std::size_t element) const;
     [[nodiscard]] std::size_t mma_elements() const;
-    void sample_mma_read(MmaPipeline& mma, MmaRead& read, Wires& w);
+    void sample_mma_read(MmaPipeline& mma, MmaRead& read);
     void enter_mma_core(MmaPipeline& mma, const MmaStep& step, Wires& w);
     void read_mma_c(const MmaTag& tag);
     void finish_mma_step(const MmaBlock& c);

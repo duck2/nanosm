@@ -301,8 +301,8 @@ std::string Sanitizer::shmem_race(
         break;
     case ShmemOwnerKind::mma_a:
     case ShmemOwnerKind::mma_b:
-        fix = "wait the operand-consumed depbar sb" + std::to_string(owner.depbar) +
-            " of warp " + std::to_string(owner.warp) + " / commit mbar first";
+        fix = "wait the mbar of an mma.commit that warp " + std::to_string(owner.warp) +
+            " issues after it first";
         break;
     case ShmemOwnerKind::launch_copy:
         fix = "wait on the section's launch flag first (qtxc does when an instruction names the section)";
@@ -782,7 +782,7 @@ void Sanitizer::check_tma_store_source(
 }
 
 void Sanitizer::record_mma_accept(
-    const IssueSite& site, uint64_t issue_cycle, uint64_t command, const TmemRegion& result, uint8_t depbar,
+    const IssueSite& site, uint64_t issue_cycle, uint64_t command, const TmemRegion& result,
     std::optional<std::pair<uint32_t, uint32_t>> a_span,
     std::optional<std::pair<uint32_t, uint32_t>> b_span) {
     for (const bool a_operand : {true, false}) {
@@ -798,7 +798,6 @@ void Sanitizer::record_mma_accept(
         owner.warp = site.warp;
         owner.pc = site.pc;
         owner.issue_cycle = site.cycle;
-        owner.depbar = depbar;
         // The port-B reads against SIMT writes still
         // travelling to the RAM (an sts into the tile needs a fence.sh).
         check_engine_footprint(site, issue_cycle, label, span->first, span->second, false, owner);
@@ -814,7 +813,6 @@ void Sanitizer::record_mma_accept(
     mma.warp = site.warp;
     mma.pc = site.pc;
     mma.issue_cycle = site.cycle;
-    mma.depbar = depbar;
     // MMA after MMA is ordered by the engine queue (a later command's step
     // waits for an earlier one's result on the same words); only SIMT
     // transfers race it.

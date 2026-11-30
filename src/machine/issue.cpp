@@ -527,8 +527,9 @@ void Machine::accept_uniform(Warp& warp, const Instruction& inst, const IssuePla
 }
 
 // An engine instruction (mma.async, mma.commit, acc.ld, acc.st and their v8
-// forms) accepted now. What depends on metadata alone happens now: the
-// depbar it sets (so the warp's next instruction sees it), the sanitizer's
+// forms) accepted now. What depends on metadata alone happens now: an
+// accumulator transfer's depbar (so the warp's next instruction sees it;
+// mma.async and mma.commit set none), the sanitizer's
 // records for its destination (not ready until written) and an acc.st's
 // data (read-owned until each beat). It reads no vector register at issue;
 // its uniform registers are sampled at issue + 1 (an mma.async's urC a cycle
@@ -536,12 +537,7 @@ void Machine::accept_uniform(Warp& warp, const Instruction& inst, const IssuePla
 // takes it with them (hand_over). Admission took that unit's credit.
 void Machine::accept_for_dispatch(Warp& warp, const Instruction& inst, const IssuePlan& plan, Wires& w) {
     const auto opcode = inst.opcode;
-    if (sets_depbar(opcode) && inst.control.set_depbar >= 6) {
-        if (is_mma_async(opcode)) {
-            panic(warp, inst, opcode_name(opcode, &config_.mma_shapes) + " has no operand-consumed depbar");
-        }
-        panic(warp, inst, "accumulator transfer has no depbar");
-    }
+    if (sets_depbar(opcode) && inst.control.set_depbar >= 6) panic(warp, inst, "accumulator transfer has no depbar");
     if (sets_depbar(opcode)) admit_depbar(w, warp.id, inst.control.set_depbar);
     if (!plan.reads.empty()) throw SimError("internal: an engine instruction with an issue-round vector read");
     const auto not_ready = std::numeric_limits<uint64_t>::max();

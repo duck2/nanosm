@@ -301,7 +301,7 @@ public:
     // transfer that owns one), else records the A/B operand owners and the
     // result's tmem owner. issue_cycle: the command's issue.
     void record_mma_accept(
-        const IssueSite& site, uint64_t issue_cycle, uint64_t command, const TmemRegion& result, uint8_t depbar,
+        const IssueSite& site, uint64_t issue_cycle, uint64_t command, const TmemRegion& result,
         std::optional<std::pair<uint32_t, uint32_t>> a_span,
         std::optional<std::pair<uint32_t, uint32_t>> b_span);
     // ---- row spacing: a reader states its writer's (src/layout.hpp) ----
@@ -403,7 +403,6 @@ private:
         uint32_t pc = 0;
         uint64_t issue_cycle = 0;
         std::optional<uint32_t> completion_mbar; // tma: the instruction's completion mbar
-        uint8_t depbar = 0;                      // mma operand-consumed depbar
         bool fetching = false;                   // mma: its first operand fetch has started
     };
 
@@ -420,7 +419,7 @@ private:
         uint32_t warp = 0;
         uint32_t pc = 0;
         uint64_t issue_cycle = 0;
-        uint8_t depbar = 0;
+        uint8_t depbar = 0; // acc_ld, acc_st: the transfer's depbar
     };
 
     struct WarpHazards {

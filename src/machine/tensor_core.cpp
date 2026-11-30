@@ -133,7 +133,7 @@ void Machine::advance_mma(MmaPipeline& mma, Wires& w) {
     }
     if (const auto& at_ram = mma_reads_.stage(config_.shmem_port_a_depth - 1); at_ram.has_value()) {
         w.mma_read_sampled = *at_ram;
-        sample_mma_read(mma, *w.mma_read_sampled, w);
+        sample_mma_read(mma, *w.mma_read_sampled);
     }
     if (const auto& output = mma_reads_.last(); output.has_value()) {
         for (std::size_t element = 0; element < mma_step_elements; ++element) {
@@ -295,8 +295,8 @@ Machine::MmaRead Machine::grant_mma_round(MmaPipeline& mma) {
 // A round at the RAM reads its elements from shmem as it is now, before this
 // cycle's writes land at the clock edge (READ_FIRST). The
 // command's last step's last round is its final physical operand read: the
-// operands are consumed and its depbar clears here.
-void Machine::sample_mma_read(MmaPipeline& mma, MmaRead& read, Wires& w) {
+// operands are consumed here.
+void Machine::sample_mma_read(MmaPipeline& mma, MmaRead& read) {
     for (std::size_t element = 0; element < mma_elements(); ++element) {
         if (!read.in_round[element]) continue;
         const auto address = *mma_element_address(read.step, element);
@@ -319,7 +319,6 @@ void Machine::sample_mma_read(MmaPipeline& mma, MmaRead& read, Wires& w) {
     if (command == mma.slots.end()) throw SimError("internal MMA read lost its command");
     command->operands_consumed = true;
     sanitizer_.record_mma_operands_consumed(command->id); // final operand read
-    record_depbar_completion(w, command->warp, command->depbar, "internal MMA depbar underflow");
 }
 
 // A step's operands are all at the port output: it enters the core. A
@@ -610,7 +609,6 @@ void Machine::dispatch_mma(const DispatchEntry& op, Wires& w) {
         MmaCommand command;
         command.id = mma_command_number_.cur();
         command.commit = true;
-        command.warp = op.warp;
         command.mbar_address = mbar_address_operand(op);
         // (S) its barrier against the SIMT writes that make one still on their
         // way to the RAM (dispatched issue_to_dispatch after its issue)
@@ -661,9 +659,7 @@ void Machine::dispatch_mma(const DispatchEntry& op, Wires& w) {
     command.id = mma_command_number_.cur();
     command.init = is_mma_init(inst.opcode);
     command.shape = shape;
-    command.warp = op.warp;
     command.c_pointer = c;
-    command.depbar = inst.control.set_depbar;
     command.a_base = a;
     command.b_base = b;
     command.a_spacing = a_spacing;
@@ -694,7 +690,7 @@ void Machine::dispatch_mma(const DispatchEntry& op, Wires& w) {
         sanitizer_.record_mma_row_spacing(site(op), command.id, command.init, result,
             operand_words(a, a_spacing, true), a_spacing, operand_words(b, b_spacing, false), b_spacing);
     }
-    sanitizer_.record_mma_accept(site(op), cycle_ - issue_to_dispatch(config_), command.id, result, command.depbar,
+    sanitizer_.record_mma_accept(site(op), cycle_ - issue_to_dispatch(config_), command.id, result,
         mma_operand_span(a, a_spacing, true, shape), mma_operand_span(b, b_spacing, false, shape));
     trace_->mma_command(cycle_, command.id, op.warp, command.init);
     w.dispatch.mma = std::move(command);

@@ -275,8 +275,8 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         stall_left_.build(config_.core_warps);
         // The most one warp can have counted on one depbar. An instruction
         // counts from its admission (lds, lds.uni, sts, an atomic, ldg / stg
-        // and their v8 forms, acc.ld / acc.st, mma.async; nothing else sets
-        // a depbar) until its decrement, and all that time it is in exactly
+        // and their v8 forms, acc.ld / acc.st; nothing else sets a depbar)
+        // until its decrement, and all that time it is in exactly
         // one of these places, each of which holds only so many. A vector
         // memory form's read depbar changes nothing here: it names a counter
         // other than its set depbar, so one instruction counts at most once
@@ -310,9 +310,7 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         //                       a store out of its slot, until its last
         //                       acknowledgement's decrement (store_acks_,
         //                       above: lsu.egress_sectors + the write window);
-        //   mma.queue_commands  an mma.async: decremented when its operands
-        //                       are consumed, its command still in its slot;
-        //   2                   an acc.ld and an acc.st: each engine, or the
+        //   2                an acc.ld and an acc.st: each engine, or the
         //                       claim on it (acc.st is decremented as it
         //                       frees its engine; acc.ld frees its engine
         //                       when its last read is launched);
@@ -331,7 +329,7 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         depbar_counter_max_ = config_.shmem_read_queue_entries + config_.shmem_write_queue_entries + 4 +
             config_.shmem_writeback_entries + 1 + config_.shmem_port_a_depth +
             config_.lsu_queue_entries + config_.lsu_active_commands + store_ack_records_detached_ +
-            config_.mma_queue_commands + 2 +
+            2 +
             config_.tmem_port_depth + config_.tmem_read_latency_cycles +
             config_.rf_banks * config_.rf_write_ports_per_bank * config_.rf_write_depth_cycles + 1;
         declare_black_boxes();

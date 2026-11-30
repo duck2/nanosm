@@ -132,18 +132,15 @@ uniform register.
 
 ## Order and waiting
 
-A matmul runs while the warps go on. Three things tell a kernel where it is:
+A matmul runs while the warps go on. Two things tell a kernel where it is:
 
-- **Its depbar.** An `mma.async` raises a depbar of the warp that issued it. The depbar comes
-  down when the command has read its last operand from shared memory, long before its
-  results are in tensor memory. qtxc gives all of a warp's matmuls one depbar (`sb1` in the
-  example). `wait` and `halt` wait for it. A branch, including the retry branch of a
-  barrier-wait loop, does not (`docs/qtx.md`, "What an instruction waits for").
 - **`mma.commit [%bar]`.** This is one arrival on the barrier `%bar`. The tensor core makes
   it once every command queued before the commit has finished, its results in tensor
   memory included. There is one queue for the whole machine, so that means every warp's
   commands that reached the tensor core before the commit did, and no later one. Declare the barrier `expect 1`, wait on it with `mbar.try_wait`, and keep the
-  parity yourself (`docs/qtx.md`, "Barriers and the engines").
+  parity yourself (`docs/qtx.md`, "Barriers and the engines"). It is also the only sign
+  that a matmul has read its operand tiles: an `mma.async` sets no depbar, and `wait` and
+  `halt` do not wait for it. A run ends only once the tensor core has finished.
 - **The queue.** It holds `mma.queue_commands` (2) entries, and a commit takes one too. A
   command leaves the queue when its last result is in tensor memory. A warp that issues
   into a full queue waits at issue.
@@ -152,14 +149,14 @@ A matmul runs while the warps go on. Three things tell a kernel where it is:
 |---|---|
 | more matmuls into the same accumulator | yes, in the order they were issued. From two warps that is whichever issued first, and a barrier must decide it: an `.init` that lands behind another warp's accumulate wipes it, with no message |
 | `lds` of its operand tiles | yes |
-| `sts`, a TMA load or an atomic into its operand tiles | no, until the issuing warp's `wait` (the depbar is that warp's own) or the commit's barrier has completed |
+| `sts`, a TMA load or an atomic into its operand tiles | no, until its commit's barrier has completed |
 | `acc.ld` or `acc.st` of any word of its result | no, until its commit's barrier has completed |
 | `acc.ld` / `acc.st` of other accumulators, TMA loads into other buffers | yes (`kernels/fa32.qtx` does both) |
 
 The sanitizer stops a run that breaks a "no" while the matmul is still at it: `acc.ld`
 before the wait gives `accumulator transfer ... races accepted MMA work ... wait on the
 mma.commit mbar phase first`. It looks at the machine, not at the barrier: an `acc.ld`
-after `wait` and a few more instructions passes when the last results happen to have
+issued late enough without the wait passes when the last results happen to have
 landed. The commit's barrier is the only thing that says they have.
 
 What the matmul reads must have landed before it is issued, and qtxc does not order this
@@ -194,12 +191,12 @@ That is `shmem.port_a_depth` + `shmem.read_latency_cycles` + `mma.result_latency
 step has been granted. Measured in the example, two `m32n64k8` commands:
 
 ```
- 1032  mma.async.init issued; its depbar goes up (the second command's at 1039)
+ 1032  mma.async.init issued (the second command at 1039)
  1036  first step's first round; first result in tensor memory at 1051
- 1171  first command's last round        1173  operands read: depbar down by one
+ 1171  first command's last round        1173  its operands read
  1172  second command's first round      1185  first command's last result; it leaves the queue
  1186  mma.commit issues (it had waited for that place in the queue)
- 1307  second command's last round       1309  depbar down to zero
+ 1307  second command's last round       1309  its operands read
  1321  last result in tensor memory      1322  the commit's arrival (7 cycles in the barrier engine)
  1330  the waiting warp wakes            1356  first acc.ld.v8
 ```

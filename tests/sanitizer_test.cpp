@@ -112,10 +112,10 @@ TEST(Sanitizer, sanitizer_tma_and_mma_accept_conflicts) {
                 "inst='sts"}},
         {"sts into a queued MMA's stage", &deep_queue, sts_into_stage(2048),
             {"sts writes 16 words, bytes [2048, 2112)", "mma.async #3 [queued]", "read-owner of its A operand [2048, 3072)",
-                "until its final operand read", "wait the operand-consumed depbar sb", "/ commit mbar"}},
+                "until its final operand read", "wait the mbar of an mma.commit that warp 0 issues after it first"}},
         {"sts into an active MMA's stage", &deep_queue, sts_into_stage(0),
             {"sts writes 16 words, bytes [0, 64)", "mma.async #1 [fetching]", "read-owner of its A operand [0, 1024)",
-                "wait the operand-consumed depbar sb"}},
+                "wait the mbar of an mma.commit that warp 0 issues after it first"}},
         {"lds from a pending TMA load destination", &profile, load_destination + "lds r21, [r20]\nhalt\n",
             {"shmem race: lds reads 16 words, bytes [0, 64)", "tma load #0",
                 "write-owner of its destination [0, 1024) until its last shmem write commits",
@@ -124,7 +124,7 @@ TEST(Sanitizer, sanitizer_tma_and_mma_accept_conflicts) {
             mma_header + tma_operands_asm(10, 0, 11, 4160, 8) +
                 "mma.async.init.m64n64k8 [ur2], [ur0], [ur1]\ntma.load.1d [ur10], [4096, ur8], [ur11]\nhalt\n",
             {"shmem race: tma load #0 destination bytes [0, 1024)", "owned by mma.async #1 [fetching]",
-                "A operand [0, 1024)", "wait the operand-consumed depbar sb",
+                "A operand [0, 1024)", "wait the mbar of an mma.commit that warp 0 issues after it first",
                 "inst='tma.load.1d [ur10], [4096, ur8], [ur11]"}},
         {"an MMA over a pending TMA load destination", &profile,
             mma_header + tma_operands_asm(10, 1024, 11, 4168, 8) +
@@ -183,9 +183,8 @@ TEST(Sanitizer, an_access_issued_after_an_engine_command) {
         {"an sts into a matmul's A operand after its mma.async",
             lanes + mma_operands + "mma.async.init.m64n64k8 [ur2], [ur0], [ur1]\nsts [r20], r21\nhalt\n",
             {"reason=shmem race: sts writes 16 words, bytes [0, 64) owned by mma.async #1 [queued] (warp 0 pc ",
-                "read-owner of its A operand [0, 1024) until its final operand read); wait the operand-consumed "
-                "depbar sb",
-                " of warp 0 / commit mbar first inst='sts [r20], r21"}},
+                "read-owner of its A operand [0, 1024) until its final operand read); wait the mbar of an "
+                "mma.commit that warp 0 issues after it first inst='sts [r20], r21"}},
         {"an sts into a TMA store's source after it",
             lanes + tma_operands_asm(10, 0, 4, 4160, 8) + "tma.store.1d [4096, ur8], [ur10], [ur4]\nsts [r20], r21\n" +
                 wait_on("ur4") + "halt\n",
@@ -640,8 +639,8 @@ TEST(Sanitizer, acc_ld_read_ownership) {
         // would issue in pairs five cycles apart).
         for (uint32_t i = 0; i < gap; ++i) body += "setp.eq.u32 p" + std::to_string(1 + i % 6) + ", r0, 0\n";
         body += R"(
-            mma.async.init.m64n64k8 [ur9], [ur1], [ur2] {pred=PT, stall=0, set=sb1, wait=-}
-            halt {pred=PT, stall=0, set=-, wait=sb0|sb1}
+            mma.async.init.m64n64k8 [ur9], [ur1], [ur2] {pred=PT, stall=0, set=-, wait=-}
+            halt {pred=PT, stall=0, set=-, wait=sb0}
         )";
         return body;
     };

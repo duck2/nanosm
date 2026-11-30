@@ -44,7 +44,7 @@ files is at the top of `src/machine/machine.cpp`.
 
 A warp waits in four ways: a stall count the compiler put after an instruction, a depbar
 (a per-warp counter raised by a load, a store, an atomic or an accumulator transfer until
-it completes, by a matmul until it has read its operands, and at the start by the launch
+it completes, and at the start by the launch
 until the kernel's parameters have arrived; a per-lane load or store may also raise a second one, its read
 depbar, until it has read its registers), a
 barrier in shared memory (how warps wait for each other and for the engines), or a unit

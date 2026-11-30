@@ -474,44 +474,12 @@ TEST(Basics, branch_boundary_drains_async_work) {
         "sync did not drain a live fadd writeback");
 }
 
-// qtx's wait is a nop that waits for every live depbar (no drain).
-TEST(Basics, wait_on_matmul_operands) {
+// qtx's wait is a nop that waits for every live depbar (no drain). Here a
+// live load depbar: the load's register is used right after the wait with no
+// second wait, and a fixed-latency result still in flight (the fadd) costs
+// the nop no drain stall, as it would cost a branch.
+TEST(Basics, wait_on_a_load) {
     const auto& profile = canonical_profile();
-    // Here the matmul's operand-consumed depbar: the sts after the wait
-    // overwrites the A operand the matmul was reading, ordered by the wait, so
-    // the sanitizer stays quiet and the store lands.
-    const std::string source = R"(
-        umov ur0, 0
-        umov ur1, 1024
-        umov ur4, 8192
-        umov ur2, 0
-        mma.async.init.m64n64k8 [ur2], [ur0], [ur1]
-        mma.commit [ur4]
-        wait
-        sread r20, LANE_ID
-        shli r20, r20, 2
-        mov r21, 7
-        sts [r20], r21
-        halt
-    )";
-    const auto program = qtx_program(source, profile);
-    const auto& matmul = program.instructions.at(4);
-    const auto& wait = program.instructions.at(6);
-    require(wait.opcode == nanosm::Opcode::nop && wait.text == "nop", "wait was not emitted as a nop");
-    require(matmul.control.set_depbar < 6 && wait.control.wait_mask == 1u << matmul.control.set_depbar,
-        "wait does not wait for the matmul's depbar");
-    require(nanosm::emit_asm(program).find("        nop {pred=PT, stall=0, set=-, wait=sb") != std::string::npos,
-        "the scheduled asm does not show the nop");
-    auto launch = launch_warps(1);
-    auto& shmem = image_bytes(launch.test_shmem, 8192 + 8);
-    write_mbar(shmem, 8192, mbar_state(1, 1));
-    nanosm::Machine machine(profile, compile(source, profile), std::move(launch));
-    machine.run(20000);
-    require(machine.read_shmem_u32(0) == 7, "the sts after the wait did not land");
-
-    // A live load depbar: the load's register is used right after the wait
-    // with no second wait, and a fixed-latency result still in flight (the
-    // fadd) costs the nop no drain stall, as it would cost a branch.
     const std::string load_source = R"(
         mov r0, 0
         ldg r1, [r0]
@@ -523,6 +491,9 @@ TEST(Basics, wait_on_matmul_operands) {
     const auto loads = qtx_program(load_source, profile);
     const auto& load = loads.instructions.at(1);
     const auto& load_wait = loads.instructions.at(3);
+    require(load_wait.text == "nop", "wait was not emitted as a nop");
+    require(nanosm::emit_asm(loads).find("        nop {pred=PT, stall=0, set=-, wait=sb") != std::string::npos,
+        "the scheduled asm does not show the nop");
     require(load.control.read_depbar < 6 && load_wait.opcode == nanosm::Opcode::nop &&
             load_wait.control.wait_mask == ((1u << load.control.set_depbar) | (1u << load.control.read_depbar)),
         "wait does not wait for the load's depbar and its read depbar");

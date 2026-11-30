@@ -7,7 +7,7 @@ each opcode does. Writing a kernel, and what qtxc writes for you (register numbe
 a wide constant, `ld.param`, `wait`, constants in `add`), is [qtx.md](qtx.md). The units and
 their delays are [machine.md](machine.md). The instruction set is two tables in
 `src/isa.hpp`, `NANOSM_FORMS` and `NANOSM_OPCODES`; `encode` and `decode` are in
-`src/isa.cpp`. It is revision 3 (`isa_revision`).
+`src/isa.cpp`. It is revision 4 (`isa_revision`).
 
 ## The word
 
@@ -267,8 +267,8 @@ takes a mask.
 
 | opcode | assembly | what it does | immediate | |
 |---|---|---|---|---|
-| 0x70 + 2k | `mma.async.SHAPE [c], [a, sa], [b, sb]` | C += A x B, with shape k of the profile's `mma.shapes` | spacings | depbar |
-| 0x71 + 2k | `mma.async.init.SHAPE [c], [a, sa], [b, sb]` | C = A x B | spacings | depbar |
+| 0x70 + 2k | `mma.async.SHAPE [c], [a, sa], [b, sb]` | C += A x B, with shape k of the profile's `mma.shapes` | spacings | |
+| 0x71 + 2k | `mma.async.init.SHAPE [c], [a, sa], [b, sb]` | C = A x B | spacings | |
 | 0x62 | `mma.commit [m]` | one arrival on barrier `m`, made when the matmuls queued before it are done | none | |
 | 0x50 | `acc.ld d, [u, S]` | lane L reads word u + L x S | s22: S | depbar |
 | 0x51 | `acc.ld.v8 d, [u, S]` | lane L reads u + L x S .. + 7 into `d` .. `d+7` | s22: S | depbar |
@@ -283,8 +283,8 @@ takes a mask.
   starts at in its row 0. `[a]` alone is a spacing of 16. In `nanosm-v0`'s `swizzle64`
   layout a spacing is a power of two, at least the bytes the shape reads in a row, at most
   1024.
-- An `mma.async`'s depbar is lowered once it has read its operands. A later `mma.commit`'s
-  arrival says that its results are done.
+- An `mma.async` sets no depbar. A later `mma.commit`'s arrival says that it has read its
+  operands and that its results are done.
 - S is a power of two, 4 or more, and at most tensor memory's words (8192 in `nanosm-v0`).
 
 ### The rest

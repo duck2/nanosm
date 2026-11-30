@@ -17,7 +17,7 @@ namespace nanosm {
 // stamp a kernel carries (src/profile.hpp device_profile_fingerprint), so a
 // reader built for another revision refuses the kernel. It changes with any
 // change to what a word means, a reserved bit given a meaning included.
-inline constexpr uint32_t isa_revision = 3;
+inline constexpr uint32_t isa_revision = 4;
 
 // ===========================================================================
 // The instruction set is two tables: the forms and the opcodes. Every fact
@@ -402,7 +402,7 @@ inline constexpr std::array<OpcodeInfo, 256> opcodes = [] {
     NANOSM_OPCODES(NANOSM_OPCODE_ROW)
 #undef NANOSM_OPCODE_ROW
     for (uint32_t value = mma_block_first; value < mma_block_first + 2 * mma_block_shapes; ++value) {
-        row(static_cast<Opcode>(value), {nullptr, Form::mma, IssueUnit::mma, 1, true, Comparison::none});
+        row(static_cast<Opcode>(value), {nullptr, Form::mma, IssueUnit::mma, 1, depbar_no, Comparison::none});
     }
     return table;
 }();

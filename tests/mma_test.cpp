@@ -582,28 +582,15 @@ TEST(MmaSlow, mma_dense_profile_recurrence_bubbles) {
 // step that reloads A (n block 0) is 16 rounds (eight A words, eight B
 // words), every other step 8. Steps go back to back, one round a cycle; a
 // step enters the core when its last round reaches the port output, D + Lb
-// after its grant; its result lands in tmem result latency + Dt later; the
-// operand-consumed depbar clears at the final step's last round's RAM sample.
+// after its grant; its result lands in tmem result latency + Dt later.
 TEST(Mma, mma_multi_round_fetch_timing) {
     const auto profile = dense_one_bank_profile(12);
-    const auto scheduled = qtx_program(mma_kernel({.shape = "m32n64k8", .tail = acc_ld_r10}), profile);
-    const auto init = std::find_if(scheduled.instructions.begin(), scheduled.instructions.end(),
-        [](const auto& instruction) { return instruction.opcode == nanosm::mma_opcode(0, true); });
-    require(init != scheduled.instructions.end(), "the kernel has no mma.async.init");
-    const auto bar = init->control.set_depbar;
-    auto machine = mma_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(scheduled), profile), 1,
+    auto machine = mma_machine(profile, compile(mma_kernel({.shape = "m32n64k8", .tail = acc_ld_r10}), profile), 1,
         dense_tiles(32, 64, filled(0x3c00), filled(0x3c00)));
     machine->run(8000);
     std::vector<uint64_t> inputs;
     for (const auto& event : events_named(*machine, "MMA input step")) inputs.push_back(event.start_cycle);
     const auto writes = events_named(*machine, "MMA tmem write");
-    uint64_t depbar_cleared = 0;
-    for (const auto& event : events_named(*machine, "depbar sb" + std::to_string(bar))) {
-        if (event.detail == "value=0") {
-            depbar_cleared = event.start_cycle;
-            break;
-        }
-    }
     // 8 m blocks x 16 n blocks x 2 k blocks.
     const auto rounds = [](std::size_t step) -> uint64_t { return step % 16 == 0 ? 16 : 8; };
     require(inputs.size() == 256 && !writes.empty(), "one dense m32n64k8 command on a 4x4x4 core is 256 core steps");
@@ -615,11 +602,119 @@ TEST(Mma, mma_multi_round_fetch_timing) {
     const auto lb = profile.shmem_read_latency_cycles;
     require_eq(writes.front().start_cycle, inputs[0] + 15 + d + lb + 12 + profile.tmem_port_depth,
         "the result's landing (core entry: last round + D + Lb; plus the result latency plus Dt)");
-    require_eq(depbar_cleared, inputs[255] + rounds(255) - 1 + d,
-        "the operand-consumed depbar's clear (at the final physical read: the last round's sample)");
     require_eq(machine->trace().summary().mma_recurrence_stalls, 0,
         "recurrence stalls (a tile is revisited 128 steps, over a thousand rounds, later)");
     require_lanes(*machine, 10, nanosm::float_bits(8.0f), "the result under per-round operand capture");
+}
+
+namespace {
+
+// The pc of the first instruction of `opcode` in a scheduled program.
+uint32_t pc_of(const nanosm::AssemblyProgram& program, nanosm::Opcode opcode) {
+    const auto found = std::find_if(program.instructions.begin(), program.instructions.end(),
+        [&](const auto& instruction) { return instruction.opcode == opcode; });
+    require(found != program.instructions.end(), "the kernel has no " + nanosm::opcode_name(opcode));
+    return static_cast<uint32_t>(8 * (found - program.instructions.begin()));
+}
+
+// The cycle of a run's last matmul operand read: its last step's last
+// round's RAM sample, the step's start + its rounds - 1 + shmem.port_a_depth
+// (mma_multi_round_fetch_timing holds the rounds to that).
+uint64_t last_operand_read(const nanosm::Machine& machine, const nanosm::DeviceProfile& profile) {
+    const auto inputs = events_named(machine, "MMA input step");
+    require(!inputs.empty(), "no matmul step ran");
+    const auto& last = inputs.back();
+    const auto rounds = std::stoull(last.detail.substr(last.detail.find("rounds=") + 7));
+    return last.start_cycle + rounds - 1 + profile.shmem_port_a_depth;
+}
+
+} // namespace
+
+// An mma.async sets no depbar, so qtx's wait after it waits for nothing: the
+// nop issues right behind the matmul, long before the command's last operand
+// read. The commit's barrier is what says the operands are read.
+TEST(Mma, wait_does_not_hold_for_a_matmul) {
+    const auto& profile = canonical_profile();
+    const std::string source = "umov ur0, 0\numov ur1, 1024\numov ur2, 0\numov ur4, 8192\nmbar.init [ur4], 1\n"
+        "fence.sh\nmma.async.init.m64n64k8 [ur2], [ur0], [ur1]\nwait\nmma.commit [ur4]\n" + wait_on("ur4") + "halt\n";
+    const auto program = qtx_program(source, profile);
+    const auto mma_pc = pc_of(program, nanosm::mma_opcode(0, true));
+    const auto wait_pc = pc_of(program, nanosm::Opcode::nop);
+    require(program.instructions.at(mma_pc / 8).control.set_depbar == 7, "the mma.async sets a depbar");
+    require(program.instructions.at(wait_pc / 8).control.wait_mask == 0, "the wait after the mma.async waits");
+    auto machine = mma_machine(profile, compile(source, profile), 1, tiles(filled(0x3c00), filled(0x3c00)));
+    machine->run(20000);
+    require(issued_at(*machine, mma_pc).size() == 1 && issued_at(*machine, wait_pc).size() == 1,
+        "the mma.async and the wait each issued once");
+    const auto mma_issue = issued_at(*machine, mma_pc).front();
+    const auto wait_issue = issued_at(*machine, wait_pc).front();
+    const auto read = last_operand_read(*machine, profile);
+    require_eq(wait_issue, mma_issue + std::max<uint64_t>(1, program.instructions.at(mma_pc / 8).control.stall),
+        "the wait's issue (right behind the mma.async)");
+    require(wait_issue < read, "the wait issued at c" + std::to_string(wait_issue) +
+        ", not before the matmul's last operand read at c" + std::to_string(read));
+    for (uint32_t row = 0; row < 64; ++row)
+        for (uint32_t col = 0; col < 64; ++col)
+            require(result_at(*machine, 0, 64, row, col) == 8.0f, "eight products of ones did not make 8");
+}
+
+// A warp may halt with its matmuls still queued: the halt waits for nothing
+// of theirs, and the run ends only once the tensor core has drained (its
+// last result in tmem), with the right results.
+TEST(Mma, halt_with_a_matmul_queued) {
+    const auto& profile = canonical_profile();
+    const std::string source = "umov ur0, 0\numov ur1, 1024\numov ur2, 0\n"
+        "mma.async.init.m64n64k8 [ur2], [ur0], [ur1]\nmma.async.m64n64k8 [ur2], [ur0], [ur1]\nhalt\n";
+    const auto program = qtx_program(source, profile);
+    const auto halt_pc = pc_of(program, nanosm::Opcode::halt);
+    require(program.instructions.at(halt_pc / 8).control.wait_mask == 0, "the halt waits");
+    auto machine = mma_machine(profile, compile(source, profile), 1, tiles(filled(0x3c00), filled(0x3c00)));
+    machine->run(20000);
+    require(machine->done(), "the run did not end");
+    const auto writes = events_named(*machine, "MMA tmem write");
+    require(issued_at(*machine, halt_pc).size() == 1 && writes.size() == 512, "two commands of 256 steps each");
+    const auto halt_issue = issued_at(*machine, halt_pc).front();
+    require(halt_issue < last_operand_read(*machine, profile),
+        "the halt waited for the matmuls (issued c" + std::to_string(halt_issue) + ")");
+    require(machine->cycle() > writes.back().start_cycle,
+        "the run ended at c" + std::to_string(machine->cycle()) + ", before the last result landed at c" +
+            std::to_string(writes.back().start_cycle));
+    for (uint32_t row = 0; row < 64; ++row)
+        for (uint32_t col = 0; col < 64; ++col)
+            require(result_at(*machine, 0, 64, row, col) == 16.0f, "two commands of eight ones did not make 16");
+}
+
+// A matmul holds none of the warp's six counters: with one queued, seven
+// global loads in flight get five counters (the sixth is their late reads'),
+// so the first five issue without a wait.
+TEST(Mma, a_matmul_leaves_the_counters_to_loads) {
+    const auto& profile = canonical_profile();
+    std::string source = "umov ur0, 0\numov ur1, 1024\numov ur2, 0\numov ur4, 8192\nmbar.init [ur4], 1\n"
+        "sread r20, LANE_ID\nshli r20, r20, 2\nfence.sh\nmma.async.init.m64n64k8 [ur2], [ur0], [ur1]\n"
+        "mma.commit [ur4]\n";
+    for (uint32_t j = 0; j < 7; ++j) source += "ldg r" + std::to_string(j + 1) + ", [r20 + " + std::to_string(64 * j) + "]\n";
+    source += "add r8, r1, r2\nadd r9, r3, r4\nadd r14, r5, r6\nadd r12, r14, r7\nadd r11, r8, r9\n"
+        "add r15, r11, r12\nstg [r20 + 1024], r15\n" + wait_on("ur4") + "halt\n";
+    const auto program = qtx_program(source, profile);
+    std::vector<const nanosm::Instruction*> loads;
+    for (const auto& instruction : program.instructions)
+        if (instruction.opcode == nanosm::Opcode::ldg) loads.push_back(&instruction);
+    require(loads.size() == 7, "the kernel has seven ldg");
+    require(program.instructions.at(pc_of(program, nanosm::mma_opcode(0, true)) / 8).control.set_depbar == 7,
+        "the mma.async sets a depbar");
+    uint8_t counters = static_cast<uint8_t>(1u << loads[0]->control.read_depbar);
+    for (std::size_t j = 0; j < 5; ++j) {
+        require(loads[j]->control.wait_mask == 0, "load " + std::to_string(j) + " waits");
+        counters |= static_cast<uint8_t>(1u << loads[j]->control.set_depbar);
+    }
+    require_eq(counters, 0x3f, "the first five loads and their late reads hold all six counters");
+    require(loads[5]->control.wait_mask != 0, "the sixth load found a seventh counter");
+    auto machine = gmem_debug_machine(profile, compile(source, profile));
+    machine->run(20000);
+    for (uint32_t lane = 0; lane < 16; ++lane) {
+        // Global word w holds 5 w + 2; lane l loads words 16 j + l, j = 0..6.
+        require_eq(machine->read_gmem_u32(1024 + 4 * lane), 1694 + 35 * lane, "lane " + std::to_string(lane) + "'s sum");
+    }
 }
 
 // One command, step by step (hold A / stream B): for each A block (m0 = 4i),
