@@ -107,19 +107,21 @@ struct LsuEdgeEvent {
 // for its resource and down at the edge the resource frees that instruction's
 // entry, so it counts the entries held and those on their way (in the TMA
 // operand read, in the dispatch pipeline). Issue's question is count <
-// capacity.
-enum class Credit : uint8_t { tma_queue, mma_queue, acc_ld, acc_st, read_queue, write_queue, lsu_queue };
-inline constexpr std::size_t credit_kinds = 7;
+// capacity. A tma.store takes two: its queue slot's and its store record's
+// (tma_store_record, held until its last write is acknowledged).
+enum class Credit : uint8_t { tma_queue, mma_queue, acc_ld, acc_st, read_queue, write_queue, lsu_queue, tma_store_record };
+inline constexpr std::size_t credit_kinds = 8;
 
 // Each credit's resource, for a diagnostic.
 inline const char* credit_name(Credit credit) {
     static constexpr std::array<const char*, credit_kinds> names = {"the TMA queue", "the MMA queue",
         "the acc.ld engine", "the acc.st engine", "shared memory's read queue", "shared memory's write queue",
-        "the load / store unit's queue"};
+        "the load / store unit's queue", "the TMA's store records"};
     return names[static_cast<std::size_t>(credit)];
 }
 
-// The credit an instruction taken by this unit takes at its accept, if any.
+// The credit an instruction taken by this unit takes at its accept, if any
+// (a tma.store's second one is IssuePlan::tma_store's).
 inline std::optional<Credit> credit_for(IssueUnit unit) {
     switch (unit) {
     case IssueUnit::tma: return Credit::tma_queue;
@@ -153,6 +155,8 @@ struct IssuePlan {
     // the URF's round counter).
     Bounded<uint8_t, limits::round_uniform_reads> uniform_reads;
     bool later_uniform_rounds = false;
+    // A tma.store: it also needs a free store record (Credit::tma_store_record).
+    bool tma_store = false;
     // A fixed RF-write booking (arithmetic with an RF destination): the
     // register, its bank, and how many cycles after issue the result enters
     // that bank's write port (the write calendar's tap).
@@ -170,6 +174,7 @@ enum class Refusal : uint8_t {
     rf_write_booked,
     rf_write_inhibited,
     tma_queue_full,
+    tma_store_records_full,
     mma_queue_full,
     acc_engine_busy,
     shmem_ordered,
@@ -211,6 +216,13 @@ public:
     void set_driver_shuffle_seed(uint64_t seed);
     [[nodiscard]] const std::vector<LsuEdgeEvent>& edge_events() const { return edge_events_; }
     [[nodiscard]] uint32_t tma_sector_credits_used() const { return tma_.cur().credits_used; }
+    // Test seams (Q, between ticks): the commands in the TMA's queue, and its
+    // store records in use.
+    [[nodiscard]] std::size_t tma_commands_held() const { return tma_.cur().commands.size(); }
+    [[nodiscard]] std::size_t tma_store_records_in_use() const {
+        const auto& records = tma_store_records_.cur();
+        return static_cast<std::size_t>(std::count_if(records.begin(), records.end(), [](const auto& r) { return r.valid; }));
+    }
     [[nodiscard]] std::size_t lsu_commands_in_flight() const { return lsu_commands_.cur().size(); }
     // Test seams: whether each engine's one-entry mbar event register is full.
     [[nodiscard]] bool tma_mbar_event_held() const { return tma_mbar_event_.cur().has_value(); }
@@ -945,7 +957,7 @@ private:
 
         uint64_t id = 0;            // simulator request number (trace, probe); the wire is stream + tag
         uint64_t command = 0;       // (T) tma command id or lsu command id
-        uint32_t ack_record = 0;    // an LSU write: its store's acknowledgement record (store_acks_)
+        uint32_t ack_record = 0;    // a write: its store's record (an LSU store's in store_acks_, a TMA store's in tma_store_records_)
         uint32_t stream = 0;        // read ID; writes: free-ID tag stream for scatters
         uint64_t sector_address = 0;
         uint64_t ready_dram_tick = 0;
@@ -980,12 +992,15 @@ private:
     // Width at the canonical profile (4 commands, 64 KiB shmem, 32 B
     // sectors): command slot 2 + global address 64 + shared address 16 +
     // elements 6 (1..32) + element size 2 + zero fill 1 + layout 1 +
-    // transposed 1 + spacing 5 (its log2) = 98 bits.
+    // transposed 1 + spacing 5 (its log2) = 98 bits, and a store's record 2.
     // A store's command may leave its slot once its last sector is captured,
     // while its store registers and egress slots still hold its runs; from
-    // then on nothing looks its slot up (the egress path needs no owner).
+    // then on nothing looks its slot up: what its writes still need is their
+    // store's record (tma_store_records_), whose index travels with each
+    // write to its acknowledgement.
     struct TmaRun {
         uint8_t slot = 0;             // the command's queue slot (2 bits at 4 commands)
+        uint8_t store_record = 0;     // a store's: its record in tma_store_records_ (2 bits at 4)
         uint64_t command = 0;         // (T) the command's number, for the trace and the sanitizer
         uint64_t global_address = 0;  // element 0's global byte address (a zero fill: 0, unused)
         uint32_t shared_address = 0;  // element 0's unshuffled shared byte address
@@ -1214,6 +1229,25 @@ private:
         bool operator==(const StoreAckRecord&) const = default;
     };
 
+    // A tma.store between its push into the TMA queue and the cycle after
+    // its last write's acknowledgement: the warp and depbar that
+    // acknowledgement counts down, the writes its walker has made whose
+    // acknowledgement has not come (each holds a TMA sector credit, so at
+    // most tma.sector_credits: 5 bits), and whether its walker has finished.
+    // Its command's slot may be free and another command's long before. In Q
+    // walked with none owed: its last acknowledgement came last cycle (or it
+    // made no write), it completes now and the record is free from the next
+    // cycle. Width: valid 1 + warp 4 + depbar 3 + owed 5 + walked 1 = 14 bits.
+    struct TmaStoreRecord {
+        bool valid = false;
+        uint32_t warp = 0;
+        uint8_t depbar = 0;
+        uint32_t writes_owed = 0;
+        bool walked = false;
+        uint64_t command = 0;      // (T) the store's command number: a check on each acknowledgement
+        bool operator==(const TmaStoreRecord&) const = default;
+    };
+
     // A unit's command slots (the LSU's and the TMA's): N slots, each holding
     // one command from the cycle it takes one until it leaves, and the
     // occupied slots' age order. A command takes the lowest free slot of the
@@ -1359,7 +1393,7 @@ private:
     // slot (below) begins with the same fields.
     struct EgressRequest {
         GmemClient client = GmemClient::lsu;
-        uint8_t owner = 0;          // LSU: its command's slot
+        uint8_t owner = 0;          // LSU: its command's slot; TMA: its store's record (tma_store_records_)
         uint32_t index = 0;         // LSU: the command's request index this slot carries
         uint64_t sector_address = 0;
         uint64_t byte_enable = 0;
@@ -1384,7 +1418,7 @@ private:
         uint64_t dram_tick = 0;
         uint64_t request = 0;
         GmemClient client = GmemClient::lsu;
-        uint32_t ack_record = 0;     // LSU: the store's acknowledgement record
+        uint32_t ack_record = 0;     // the store's record (the client says whose: store_acks_ or tma_store_records_)
         uint64_t command = 0;        // (T)
         std::optional<uint32_t> tag; // scalar scatter: the free-ID tag to return
     };
@@ -1422,6 +1456,7 @@ private:
         uint64_t useful_bytes = 0;      // (T) in-range bytes moved, for the trace
         uint32_t pending_load_writes = 0;    // sectors walked whose placement has not reached the RAM
         uint32_t pending_store_captures = 0; // store sectors whose source read has not returned
+        uint8_t store_record = 0;            // a store: its record in tma_store_records_, taken at its push
         bool walker_done = false;
         // The launch copy (start_launch_copy): no instruction, no descriptor,
         // no barrier. launch_landed: the bytes of the launch block whose
@@ -2125,6 +2160,8 @@ private:
         // Per acknowledgement record (store_acks_): its write acks now. Sized
         // to the records by the first ack of the cycle; empty: none.
         std::vector<uint32_t> store_acks;
+        // The same for the TMA's store records (tma_store_records_).
+        Bounded<uint8_t, limits::tma_queue_commands> tma_store_acks;
     };
 
     // LSU: RF -> the store buffer (vector stores), below issue in priority.
@@ -2201,6 +2238,7 @@ private:
         std::optional<UrfWrite> urf_write;               // a uniform-register writer enters the URF write pipeline
         std::optional<UrfReadRounds> urf_rounds;         // a tma or an mma.async loads the URF's round counter
         std::optional<Credit> credit;                    // ... the credit it takes (credit_for its kind)
+        bool tma_store_record = false;                   // ... a tma.store: a store record's credit as well
     };
 
     // Everything a dispatched instruction hands to its unit (the unit takes it now).
@@ -2313,6 +2351,16 @@ private:
         bool tma_holding_changed = false;
         std::optional<TmaReadHolding> tma_holding_after;
         std::optional<TmaCommand> tma_pushed;
+        // A store pushed now takes its record (the index is the command's
+        // store_record); the walker's step on the frontend store's record
+        // now: a write made, its walk finished.
+        std::optional<TmaStoreRecord> tma_store_record_taken;
+        struct TmaStoreWalk {
+            uint8_t record = 0;
+            bool write = false;
+            bool walked = false;
+        };
+        std::optional<TmaStoreWalk> tma_store_walk;
         // The load / store unit's queue and command slots' front end.
         LsuFrontEnd lsu;
         // The arithmetic pipeline's stage 0: its instruction with the round
@@ -2695,6 +2743,12 @@ private:
     // many records there are follows from where such a store can be
     // (Machine::Machine, where store_acks_ is built).
     Regs<StoreAckRecord> store_acks_{clocked_,Unit::load_store, "stores awaiting acknowledgement"};
+    // The TMA's stores whose writes are not all acknowledged: tma.queue_commands
+    // records, one per store from its push until the cycle after its last
+    // acknowledgement (TmaStoreRecord). A tma.store takes a record's credit at
+    // its issue, so at the bound (that many stores unacknowledged, issued
+    // ones not yet pushed included) the next tma.store waits at issue.
+    Regs<TmaStoreRecord> tma_store_records_{clocked_,Unit::tma, "TMA stores awaiting acknowledgement"};
     // The RF write path (src/timing.hpp): the fixed units (black boxes, each
     // with its output register), then one write pipeline per RF write port
     // (bank x rf.write_ports_per_bank + port), from the port to the RAM.
@@ -2863,6 +2917,8 @@ private:
     void release_requested_stores(Wires& w);
     void complete_stores(Wires& w);
     [[nodiscard]] uint32_t free_store_ack_record() const;
+    void complete_tma_stores(Wires& w);
+    [[nodiscard]] uint8_t free_tma_store_record() const;
     [[nodiscard]] uint32_t write_acks_in_flight_max(uint32_t extra_dram_ticks) const;
     // The load buffer's group: the buffer word lane `lane` takes its next
     // write's word from, and whether that write is its command's last.
@@ -3061,6 +3117,7 @@ private:
     void drive_request_channel(const Wires& w);
     void drive_rf_write_pipes(const Wires& w);
     void drive_store_acks(const Wires& w);
+    void drive_tma_store_records(const Wires& w);
     void drive_predicates(const Wires& w);
     void drive_acc_ld_pipe(const Wires& w);
     void drive_rf_write_policy(const Wires& w);

@@ -179,14 +179,16 @@ inline constexpr uint32_t isa_revision = 4;
     /* [urS], [urM], N = 1..4 (src/tma_descriptor.hpp): urS the buffer's */ \
     /* shared address, urC .. urC + N - 1 the tile's coordinates, urM the */ \
     /* barrier's address, DESC the descriptor's shared address (a constant). */ \
+    /* A store's depbar comes down when memory has acknowledged its last */ \
+    /* write; its barrier, when its tile has left shared memory. */ \
     X(tma_load_1d,               0x40, "tma.load.1d",            tma_load,            tma,          1, no,  none) \
     X(tma_load_2d,               0x41, "tma.load.2d",            tma_load,            tma,          1, no,  none) \
     X(tma_load_3d,               0x42, "tma.load.3d",            tma_load,            tma,          1, no,  none) \
     X(tma_load_4d,               0x43, "tma.load.4d",            tma_load,            tma,          1, no,  none) \
-    X(tma_store_1d,              0x44, "tma.store.1d",           tma_store,           tma,          1, no,  none) \
-    X(tma_store_2d,              0x45, "tma.store.2d",           tma_store,           tma,          1, no,  none) \
-    X(tma_store_3d,              0x46, "tma.store.3d",           tma_store,           tma,          1, no,  none) \
-    X(tma_store_4d,              0x47, "tma.store.4d",           tma_store,           tma,          1, no,  none) \
+    X(tma_store_1d,              0x44, "tma.store.1d",           tma_store,           tma,          1, set, none) \
+    X(tma_store_2d,              0x45, "tma.store.2d",           tma_store,           tma,          1, set, none) \
+    X(tma_store_3d,              0x46, "tma.store.3d",           tma_store,           tma,          1, set, none) \
+    X(tma_store_4d,              0x47, "tma.store.4d",           tma_store,           tma,          1, set, none) \
     /* The signed vector compare: lt, le, gt, ge as signed 32-bit; eq and ne */ \
     /* need no signed form. An immediate is sign-extended either way. */ \
     X(setp_lt_s32,               0x48, "setp.lt.s32",            vector_compare,      alu,          1, no,  lt_s) \
@@ -906,7 +908,7 @@ inline bool can_be_masked(Opcode opcode) {
 }
 
 // The instructions that set a depbar: the shared and global memory
-// accesses, the atomics, the accumulator transfers and mma.async.
+// accesses, the atomics, the accumulator transfers and tma.store.
 inline bool sets_depbar(Opcode opcode) {
     return opcode_info(opcode).sets_depbar;
 }

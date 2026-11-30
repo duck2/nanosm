@@ -842,3 +842,343 @@ TEST(TmaSlow, tma_store_sector_registers) {
             " cycles, not the egress bound " + std::to_string(egress_bound));
     }
 }
+
+// ---------------------------------------------------------------------------
+// A tma.store's depbar: raised at its issue, lowered when memory has
+// acknowledged the store's last write. Its record (the warp and depbar,
+// the writes owed, whether the walk is over) outlives its command's slot;
+// tma.queue_commands of them, and a tma.store waits at issue for one.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+constexpr uint32_t store_dst = 0x1000;   // the stored sector
+constexpr uint32_t store_res = 0x2000;   // what the reader saw
+
+// The kernel's tma.stores in program order: their pc and set depbar.
+std::vector<std::pair<uint32_t, uint8_t>> tma_stores_of(const nanosm::Kernel& kernel) {
+    std::vector<std::pair<uint32_t, uint8_t>> stores;
+    for (std::size_t index = 0; index < kernel.words.size(); ++index) {
+        const auto inst = nanosm::decode(kernel.words[index]);
+        if (nanosm::is_tma_store(inst.opcode)) stores.emplace_back(static_cast<uint32_t>(8 * index), inst.control.set_depbar);
+    }
+    return stores;
+}
+
+uint32_t pc_of(const nanosm::Kernel& kernel, nanosm::Opcode opcode) {
+    for (std::size_t index = 0; index < kernel.words.size(); ++index) {
+        if (nanosm::decode(kernel.words[index]).opcode == opcode) return static_cast<uint32_t>(8 * index);
+    }
+    throw std::runtime_error("no such instruction in the kernel");
+}
+
+std::vector<uint64_t> write_acks(const nanosm::Machine& machine) {
+    std::vector<uint64_t> acks;
+    for (const auto& event : machine.edge_events()) {
+        if (event.edge == LsuEdge::write_ack) acks.push_back(event.cycle);
+    }
+    return acks;
+}
+
+// Warp 0 stores lanes 0..7's words (1000 + lane) from shmem 1024 into gmem
+// store_dst with one tma.store.1d (descriptor at 0, barrier at tma_mbar),
+// waits on its barrier, [`wait`,] loads the words back with ldg and stores
+// what it read at store_res. Warp 1 fills the egress FIFO: two ldg.v8 put 32
+// read sectors into the controller's queue, then a stg.v8 puts 16 sectors
+// behind them. `pad` dependent uaddi before the store move it against that.
+std::string egress_full_store(uint32_t pad, bool wait) {
+    std::string source = R"(
+        usread ur0, WARP_ID
+        sread r0, LANE_ID
+        shli r1, r0, 2
+        shli r2, r0, 5
+        usetp.ne.u32 p1, ur0, 0
+@p1     bra.uni NOISE
+        setp.lt.u32 p2, r0, 8
+        addi r3, r0, 1000
+@p2     sts [r1 + 1024], r3
+        fence.sh
+        umov ur4, 1024
+        umov ur3, 128
+        umov ur8, 0
+        umov ur9, 0
+)";
+    for (uint32_t i = 0; i < pad; ++i) source += "uaddi ur9, ur9, 1\n";
+    source += "tma.store.1d [0, ur8], [ur4], [ur3]\n" + wait_on("ur3", "STORED") + (wait ? "wait\n" : "") + R"(
+        addi r4, r1, 4096
+        addi r5, r1, 8192
+@p2     ldg r6, [r4]
+@p2     stg [r5], r6
+        halt
+NOISE:
+        addi r7, r2, 65536
+        addi r8, r2, 262144
+        ldg.v8 r10, [r7]
+        ldg.v8 r18, [r7 + 512]
+        mov r26, 1
+        mov r27, 2
+        mov r28, 3
+        mov r29, 4
+        mov r30, 5
+        mov r31, 6
+        mov r32, 7
+        mov r33, 8
+        stg.v8 [r8], r26
+        wait
+        halt
+)";
+    return source;
+}
+
+// The words egress_full_store's reader saw (7: the old bytes).
+std::vector<uint32_t> egress_full_reads(uint32_t pad, bool wait) {
+    auto launch = launch_warps(2);
+    auto& shmem = image_bytes(launch.test_shmem, 8192);
+    write_tma_descriptor(shmem, 0, plain_tma_1d(8, store_dst));
+    write_mbar(shmem, tma_mbar, mbar_state(1, 0, 32));
+    auto& gmem = image_bytes(launch.gmem_image, 0x50000);
+    for (uint32_t i = 0; i < 8; ++i) {
+        write_u32(gmem, store_dst + 4 * i, 7);
+        write_u32(gmem, store_res + 4 * i, 0xdead);
+    }
+    for (uint32_t i = 0; i < 2048; ++i) write_u32(gmem, 0x10000 + 4 * i, i);
+    const auto& profile = canonical_profile();
+    nanosm::Machine machine(profile, compile(egress_full_store(pad, wait), profile), std::move(launch));
+    machine.run(50000);
+    for (uint32_t i = 0; i < 8; ++i) require(machine.read_gmem_u32(store_dst + 4 * i) == 1000 + i, "the store's bytes at the end");
+    std::vector<uint32_t> reads;
+    for (uint32_t i = 0; i < 8; ++i) reads.push_back(machine.read_gmem_u32(store_res + 4 * i));
+    return reads;
+}
+
+// One warp: `body` between the operands of the descriptor at 0 (buffer 1024
+// in ur4, the barrier tma_mbar in ur3, coordinates from ur8) and halt.
+nanosm::Kernel store_kernel(const std::string& body, const std::vector<int32_t>& coordinates = {0}) {
+    return compile(tma_operands_asm(4, 1024, 3, tma_mbar, 8, coordinates) + body + "halt\n", canonical_profile());
+}
+
+nanosm::Launch store_launch(const nanosm::TmaDescriptor& descriptor, uint32_t warps = 1, uint32_t tx_bytes = 0) {
+    auto launch = launch_warps(warps);
+    auto& shmem = image_bytes(launch.test_shmem, 8192);
+    for (uint32_t i = 1024 / 4; i < 8192 / 4; ++i) write_u32(shmem, 4 * i, 0x5000 + i);
+    write_tma_descriptor(shmem, 0, descriptor);
+    write_mbar(shmem, tma_mbar, mbar_state(1, 0, static_cast<int32_t>(tx_bytes != 0 ? tx_bytes : tile_bytes(descriptor))));
+    auto& gmem = image_bytes(launch.gmem_image, 0x4000);
+    std::fill(gmem.begin(), gmem.end(), 0x5a);
+    return launch;
+}
+
+} // namespace
+
+// The audit's case: another warp has filled the egress FIFO, so the store's
+// sector waits in its store register after its barrier completed. Read back
+// after the barrier alone, the bytes can be the old ones (the barrier says
+// only that the tile has left shared memory); after the barrier and `wait`
+// they are the new ones, whatever the store's offset against the noise.
+TEST(TmaSlow, tma_store_wait_then_ldg_behind_a_full_egress) {
+    uint32_t stale_without_wait = 0;
+    for (uint32_t pad = 0; pad < 120; ++pad) {
+        const auto with_wait = egress_full_reads(pad, true);
+        for (uint32_t i = 0; i < 8; ++i) {
+            require(with_wait[i] == 1000 + i, "pad " + std::to_string(pad) + ", barrier and wait: word " +
+                std::to_string(i) + " read " + std::to_string(with_wait[i]));
+        }
+        const auto without = egress_full_reads(pad, false);
+        if (std::any_of(without.begin(), without.end(), [](uint32_t word) { return word == 7; })) ++stale_without_wait;
+    }
+    // The hazard is real here: without `wait` some offset reads old bytes.
+    require(stale_without_wait > 0, "no offset read the old bytes without wait: the case no longer tests anything");
+}
+
+// A store clipped to nothing makes no write and still lowers its depbar
+// once: its record is walked with none owed. `wait` returns, the run ends.
+TEST(Tma, tma_store_clipped_to_nothing_lowers_its_depbar) {
+    const auto kernel = store_kernel("tma.store.1d [0, ur8], [ur4], [ur3]\nwait\n", {100});
+    const auto stores = tma_stores_of(kernel);
+    require(stores.size() == 1 && stores[0].second < 6, "the tma.store names a depbar");
+    const auto bar = stores[0].second;
+    nanosm::Machine machine(canonical_profile(), kernel, store_launch(plain_tma_1d(8, store_dst), 1, 32),
+        nanosm::TraceOptions{.timeline = true});
+    machine.enable_edge_probe();
+    uint32_t raised = 0;
+    uint32_t lowered = 0;
+    uint32_t previous = 0;
+    while (!machine.done()) {
+        tick_capped(machine);
+        const auto value = machine.depbar_value(0, bar);
+        if (value > previous) ++raised;
+        if (value < previous) ++lowered;
+        previous = value;
+    }
+    require(raised == 1 && lowered == 1, "the depbar went up " + std::to_string(raised) + " and down " +
+        std::to_string(lowered) + " times");
+    require(write_acks(machine).empty(), "a clipped store made a write");
+    require(std::all_of(machine.gmem().begin(), machine.gmem().begin() + 0x4000, [](uint8_t b) { return b == 0x5a; }),
+        "a clipped store wrote gmem");
+    require(issued_at(machine, pc_of(kernel, nanosm::Opcode::nop)).size() == 1 &&
+            issued_at(machine, pc_of(kernel, nanosm::Opcode::halt)).size() == 1,
+        "wait and halt did not issue");
+    require_completed(machine, "a clipped store");
+}
+
+// A partial tile: one element in range, then 1023 rows outside, which the
+// walker skips one a cycle. The one write is acknowledged hundreds of cycles
+// before the walk ends; the depbar comes down once, when the walk has ended
+// (before the barrier, which the walk's end starts, completes).
+TEST(Tma, tma_store_partial_tile_acknowledged_before_its_walk_ends) {
+    const auto descriptor = tile_2d(1, 1, 1, 1, 1024, 4, dense, false, store_dst);
+    const auto kernel = store_kernel(tma_command(true, 2) + wait_on("ur3") + "wait\n", {0, 0});
+    const auto bar = tma_stores_of(kernel).at(0).second;
+    nanosm::Machine machine(canonical_profile(), kernel, store_launch(descriptor));
+    machine.enable_edge_probe();
+    std::optional<uint64_t> completed;
+    std::vector<uint64_t> lowered;
+    uint32_t previous = 0;
+    while (!machine.done()) {
+        tick_capped(machine);
+        if (!completed.has_value() && machine.read_mbar_state(tma_mbar).phase) completed = machine.cycle();
+        const auto value = machine.depbar_value(0, bar);
+        if (value < previous) lowered.push_back(machine.cycle());
+        previous = value;
+    }
+    const auto acks = write_acks(machine);
+    require(acks.size() == 1 && completed.has_value() && acks[0] + 512 < *completed,
+        "the write was not acknowledged long before the walk ended");
+    require(lowered.size() == 1 && lowered[0] > acks[0] + 512 && lowered[0] <= *completed,
+        "the depbar did not come down once, at the walk's end: at c" +
+            (lowered.empty() ? std::string("-") : std::to_string(lowered[0])) + ", the write acknowledged at c" +
+            std::to_string(acks[0]) + ", the barrier complete at c" + std::to_string(*completed));
+    require(machine.read_gmem_u32(store_dst) == 0x5000 + 1024 / 4, "the element in range");
+    require(machine.read_gmem_u32(store_dst + 4) == 0x5a5a5a5a, "an element out of range was written");
+}
+
+// Two warps, one store each. Warp 1 stores once warp 0's barrier has
+// completed: warp 0's command has left the queue and warp 1's takes its slot
+// while warp 0's write is still unacknowledged. Each depbar comes down for
+// its own store's acknowledgement only.
+TEST(Tma, tma_store_records_outlive_the_command_slot) {
+    const auto kernel = compile(R"(
+        usread ur0, WARP_ID
+        usetp.ne.u32 p1, ur0, 0
+        umov ur3, 128
+        umov ur8, 0
+@p1     bra.uni SECOND
+        umov ur4, 1024
+        tma.store.1d [0, ur8], [ur4], [ur3]
+)" + wait_on("ur3", "FIRST") + R"(
+        wait
+        halt
+SECOND:
+        umov ur4, 2048
+        umov ur5, 136
+)" + wait_on("ur3", "AFTER") + R"(
+        tma.store.1d [64, ur8], [ur4], [ur5]
+)" + wait_on("ur5", "OWN") + R"(
+        wait
+        halt
+)", canonical_profile());
+    auto launch = store_launch(plain_tma_1d(8, store_dst), 2);
+    auto& shmem = launch.test_shmem.back().bytes;
+    write_tma_descriptor(shmem, 64, plain_tma_1d(8, store_dst + 256));
+    write_mbar(shmem, 136, mbar_state(1, 0, 32));
+    const auto stores = tma_stores_of(kernel);
+    require(stores.size() == 2, "two tma.stores");
+    nanosm::Machine machine(canonical_profile(), kernel, std::move(launch));
+    machine.enable_edge_probe();
+    std::optional<uint64_t> reused;
+    std::array<std::optional<uint64_t>, 2> lowered;
+    std::array<uint32_t, 2> previous{};
+    while (!machine.done()) {
+        tick_capped(machine);
+        if (!reused.has_value() && machine.tma_commands_held() == 1 && machine.tma_store_records_in_use() == 2) {
+            reused = machine.cycle();
+        }
+        for (uint32_t warp = 0; warp < 2; ++warp) {
+            const auto value = machine.depbar_value(warp, stores[warp].second);
+            if (value < previous[warp]) {
+                require(!lowered[warp].has_value(), "warp " + std::to_string(warp) + "'s depbar came down twice");
+                lowered[warp] = machine.cycle();
+            }
+            previous[warp] = value;
+        }
+    }
+    const auto acks = write_acks(machine);
+    require(acks.size() == 2, "two writes acknowledged");
+    require(reused.has_value() && *reused < acks[0],
+        "warp 1's store did not take the queue while warp 0's write was unacknowledged");
+    require(lowered[0].has_value() && *lowered[0] > acks[0] && *lowered[0] <= acks[1],
+        "warp 0's depbar did not come down at its own store's acknowledgement");
+    require(lowered[1].has_value() && *lowered[1] > acks[1], "warp 1's depbar came down before its store's acknowledgement");
+    for (uint32_t i = 0; i < 8; ++i) {
+        require(machine.read_gmem_u32(store_dst + 4 * i) == 0x5000 + 256 + i &&
+                machine.read_gmem_u32(store_dst + 256 + 4 * i) == 0x5000 + 512 + i,
+            "the two stores' bytes, word " + std::to_string(i));
+    }
+}
+
+// The bound: tma.queue_commands records. Six one-sector stores in a row: the
+// fifth waits at issue for a record (the queue has room again before a record
+// is free), and everything completes.
+TEST(Tma, tma_store_waits_at_issue_for_a_record) {
+    std::string body;
+    for (int i = 0; i < 6; ++i) body += "tma.store.1d [0, ur8], [ur4], [ur3]\n";
+    const auto kernel = store_kernel(body + wait_on("ur3") + "wait\n");
+    const auto& profile = canonical_profile();
+    nanosm::Machine machine(profile, kernel, store_launch(plain_tma_1d(8, store_dst), 1, 6 * 32),
+        nanosm::TraceOptions{.timeline = true});
+    std::size_t most = 0;
+    while (!machine.done()) {
+        tick_capped(machine);
+        most = std::max(most, machine.tma_store_records_in_use());
+    }
+    require_eq(most, std::size_t{profile.tma_queue_commands}, "records in use at most");
+    require(!refusals(machine, 0, "tma store records full (stores awaiting acknowledgement)").empty(),
+        "no tma.store waited at issue for a record");
+    require_completed(machine, "six stores");
+    for (uint32_t i = 0; i < 8; ++i) require(machine.read_gmem_u32(store_dst + 4 * i) == 0x5000 + 256 + i, "the bytes");
+}
+
+// An arrival right after a tma.store does not wait for it (the
+// double-buffered loop arms its next tma.load's barrier there): the arrive
+// issues a fixed few cycles after the store, long before the store's write
+// is acknowledged. `halt` right after a tma.store waits for it, and the
+// bytes are in memory when it issues.
+TEST(Tma, tma_store_depbar_arrive_does_not_wait_halt_does) {
+    {
+        const auto kernel = store_kernel("umov ur5, 136\ntma.store.1d [0, ur8], [ur4], [ur3]\nmbar.arrive [ur5]\n" +
+            wait_on("ur3") + "wait\n");
+        auto launch = store_launch(plain_tma_1d(8, store_dst));
+        write_mbar(launch.test_shmem.back().bytes, 136, mbar_state(1, 1));
+        nanosm::Machine machine(canonical_profile(), kernel, std::move(launch), nanosm::TraceOptions{.timeline = true});
+        machine.enable_edge_probe();
+        machine.run(50000);
+        const auto store = issued_at(machine, tma_stores_of(kernel).at(0).first);
+        const auto arrive = issued_at(machine, pc_of(kernel, nanosm::Opcode::mbar_arrive));
+        const auto acks = write_acks(machine);
+        require(store.size() == 1 && arrive.size() == 1 && acks.size() == 1, "one store, one arrival, one write");
+        require_eq(arrive[0] - store[0], uint64_t{2}, "the arrival's issue after the store's");
+        require(arrive[0] < acks[0], "the arrival waited for the store's write");
+    }
+    {
+        const auto kernel = store_kernel("tma.store.1d [0, ur8], [ur4], [ur3]\n");
+        const auto [store_pc, bar] = tma_stores_of(kernel).at(0);
+        const auto halt_pc = pc_of(kernel, nanosm::Opcode::halt);
+        require((nanosm::decode(kernel.words[halt_pc / 8]).control.wait_mask >> bar & 1) != 0,
+            "halt does not wait for the tma.store's depbar");
+        nanosm::Machine machine(canonical_profile(), kernel, store_launch(plain_tma_1d(8, store_dst)),
+            nanosm::TraceOptions{.timeline = true});
+        machine.enable_edge_probe();
+        std::optional<bool> landed_at_halt;
+        const auto halt_issues = [&] { return issued_at(machine, halt_pc).size(); };
+        while (!machine.done()) {
+            tick_capped(machine);
+            if (!landed_at_halt.has_value() && halt_issues() == 1) {
+                landed_at_halt = machine.read_gmem_u32(store_dst) == 0x5000 + 256 &&
+                    machine.read_gmem_u32(store_dst + 28) == 0x5000 + 256 + 7;
+            }
+        }
+        const auto acks = write_acks(machine);
+        require(acks.size() == 1 && issued_at(machine, halt_pc).at(0) > acks[0], "halt issued before the store's ack");
+        require(landed_at_halt.value_or(false), "the store's bytes were not in memory when halt issued");
+    }
+}

@@ -986,7 +986,7 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
             mov r5, 0x777
             sts [r0], r5 {pred=PT, stall=0, set=sb0, wait=-}
             fence.sh
-            tma.store.1d [5120, ur8], [ur10], [ur11]
+            tma.store.1d [5120, ur8], [ur10], [ur11] {pred=PT, stall=0, set=sb1, wait=-}
         wait: mbar.try_wait p0, [ur12], 0
             bra.uni wait {pred=!p0, stall=0, set=-, wait=-}
             halt {pred=PT, stall=0, set=-, wait=sb0}
@@ -1125,7 +1125,7 @@ TEST(Shmem, cross_warp_race) {
                 describe(rounds));
     };
     auto machine = gmem_debug_machine(profile, two_warps("sts [r20 + 1024], r21 {pred=PT, stall=0, set=sb0, wait=-}",
-        "tma.store.1d [5120, ur8], [ur10], [ur11]"), 2, one_tma_image(1024));
+        "tma.store.1d [5120, ur8], [ur10], [ur11] {pred=PT, stall=0, set=sb1, wait=-}"), 2, one_tma_image(1024));
     auto message = panic_of(*machine, "warp 1 sts vs warp 0 TMA store");
     require_mentions(message, {"warp=0", "reason=shmem race: tma store #0 source bytes [",
         "overlap warp 1's sts [r20 + 1024], r21 (pc", "whose write has not reached the RAM; order them with an mbar"},
@@ -1144,7 +1144,7 @@ TEST(Shmem, cross_warp_race) {
             umov ur5, 4112
         ready: mbar.try_wait p0, [ur5], 0
             bra.uni ready {pred=!p0, stall=0, set=-, wait=-}
-            tma.store.1d [5120, ur8], [ur10], [ur11]
+            tma.store.1d [5120, ur8], [ur10], [ur11] {pred=PT, stall=0, set=sb1, wait=-}
         stored: mbar.try_wait p0, [ur4], 0
             bra.uni stored {pred=!p0, stall=0, set=-, wait=-}
             halt
@@ -1186,7 +1186,7 @@ TEST(Shmem, read_read_overlap_is_clean) {
         sread r20, LANE_ID
         shli r20, r20, 2
         lds r21, [r20] {pred=PT, stall=0, set=sb0, wait=-}
-        tma.store.1d [5120, ur8], [ur10], [ur11]
+        tma.store.1d [5120, ur8], [ur10], [ur11] {pred=PT, stall=0, set=sb1, wait=-}
     wait: mbar.try_wait p0, [ur4], 0
         bra.uni wait {pred=!p0, stall=0, set=-, wait=-}
         halt {pred=PT, stall=0, set=-, wait=sb0}

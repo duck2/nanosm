@@ -154,6 +154,7 @@ Machine::TmaWalkerPlan Machine::plan_tma_walker(const TmaCommand& command, const
         }
         auto& run = plan.run;
         run.slot = command.slot;
+        run.store_record = command.store_record;
         run.command = command.id;
         run.elements = static_cast<uint8_t>(end - x);
         run.element_bytes = static_cast<uint8_t>(bytes);
@@ -287,6 +288,13 @@ void Machine::apply_tma_walker(TmaQueue& tma, Wires& w) {
     if (plan.sector == Sector::skip || emits) {
         tma.walker = plan.walker_after;
         if (plan.done_after) command.walker_done = true;
+    }
+    // A store's record counts the writes its walker makes and learns that the
+    // walk is over (a store clipped to nothing makes none and is walked all
+    // the same).
+    if (command.direction == TmaDirection::store && ((emits && plan.sector == Sector::store) || command.walker_done)) {
+        w.tma_store_walk = Wires::TmaStoreWalk{command.store_record, emits && plan.sector == Sector::store,
+            command.walker_done};
     }
     if (emits) {
         ++tma.credits_used;
@@ -610,6 +618,17 @@ Machine::TmaCommand Machine::tma_command_from(const TmaReadHolding& holding, Wir
     if (static_cast<uint64_t>(command.mbar_address) + 8 > shmem_bytes()) {
         throw_issue_panic(where, "tma completion mbar is outside shmem");
     }
+    // A store takes its record now (its credit was taken at its issue, so one
+    // is free in Q): the warp and depbar its last acknowledgement lowers.
+    if (command.direction == TmaDirection::store) {
+        command.store_record = free_tma_store_record();
+        TmaStoreRecord record;
+        record.valid = true;
+        record.warp = header.warp;
+        record.depbar = inst.control.set_depbar;
+        record.command = command.id;
+        w.tma_store_record_taken = record;
+    }
     // Sanitizer: the descriptor the engine will read -- memory as of this
     // cycle's edge; anything still travelling to it PANICs in
     // record_tma_accept (missing fence.sh / race) -- and the
@@ -625,6 +644,70 @@ Machine::TmaCommand Machine::tma_command_from(const TmaReadHolding& holding, Wir
     trace_->tma_command_begin(cycle_, command.id, header.warp, command.descriptor_address,
         w.tma_next.commands.size() + 1);
     return command;
+}
+
+// ===========================================================================
+// The TMA's store records (TmaStoreRecord, machine.hpp): a store's warp and
+// depbar from its push until its last write is acknowledged. Its command's
+// slot is freed when its barrier's event is claimed, which can be long before
+// its writes are acknowledged, so the record, not the slot, is what each
+// write names (its run's store_record, the egress slot's owner, the write's
+// ack_record) on its way to its acknowledgement.
+// ===========================================================================
+
+// Stores whose record was walked and owed nothing in Q (the last
+// acknowledgement came last cycle, or the store made no write) complete now:
+// the depbar counts down and the record's credit goes back.
+void Machine::complete_tma_stores(Wires& w) {
+    for (const auto& record : tma_store_records_.cur()) {
+        if (!record.valid || !record.walked || record.writes_owed != 0) continue;
+        record_depbar_completion(w, record.warp, record.depbar,
+            "depbar underflow on sb" + std::to_string(record.depbar) + " (a tma.store)");
+        return_credit(w, Credit::tma_store_record);
+    }
+}
+
+// The record a store pushed now takes: the lowest free in Q. Its issue took a
+// record's credit, so there is one.
+uint8_t Machine::free_tma_store_record() const {
+    const auto& records = tma_store_records_.cur();
+    for (uint32_t index = 0; index < records.size(); ++index) {
+        if (!records[index].valid) return static_cast<uint8_t>(index);
+    }
+    throw SimError("internal: a tma.store pushed with every store record in use");
+}
+
+// The records, each in one calculation: a store that completed now leaves;
+// this cycle's acknowledgements count down and the walker's write counts up;
+// the walk's end is noted; a store pushed now takes the record it chose (free
+// in Q).
+void Machine::drive_tma_store_records(const Wires& w) {
+    const auto& records = tma_store_records_.cur();
+    const auto& acks = w.controller.tma_store_acks;
+    for (uint32_t index = 0; index < records.size(); ++index) {
+        const auto& cur = records[index];
+        TmaStoreRecord next = cur;
+        if (cur.valid && cur.walked && cur.writes_owed == 0) {
+            next = TmaStoreRecord{};
+        } else if (cur.valid) {
+            if (index < acks.size()) next.writes_owed -= acks[index]; // (checked when each was delivered)
+            if (w.tma_store_walk.has_value() && w.tma_store_walk->record == index) {
+                if (w.tma_store_walk->write) ++next.writes_owed;
+                if (w.tma_store_walk->walked) next.walked = true;
+            }
+        } else if ((index < acks.size() && acks[index] != 0) ||
+            (w.tma_store_walk.has_value() && w.tma_store_walk->record == index)) {
+            throw SimError("internal: a TMA store record not in use was acknowledged or walked");
+        }
+        if (w.tma_store_record_taken.has_value() && w.tma_pushed.has_value() && w.tma_pushed->store_record == index) {
+            if (cur.valid) throw SimError("internal: a tma.store took a store record in use");
+            next = *w.tma_store_record_taken;
+        }
+        if (next.writes_owed > config_.tma_sector_credits) {
+            throw SimError("internal: a TMA store record owes more writes than the TMA has sector credits");
+        }
+        if (next != cur) tma_store_records_.set_next(index, next, "drive_tma_store_records");
+    }
 }
 
 // The TMA's event register: emptied by the RMW engine's claim, filled by the

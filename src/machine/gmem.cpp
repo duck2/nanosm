@@ -375,10 +375,11 @@ void Machine::finish_gmem_write(GmemSectorRequest request) {
     }
 }
 
-// Acks due now. A TMA ack returns its sector credit; an LSU ack its scatter
-// tag and counts one off its store's record (store_acks_): the store whose
-// record reaches none owed completes in the next cycle, its depbar counting
-// down at that cycle's RAM stage.
+// Acks due now. A TMA ack returns its sector credit and counts one off its
+// store's record (tma_store_records_); an LSU ack returns its scatter tag and
+// counts one off its store's record (store_acks_). A store whose record
+// reaches none owed (a TMA store's: once walked) completes in the next cycle,
+// its depbar counting down then.
 void Machine::deliver_write_acks(Wires& w) {
     while (!pending_write_acks_.empty() && pending_write_acks_.front().dram_tick <= dram_tick_) {
         const auto ack = pending_write_acks_.front();
@@ -386,6 +387,18 @@ void Machine::deliver_write_acks(Wires& w) {
         probe(LsuEdge::write_ack, ack.request, 0, 0);
         if (ack.client == GmemClient::tma) {
             ++w.controller.tma_credit_releases;
+            const auto& records = tma_store_records_.cur();
+            if (ack.ack_record >= records.size() || !records[ack.ack_record].valid ||
+                records[ack.ack_record].command != ack.command) {
+                throw SimError("internal: TMA store #" + std::to_string(ack.command) +
+                    "'s write was acknowledged to a record that is not its own");
+            }
+            auto& acks = w.controller.tma_store_acks;
+            if (acks.empty()) acks.assign(records.size(), 0);
+            if (++acks.at(ack.ack_record) > records[ack.ack_record].writes_owed) {
+                throw SimError("internal: TMA store #" + std::to_string(ack.command) +
+                    " got more acknowledgements than it made writes");
+            }
             continue;
         }
         if (ack.tag.has_value()) w.controller.freed_tags.push_back(*ack.tag);

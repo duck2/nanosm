@@ -222,6 +222,10 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         sector.data.assign(config_.gmem_sector_bytes, 0);
         tma_sector_.poke(std::move(sector));
         tma_store_registers_.build(config_.tma_store_sector_registers);
+        // One record per tma.store between its push and its last
+        // acknowledgement, as many as the queue has commands: the bound on
+        // stores unacknowledged at once. A tma.store waits at issue for one.
+        tma_store_records_.build(config_.tma_queue_commands);
         // The FIFOs toward memory. The bus writes at most one beat per DRAM
         // tick, ceil(DRAM clock / core clock) ticks in a core cycle; the
         // ingress read port is a pluck wide, and the pluck may reach that
@@ -275,8 +279,8 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         stall_left_.build(config_.core_warps);
         // The most one warp can have counted on one depbar. An instruction
         // counts from its admission (lds, lds.uni, sts, an atomic, ldg / stg
-        // and their v8 forms, acc.ld / acc.st; nothing else sets a depbar)
-        // until its decrement, and all that time it is in exactly
+        // and their v8 forms, acc.ld / acc.st, tma.store; nothing else sets a
+        // depbar) until its decrement, and all that time it is in exactly
         // one of these places, each of which holds only so many. A vector
         // memory form's read depbar changes nothing here: it names a counter
         // other than its set depbar, so one instruction counts at most once
@@ -324,12 +328,15 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         //                       landing, where it is decremented: every
         //                       such write took a write port in its grant
         //                       cycle and is write_depth_cycles on the way;
+        //   tma.queue_commands  a tma.store, from its issue (it holds a
+        //                       store record's credit) until its record's
+        //                       completion;
         //   1                   a launch flag, counted from the launch until
         //                       the copy passes its cut.
         depbar_counter_max_ = config_.shmem_read_queue_entries + config_.shmem_write_queue_entries + 4 +
             config_.shmem_writeback_entries + 1 + config_.shmem_port_a_depth +
             config_.lsu_queue_entries + config_.lsu_active_commands + store_ack_records_detached_ +
-            2 +
+            2 + config_.tma_queue_commands +
             config_.tmem_port_depth + config_.tmem_read_latency_cycles +
             config_.rf_banks * config_.rf_write_ports_per_bank * config_.rf_write_depth_cycles + 1;
         declare_black_boxes();
@@ -468,8 +475,8 @@ void Machine::tick() {
     // writes enter their ports' write pipelines); the load / store unit takes
     // its grant; the RAM stage (the writes landing at this cycle's edge, and
     // their completions). Then the other completions presented from Q now: a
-    // store whose last acknowledgement came last cycle, a setp's predicate at
-    // the ALU's or the FPU's output.
+    // store whose last acknowledgement came last cycle (an stg's, a
+    // tma.store's), a setp's predicate at the ALU's or the FPU's output.
     RfWriteRequests rf_writes;
     rf_writes.writeback = writeback_rf_writes();
     rf_writes.atomic_return = atomic_return_rf_write();
@@ -480,6 +487,7 @@ void Machine::tick() {
     take_load_buffer_grant(rf_writes.load_buffer, w);
     rf_ram_stage(w);
     complete_stores(w);
+    complete_tma_stores(w);
     present_setp_predicate(w);
     // The URF write pipeline's write port and RAM stage, from Q: nothing
     // contends for them (one writer per stage by construction).
@@ -655,6 +663,8 @@ bool Machine::done() const {
         std::all_of(rf_write_pipes_.begin(), rf_write_pipes_.end(), [](const auto& pipe) { return pipe.empty(); }) &&
         std::all_of(store_acks_.cur().begin(), store_acks_.cur().end(),
             [](const StoreAckRecord& record) { return !record.valid; }) &&
+        std::all_of(tma_store_records_.cur().begin(), tma_store_records_.cur().end(),
+            [](const TmaStoreRecord& record) { return !record.valid; }) &&
         dispatch_pipe_.empty() && lsu_read_pipe_.empty() && urf_pipe_.empty() &&
         mma.slots.empty() && mma_core_.empty() && mma_tags_.empty() && mma_writes_.empty() && !mma.fetch.has_value() &&
         mma_reads_.empty() &&
@@ -730,7 +740,7 @@ uint32_t Machine::read_ureg(uint32_t warp, uint32_t reg) const {
 // ===========================================================================
 
 void Machine::run_drivers(const Wires& w) {
-    static constexpr std::array<Driver, 49> canonical = {
+    static constexpr std::array<Driver, 50> canonical = {
         &Machine::drive_front_end,
         &Machine::drive_fetch,
         &Machine::drive_issue_branch,
@@ -759,6 +769,7 @@ void Machine::run_drivers(const Wires& w) {
         &Machine::drive_tma_transactions,
         &Machine::drive_tma_sector,
         &Machine::drive_tma_store_registers,
+        &Machine::drive_tma_store_records,
         &Machine::drive_tma_returns,
         &Machine::drive_tma_operand_read,
         &Machine::drive_lsu_collect_pipe,

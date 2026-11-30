@@ -45,7 +45,8 @@ std::optional<uint8_t> depbar_wait(uint8_t wait_mask, const std::array<uint32_t,
 //      warp's order between the two sides (a read waits for the warp's
 //      unserviced writes, a write for its unserviced reads; each side keeps a
 //      warp's accesses in order by itself), then its queue's credit; the
-//      tma, mma, acc.ld / acc.st and global-memory forms their credit. A
+//      tma, mma, acc.ld / acc.st and global-memory forms their credit (a
+//      tma.store its queue's, then a free store record's). A
 //      uniform-register writer (or usetp) needs nothing more: its write port
 //      is its own pipeline stage (src/timing.hpp; usetp's predicate goes to
 //      the flip-flops at that stage). Nor do control, nop and halt.
@@ -73,7 +74,11 @@ std::optional<Refusal> Machine::admission_refusal(const Warp& warp, const IssueP
             if (rf_write_policy_.cur()[plan.write_bank].inhibit != 0) return Refusal::rf_write_inhibited;
         }
         return std::nullopt;
-    case IssueUnit::tma: return credit(Credit::tma_queue, Refusal::tma_queue_full);
+    case IssueUnit::tma:
+        if (!credit_free(Credit::tma_queue)) return Refusal::tma_queue_full;
+        // A tma.store also takes a store record, held until its last write's
+        // acknowledgement (tma_store_records_).
+        return plan.tma_store ? credit(Credit::tma_store_record, Refusal::tma_store_records_full) : std::nullopt;
     case IssueUnit::mma: return credit(Credit::mma_queue, Refusal::mma_queue_full);
     case IssueUnit::acc_load: return credit(Credit::acc_ld, Refusal::acc_engine_busy);
     case IssueUnit::acc_store: return credit(Credit::acc_st, Refusal::acc_engine_busy);
@@ -95,8 +100,8 @@ std::optional<Refusal> Machine::admission_refusal(const Warp& warp, const IssueP
 }
 
 // ---- depbar: completions are recorded as they happen (the RF write
-// pipeline's RAM stage, a store's last ack, an acc.st's last tmem write, an
-// MMA's operands consumed); drive_depbar applies them and the admission.
+// pipeline's RAM stage, a store's last ack (an stg's, a tma.store's), an
+// acc.st's last tmem write); drive_depbar applies them and the admission.
 // Issue reads the counters' Q: a completion presented at t is seen at t + 1.
 // depbar_after_completions is the counter's D so far (underflow and trace). ----
 
@@ -362,6 +367,8 @@ Machine::IssueAttempt Machine::refuse(Refusal refusal) {
         trace_->rf_simt_inhibited();
         return {false, WarpState::structural, "RF write inhibited"};
     case Refusal::tma_queue_full: return {false, WarpState::structural, "tma command queue full"};
+    case Refusal::tma_store_records_full:
+        return {false, WarpState::structural, "tma store records full (stores awaiting acknowledgement)"};
     case Refusal::mma_queue_full: return {false, WarpState::structural, "MMA command queue full"};
     case Refusal::acc_engine_busy: return {false, WarpState::structural, "acc transfer engine busy"};
     case Refusal::shmem_ordered:
@@ -432,9 +439,17 @@ void Machine::accept(Warp& warp, const Instruction& inst, const IssuePlan& plan,
     // A tma's and an mma.async's later uniform rounds are the round
     // counter's (src/timing.hpp uniform_read_rounds); a tma reaches its queue
     // through the TMA operand read, an mma.async through the dispatch
-    // pipeline like every other engine instruction.
+    // pipeline like every other engine instruction. A tma.store raises its
+    // depbar now and takes a store record's credit; its record is taken at
+    // its push into the queue and lowers the depbar after the last write's
+    // acknowledgement (complete_tma_stores).
     case IssueUnit::tma:
         if (!plan.later_uniform_rounds) throw SimError("internal: a tma whose operands fit one uniform round");
+        if (plan.tma_store) {
+            if (inst.control.set_depbar >= 6) panic(warp, inst, opcode_name(inst.opcode) + " has no depbar");
+            admit_depbar(w, warp.id, inst.control.set_depbar);
+            w.issue.tma_store_record = true;
+        }
         load_urf_rounds(warp, inst, w);
         break;
     case IssueUnit::mma:
@@ -603,8 +618,8 @@ void Machine::accept_queued(Warp& warp, const Instruction& inst, const IssuePlan
 // A tma or an mma.async accepted now: it loads the
 // URF's round counter, whose round 0 samples next cycle (the issue
 // register's) and whose later rounds one per cycle after that. A tma holds
-// its TMA queue credit from now on (accept); it reads no vector register and
-// sets no depbar. Issue accepted it only with the counter free
+// its TMA queue credit from now on (accept); it reads no vector register (a
+// tma.store's depbar: accept). Issue accepted it only with the counter free
 // after this cycle (its last round, if any, is sampled now:
 // urf_read_ports_held).
 void Machine::load_urf_rounds(Warp& warp, const Instruction& inst, Wires& w) {
@@ -656,6 +671,7 @@ uint32_t Machine::credit_capacity(Credit credit) const {
     case Credit::read_queue: return config_.shmem_read_queue_entries;
     case Credit::write_queue: return config_.shmem_write_queue_entries;
     case Credit::lsu_queue: return config_.lsu_queue_entries;
+    case Credit::tma_store_record: return static_cast<uint32_t>(tma_store_records_.count());
     }
     throw SimError("internal: an unknown credit");
 }
@@ -668,7 +684,8 @@ void Machine::drive_credits(const Wires& w) {
     for (std::size_t k = 0; k < credit_kinds; ++k) {
         const auto credit = static_cast<Credit>(k);
         const uint32_t returned = w.credit_returns[k];
-        const uint32_t taken = w.issue.credit == credit ? 1 : 0;
+        const uint32_t taken = (w.issue.credit == credit ? 1 : 0) +
+            (credit == Credit::tma_store_record && w.issue.tma_store_record ? 1 : 0);
         if (returned > cur[k]) throw SimError("internal: credit " + std::to_string(k) + " given back but not held");
         const uint32_t next = cur[k] - returned + taken;
         if (next > credit_capacity(credit)) throw SimError("internal: credit " + std::to_string(k) + " past its capacity");

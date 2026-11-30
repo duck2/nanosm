@@ -283,6 +283,7 @@ instruction raises and its unit lowers. A warp has six, `sb0` .. `sb5`:
 |---|---|---|
 | a load: `lds`, `lds.uni`, `ldg`, `ldg.v8`, `ldg.uni`, an atomic, `acc.ld`, `acc.ld.v8` | its data is in the register | `set=` |
 | a store: `sts`, `stg`, `stg.v8`, `acc.st`, `acc.st.v8` | it is in memory | `set=` |
+| a `tma.store` | memory has acknowledged its last write | `set=` |
 | a per-lane load or store (`lds`, `ldg`, `ldg.v8`, `sts`, `stg`, `stg.v8`), a second one | it has read its address and data registers, which it does after it is issued | `read=` |
 | the launch, up to four (`core.launch_flags`) | the kernel's `.param`, `.mbar` and `.data` lines have arrived | `.flag` |
 
@@ -291,21 +292,22 @@ instruction raises and its unit lowers. A warp has six, `sb0` .. `sb5`:
 | an instruction that reads a register | a load still to write it |
 | an instruction that writes a register | a load still to write it, and a load or store still to read it |
 | `acc.ld`, `acc.st` | the warp's earlier `acc.st`; an `acc.st` also for its earlier `acc.ld` |
-| `mbar.arrive`, `mbar.arrive.expect_tx` | the warp's stores (`sts`, `stg`, `acc.st`), so that whoever the arrival wakes sees them. Not its loads |
+| `mbar.arrive`, `mbar.arrive.expect_tx` | the warp's stores (`sts`, `stg`, `acc.st`), so that whoever the arrival wakes sees them. Not its loads, not its `tma.store`s |
 | an instruction that names a `.param`, `.mbar` or `.data` line | the launch flag that covers it, the first time |
-| `halt`, `wait`, a `sync` the kernel wrote itself | every counter raised by work this warp issued (not a launch flag it has not named, not the TMA) |
+| `halt`, `wait`, a `sync` the kernel wrote itself | every counter raised by work this warp issued, a `tma.store`'s included (not a launch flag it has not named) |
 
 Nothing else waits. A branch waits for its predicate only. No engine waits for the warp's
-memory writes, and the warp waits for no engine: "Handing memory over" below.
+memory writes, and the warp waits for no engine but through a `tma.store`'s counter:
+"Handing memory over" below.
 
 - A counter counts, so several instructions can share one, and whoever waits on it waits
   for all of them. A warp's `sts` and `stg` share one, and its `acc.st` another when one
-  is free; the late reads share one. (An `acc.st` guards the registers
+  is free; its `tma.store`s share one of their own; the late reads share one. (An `acc.st` guards the registers
   it stores with its own counter, not a late-read one.) A load takes the counter an earlier load of the same register has, if it can.
 - Six is not many. A kernel that loads and stores has a store counter and a late-read
   counter in use, and a launch flag or two at its start, which leaves three or four for
   loads in flight. When a seventh thing needs a counter, its
-  instruction waits for the oldest one first. A
+  instruction waits for the oldest one first (a `tma.store`'s last). A
   `wait=` on a load can be that; it can also be the load's own register still awaited, or
   a launch flag. Loading eight words with one `ldg.v8` takes one counter where eight `ldg` would
   take eight.
@@ -331,8 +333,8 @@ A TMA descriptor (`.param desc D`, built in the launch script with `tma_desc(...
 `src/tma_descriptor.hpp`) says what a tensor is and how big a tile is; the instruction
 says which tile, where in shared memory and which barrier to tell. `mma.commit [%m]` is
 one arrival made by the tensor core when the matmuls queued before it are done. `wait`
-holds a warp until its loads and stores in flight have come down. It does not wait for a
-TMA copy or for a matmul; barriers say those (with one exception, below). [tensor-core.md](tensor-core.md) is the tensor core, tensor
+holds a warp until its loads and stores in flight have come down, its `tma.store`s
+included. It does not wait for a `tma.load` or for a matmul; barriers say those. [tensor-core.md](tensor-core.md) is the tensor core, tensor
 memory and the TMA in full, with a complete small kernel. `kernels/pipeline_tma.qtx` and
 `kernels/fa32.qtx` are the patterns whole.
 
@@ -354,9 +356,10 @@ by the kernel, as in PTX, and the machine checks little of it:
   old bytes, and an `stg` still queued can land after a later `tma.store`. Write `wait`
   after the `stg` first. Do not build on anything else.
 - **A `tma.store`'s barrier** says that the tile has left shared memory, so the buffer
-  may be reused. It does not say the bytes are in global memory, and nothing does until
-  the kernel ends: an `ldg` or a `tma.load` of bytes a `tma.store` is writing can read
-  the old ones.
+  may be reused. It does not say the bytes are in global memory: after the barrier alone,
+  an `ldg` or a `tma.load` of them can read the old ones. `wait` after a `tma.store` holds
+  the warp until memory has acknowledged the store's writes. To tell another warp the
+  bytes are there, `wait`, then `mbar.arrive`.
 - **Between warps**, only a barrier orders anything: an `lds`, an `acc.ld` or an
   `mma.async` in one warp does not wait for another warp's `sts`, `acc.st` or matmul.
   Matmuls from two warps into one accumulator run in the order they were issued, which a
@@ -388,8 +391,8 @@ tile's leaves the phase open and the waiter waiting.
   the loaded register is the one that waits. A loop can keep loads in flight round its back
   edge by loading into two registers in turn (a second load into one register waits for
   the first to land). `halt` and `wait` wait for every load and store the warp has in
-  flight (not for a TMA copy, not for a matmul), and so does a `sync` the kernel wrote
-  itself.
+  flight, a `tma.store` included (not a `tma.load`, not a matmul), and so does a `sync`
+  the kernel wrote itself.
 - **A warp's own shared-memory accesses happen in the order written.** An `lds` after an
   `sts` of the same warp sees the store; no `fence.sh` is needed between them. The tensor
   core is not the warp: before an `mma.async` reads a tile the warp stored, write

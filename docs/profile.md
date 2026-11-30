@@ -80,7 +80,7 @@ cycle (`docs/machine.md`, "Issue's loop").
 | `tmem.max_vector_width` | 8 | read from the file and range-checked; nothing else uses it |
 | `tmem.port_depth` | 2 | from a request to the RAM |
 | `tmem.read_latency_cycles` | 2 | from the RAM to the words |
-| `tma.queue_commands` | 4 | TMA commands waiting |
+| `tma.queue_commands` | 4 | TMA commands waiting. Also how many `tma.store`s may be unacknowledged by memory at once; the next one waits at issue |
 | `tma.sector_credits` | 16 | sectors the TMA may have outstanding at once |
 | `tma.store_sector_registers` | 1 | sectors of a store read from shared memory and not yet sent |
 | `tma.walker_start_cycles` | 2 | stages between a command's descriptor arriving and its first address |

@@ -93,6 +93,7 @@ Machine::BufferedInstruction Machine::predecode(uint64_t word) const {
     const auto rounds = uniform_read_rounds(inst);
     if (!rounds.empty()) plan.uniform_reads = rounds.front();
     plan.later_uniform_rounds = rounds.size() > 1;
+    plan.tma_store = is_tma_store(opcode);
     const auto destination = vector_destination(inst);
     if (is_arithmetic(opcode) && destination.has_value()) {
         plan.write_reg = destination;

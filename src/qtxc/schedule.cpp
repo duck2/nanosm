@@ -124,6 +124,7 @@ struct AsyncState {
     uint8_t flag_pending = 0;
     uint8_t store_barriers = 0;
     uint8_t acc_store_barriers = 0;
+    uint8_t tma_store_barriers = 0;
     uint8_t read_barriers = 0;
     uint8_t acc_load_mask = 0;
     uint8_t acc_store_mask = 0;
@@ -142,6 +143,7 @@ struct AsyncState {
         or_into(flag_pending, other.flag_pending);
         or_into(store_barriers, other.store_barriers);
         or_into(acc_store_barriers, other.acc_store_barriers);
+        or_into(tma_store_barriers, other.tma_store_barriers);
         or_into(read_barriers, other.read_barriers);
         or_into(acc_load_mask, other.acc_load_mask);
         or_into(acc_store_mask, other.acc_store_mask);
@@ -157,6 +159,7 @@ struct AsyncState {
         flag_pending &= keep;
         store_barriers &= keep;
         acc_store_barriers &= keep;
+        tma_store_barriers &= keep;
         read_barriers &= keep;
         acc_load_mask &= keep;
         acc_store_mask &= keep;
@@ -168,6 +171,7 @@ struct AsyncState {
         live = 0;
         store_barriers = 0;
         acc_store_barriers = 0;
+        tma_store_barriers = 0;
         read_barriers = 0;
         acc_load_mask = 0;
         acc_store_mask = 0;
@@ -208,7 +212,10 @@ uint8_t needed_wait_mask(const Instruction& inst, const AsyncState& state, uint8
         if (inst.opcode == Opcode::acc_st || inst.opcode == Opcode::acc_st_v8) wait |= state.acc_load_mask;
     }
     // An arrival, with or without expect_tx, publishes the warp's earlier stores to
-    // whoever the barrier wakes: it waits until they are in memory.
+    // whoever the barrier wakes: it waits until they are in memory. Not for a
+    // tma.store's counter: a warp that arms the barrier of its next tma.load
+    // right after a tma.store does not wait for the store to drain; `wait`
+    // before the arrival publishes the store's bytes.
     if (inst.opcode == Opcode::mbar_arrive || inst.opcode == Opcode::mbar_arrive_expect_tx_i ||
         inst.opcode == Opcode::mbar_arrive_expect_tx_r) {
         wait |= state.store_barriers;
@@ -256,6 +263,10 @@ void record_async_effects(const Instruction& inst, AsyncState& state, bool drain
         state.acc_store_barriers |= bit;
         state.acc_store_mask |= bit;
         for (unsigned j = 0; j < register_span(inst.opcode); ++j) state.pending_async_read_mask[inst.src1 + j] |= bit;
+    } else if (is_tma_store(inst.opcode)) {
+        // Down when memory has acknowledged its last write: `wait`, `halt` and
+        // a sync the kernel wrote wait for it (they wait for `live`), nothing else.
+        state.tma_store_barriers |= set_bit(inst.control.set_depbar);
     }
 }
 
@@ -350,14 +361,14 @@ std::vector<uint8_t> pin_depbars(
     };
 
     struct LoopBars {
-        uint8_t load = 0, store = 0, acc_store = 0, read = 0;
+        uint8_t load = 0, store = 0, acc_store = 0, tma_store = 0, read = 0;
     };
     std::vector<AsyncState> block_out(num_blocks);
     std::vector<bool> visited(num_blocks, false);
     std::vector<uint8_t> pinned_wait(inst_count, 0);
     std::vector<LoopBars> loop_bars(loops.loops.size() + 1);
     std::array<std::optional<uint8_t>, 256> preferred_load_bar{};
-    std::optional<uint8_t> preferred_store_bar, preferred_acc_store_bar, preferred_read_bar;
+    std::optional<uint8_t> preferred_store_bar, preferred_acc_store_bar, preferred_tma_store_bar, preferred_read_bar;
     std::array<uint64_t, 6> allocated_at{};
     uint64_t allocations = 0;
 
@@ -378,6 +389,7 @@ std::vector<uint8_t> pin_depbars(
                         for (const auto m : block_out[p].pending_register) lb.load |= m;
                         lb.store |= block_out[p].store_barriers;
                         lb.acc_store |= block_out[p].acc_store_barriers;
+                        lb.tma_store |= block_out[p].tma_store_barriers;
                         lb.read |= block_out[p].read_barriers;
                     }
                 }
@@ -402,10 +414,16 @@ std::vector<uint8_t> pin_depbars(
                                   std::optional<uint8_t> exclude = std::nullopt, uint8_t avoid = 0) -> uint8_t {
             if (const auto free = allocate_free(preferred, exclude, avoid); free.has_value()) return *free;
             if (const auto reuse = find_free_bar(cur.live, preferred, exclude, avoid); reuse.has_value()) return claim(*reuse);
+            // The oldest counter is waited for and taken over, a tma.store's
+            // last: it comes down only when global memory has acknowledged.
             std::optional<uint8_t> chosen;
-            for (uint8_t bar = 0; bar < 6; ++bar) {
-                if (bar == exclude) continue;
-                if (!chosen.has_value() || allocated_at[bar] < allocated_at[*chosen]) chosen = bar;
+            for (const bool skip_tma_store : {true, false}) {
+                for (uint8_t bar = 0; bar < 6; ++bar) {
+                    if (bar == exclude) continue;
+                    if (skip_tma_store && (cur.tma_store_barriers & (1u << bar)) != 0) continue;
+                    if (!chosen.has_value() || allocated_at[bar] < allocated_at[*chosen]) chosen = bar;
+                }
+                if (chosen.has_value()) break;
             }
             const auto mask = static_cast<uint8_t>(1u << *chosen);
             if (loops.reachable[bid]) pinned_wait[index] |= mask;
@@ -416,7 +434,7 @@ std::vector<uint8_t> pin_depbars(
             const auto active = static_cast<uint8_t>(cur.read_barriers & ~(1u << set_bar));
             if (const auto existing = lowest_bit(active); existing.has_value()) return *existing;
             const auto& lb = loop_bars[lid];
-            const uint8_t avoid = lid == 0 ? 0 : static_cast<uint8_t>(lb.load | lb.store | lb.acc_store);
+            const uint8_t avoid = lid == 0 ? 0 : static_cast<uint8_t>(lb.load | lb.store | lb.acc_store | lb.tma_store);
             const auto rbar = allocate(index, preferred_read_bar, set_bar, avoid);
             preferred_read_bar = rbar;
             if (lid != 0) loop_bars[lid].read |= static_cast<uint8_t>(1u << rbar);
@@ -427,7 +445,7 @@ std::vector<uint8_t> pin_depbars(
             const uint8_t pref_bit = pref.has_value() ? static_cast<uint8_t>(1u << *pref) : uint8_t{0};
             const auto& lb = loop_bars[lid];
             const uint8_t avoid = lid == 0 ? 0
-                : static_cast<uint8_t>(lb.store | lb.acc_store | lb.read | (lb.load & ~pref_bit));
+                : static_cast<uint8_t>(lb.store | lb.acc_store | lb.tma_store | lb.read | (lb.load & ~pref_bit));
             const auto bar = allocate(index, pref, std::nullopt, avoid);
             for (unsigned j = 0; j < register_span(inst.opcode); ++j) preferred_load_bar[inst.dst + j] = bar;
             if (lid != 0) loop_bars[lid].load |= static_cast<uint8_t>(1u << bar);
@@ -462,7 +480,7 @@ std::vector<uint8_t> pin_depbars(
                     inst.control.read_depbar = pick_read_bar(index, bar);
                 }
             } else if (inst.opcode == Opcode::sts || inst.opcode == Opcode::stg || inst.opcode == Opcode::stg_v8) {
-                const uint8_t avoid = lid == 0 ? 0 : static_cast<uint8_t>(lb.load | lb.acc_store | lb.read);
+                const uint8_t avoid = lid == 0 ? 0 : static_cast<uint8_t>(lb.load | lb.acc_store | lb.tma_store | lb.read);
                 const auto sbar =
                     pick_completion_bar(index, cur.store_barriers, cur.acc_store_barriers, preferred_store_bar, avoid);
                 inst.control.set_depbar = sbar;
@@ -471,11 +489,23 @@ std::vector<uint8_t> pin_depbars(
             } else if (inst.opcode == Opcode::acc_ld || inst.opcode == Opcode::acc_ld_v8) {
                 inst.control.set_depbar = pick_load_bar(index, inst);
             } else if (inst.opcode == Opcode::acc_st || inst.opcode == Opcode::acc_st_v8) {
-                const uint8_t avoid = lid == 0 ? 0 : static_cast<uint8_t>(lb.load | lb.store | lb.read);
+                const uint8_t avoid = lid == 0 ? 0 : static_cast<uint8_t>(lb.load | lb.store | lb.tma_store | lb.read);
                 const auto abar = pick_completion_bar(
                     index, cur.acc_store_barriers, cur.store_barriers, preferred_acc_store_bar, avoid);
                 inst.control.set_depbar = abar;
                 if (lid != 0) loop_bars[lid].acc_store |= static_cast<uint8_t>(1u << abar);
+            } else if (is_tma_store(inst.opcode)) {
+                // A class of its own: all of a warp's tma.stores share one
+                // counter, as its sts and stg share one.
+                if (const auto existing = lowest_bit(cur.tma_store_barriers); existing.has_value()) {
+                    inst.control.set_depbar = *existing;
+                } else {
+                    const uint8_t avoid = lid == 0 ? 0 : static_cast<uint8_t>(lb.load | lb.store | lb.acc_store | lb.read);
+                    const auto tbar = allocate(index, preferred_tma_store_bar, std::nullopt, avoid);
+                    inst.control.set_depbar = tbar;
+                    preferred_tma_store_bar = tbar;
+                }
+                if (lid != 0) loop_bars[lid].tma_store |= static_cast<uint8_t>(1u << inst.control.set_depbar);
             }
 
             record_async_effects(inst, cur, drains);

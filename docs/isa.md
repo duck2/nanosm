@@ -243,16 +243,19 @@ Global memory, through one queue. Each sets a depbar, lowered when it completes.
 
 ### TMA
 
-One queue, `tma.queue_commands` (4) deep. No depbar and no mask. The TMA takes a copy's
-bytes off the barrier's outstanding count: a load's when the tile has landed in shared
-memory; a store's when the tile has been read out of shared memory, which is before its
-bytes are in global memory (no instruction waits for that; the end of the kernel does). A profile without a TMA queue
+One queue, `tma.queue_commands` (4) deep. No mask. The TMA takes a copy's bytes off the
+barrier's outstanding count: a load's when the tile has landed in shared memory; a store's
+when the tile has been read out of shared memory, which is before its bytes are in global
+memory. A store also sets a depbar, lowered when memory has acknowledged the store's last
+write (a store clipped to nothing makes no write and lowers it all the same); a load sets
+none. At most `tma.queue_commands` stores are unacknowledged at once, those issued and
+not yet in the queue included: the next one waits at issue. A profile without a TMA queue
 refuses these.
 
-| opcode | assembly | what it does | immediate |
-|---|---|---|---|
-| 0x40 .. 0x43 | `tma.load.Nd [s], [D, c], [m]`, N = 1 .. 4 | copies the tile at coordinates `c` .. `c+N-1` of the tensor descriptor `D` describes, from global memory into shared memory at `s`, and tells barrier `m` | descriptor |
-| 0x44 .. 0x47 | `tma.store.Nd [D, c], [s], [m]` | the other way, shared memory at `s` into the tile | descriptor |
+| opcode | assembly | what it does | immediate | |
+|---|---|---|---|---|
+| 0x40 .. 0x43 | `tma.load.Nd [s], [D, c], [m]`, N = 1 .. 4 | copies the tile at coordinates `c` .. `c+N-1` of the tensor descriptor `D` describes, from global memory into shared memory at `s`, and tells barrier `m` | descriptor | |
+| 0x44 .. 0x47 | `tma.store.Nd [D, c], [s], [m]` | the other way, shared memory at `s` into the tile | descriptor | depbar |
 
 `D` is a constant: the descriptor's address in shared memory, 64-byte aligned, inside
 shared memory (a `.param desc` line places one there). Its layout is

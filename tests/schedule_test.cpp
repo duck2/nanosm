@@ -507,3 +507,50 @@ TEST(Schedule, both_arrivals_wait_for_the_warps_stores) {
             arrival + " does not wait for the warp's earlier stg");
     }
 }
+
+// A tma.store's counter is a class of its own: a warp's tma.stores share one,
+// not the counter of its stg. `wait` and `halt` wait for it; an arrival (either
+// spelling) and a branch do not.
+TEST(Schedule, tma_store_counter_class) {
+    const auto& profile = canonical_profile();
+    const std::string head = R"(
+        umov ur4, 1024
+        umov ur3, 128
+        umov ur8, 0
+        mov r0, 0
+        mov r1, 7
+        stg [r0], r1
+        tma.store.1d [0, ur8], [ur4], [ur3]
+        tma.store.1d [0, ur8], [ur4], [ur3]
+        mbar.arrive [ur3]
+        mbar.arrive.expect_tx [ur3], 0
+        usetp.eq.u32 p1, ur8, 0
+@p1     bra.uni NEXT
+NEXT:
+)";
+    const auto check = [&](const std::string& tail, nanosm::Opcode waiter) {
+        const auto program = qtx_program(head + tail, profile);
+        const auto& insts = program.instructions;
+        const auto find = [&](nanosm::Opcode opcode, std::size_t from = 0) {
+            const auto at = std::find_if(insts.begin() + static_cast<std::ptrdiff_t>(from), insts.end(),
+                [&](const nanosm::Instruction& inst) { return inst.opcode == opcode; });
+            require(at != insts.end(), "an instruction is missing");
+            return static_cast<std::size_t>(at - insts.begin());
+        };
+        const auto stg = find(nanosm::Opcode::stg);
+        const auto first = find(nanosm::Opcode::tma_store_1d);
+        const auto second = find(nanosm::Opcode::tma_store_1d, first + 1);
+        const auto bar = insts[first].control.set_depbar;
+        const auto bit = [&](std::size_t index) { return (insts[index].control.wait_mask >> bar & 1) != 0; };
+        require(bar < 6 && insts[second].control.set_depbar == bar, "two tma.stores do not share one counter");
+        require(insts[stg].control.set_depbar != bar, "a tma.store takes the stg's counter");
+        require(!bit(find(nanosm::Opcode::mbar_arrive)) && !bit(find(nanosm::Opcode::mbar_arrive_expect_tx_i)),
+            "an arrival waits for a tma.store");
+        require((insts[find(nanosm::Opcode::mbar_arrive)].control.wait_mask >> insts[stg].control.set_depbar & 1) != 0,
+            "the arrival does not wait for the stg");
+        require(!bit(find(nanosm::Opcode::bra_uni)), "a branch waits for a tma.store");
+        require(bit(find(waiter)), opcode_name(waiter) + " does not wait for the tma.stores");
+    };
+    check("wait\nhalt\n", nanosm::Opcode::nop);
+    check("halt\n", nanosm::Opcode::halt);
+}

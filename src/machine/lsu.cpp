@@ -335,6 +335,9 @@ Machine::GmemSectorRequest Machine::write_request(
     request.beats = beats_per_sector(config_);
     request.ready_dram_tick = dram_tick_; // the data is present: no latency before the bus
     if (tag.has_value()) request.stream = config_.lsu_read_streams + *tag;
+    // A TMA write names its store's record; the controller hands it back
+    // with the acknowledgement (an LSU write's is its command's: the caller's).
+    if (client == GmemClient::tma) request.ack_record = slot.owner;
     probe(LsuEdge::write_request, request.id, slot.id, 0);
     return request;
 }
@@ -788,6 +791,7 @@ Machine::EgressWrite Machine::decide_egress_write() {
         slot.id = next_egress_slot_id_++;
         if (tma_ready) { // the register's run gives its sector and byte enables
             slot.client = GmemClient::tma;
+            slot.owner = tma_head->run.store_record; // its acknowledgement's record
             slot.command = tma_head->run.command;
             slot.sector_address = run_sector_address(tma_head->run);
             slot.byte_enable = run_byte_enable(tma_head->run);
