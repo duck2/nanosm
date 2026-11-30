@@ -211,7 +211,10 @@ uint8_t needed_wait_mask(const Instruction& inst, const AsyncState& state, uint8
         wait |= state.acc_store_mask;
         if (inst.opcode == Opcode::acc_st || inst.opcode == Opcode::acc_st_v8) wait |= state.acc_load_mask;
     }
-    if (inst.opcode == Opcode::mbar_arrive) {
+    // An arrival, with or without expect_tx, publishes the warp's earlier stores to
+    // whoever the barrier wakes: it waits until they are in memory.
+    if (inst.opcode == Opcode::mbar_arrive || inst.opcode == Opcode::mbar_arrive_expect_tx_i ||
+        inst.opcode == Opcode::mbar_arrive_expect_tx_r) {
         wait |= state.store_barriers;
         wait |= state.acc_store_barriers;
     }

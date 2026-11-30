@@ -484,3 +484,26 @@ TEST(Schedule, conditional_bra_uni_to_next_instruction) {
     expect_panic(fall_machine, {"RF RAW hazard"}, "under-stalled @p0 bra.uni NEXT on not-taken outcome");
 #endif
 }
+
+// An arrival publishes the warp's earlier stores to whoever the barrier wakes:
+// mbar.arrive and mbar.arrive.expect_tx both wait for the store's depbar.
+TEST(Schedule, both_arrivals_wait_for_the_warps_stores) {
+    for (const std::string arrival : {"mbar.arrive [ur0]", "mbar.arrive.expect_tx [ur0], 0"}) {
+        const auto program = qtx_program(R"(
+            umov ur0, 64
+            mbar.init [ur0], 1
+            mov r0, 0
+            mov r1, 7
+            stg [r0], r1
+            )" + arrival + R"(
+            halt
+        )", canonical_profile());
+        const auto& insts = program.instructions;
+        const auto store = std::find_if(insts.begin(), insts.end(),
+            [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::stg; });
+        require(store != insts.end() && store->control.set_depbar < 6, arrival + ": the stg sets no depbar");
+        const auto& arrive = *(store + 1);
+        require((arrive.control.wait_mask >> store->control.set_depbar & 1) != 0,
+            arrival + " does not wait for the warp's earlier stg");
+    }
+}
