@@ -101,9 +101,9 @@ global memory the first time and returns from cache afterwards. Real GPUs get to
 amortize this thanks to their coalescer, L2 and many cores but those are the exact things
 we don't have.
 
-The homebrew solution for this we currently have is this: the program gets an epilogue that
-loads parameters/constants from global memory, and we fire a [depbar](#depbar) for each section
-that completes the fetch so warps can get started while the load is in progress.
+The homebrew solution we currently have is this: the TMA unit starts loading parameters/constants
+from global memory at launch, and it broadcasts a [depbar](#depbar) for each loaded partition.
+This way warps can get started while the load is in progress.
 
 ## Internals
 
@@ -112,7 +112,8 @@ Here are all the things we need to wire together:
 * [SIMT core](#simt-core)
 * [Register file (RF)](#rf)
 * [Shared memory (shmem)](#shmem)
-* [Tensor core (MMA unit)](#tensor-core)
+* [Atomics unit (RMW)](#rmw)
+* [Tensor core (MMA)](#tensor-core)
 * [MMA accumulator memory (TMEM)](#tmem)
 * [Tile mover (TMA)](#tma)
 * [Load-store unit (LSU)](#lsu)
@@ -133,7 +134,7 @@ It starts many "warps" on the same program, each with an independent context (se
 On every cycle it picks one ready warp and issues its instruction. A warp is ready if its ix:
 
 * is a fixed-latency ix, and the write calendar is available on its return
-* is a variable-latency ix, and the variable-latency ix queue has space in it.
+* is a variable-latency ix, and the corresponding variable-latency ix queue has space in it.
 * and if it has a uniform parameter, the [uniform RF](#urf) is available.
 * and its stall count has reached zero.
 * and if waiting on a depbar, that particular depbar is cleared. 
@@ -147,7 +148,19 @@ Both mechanisms are handled by the QTX compiler automatically.
 
 Stall counts are inserted when an ix depends on a write by the previous fixed-latency ix.
 
-<!-- claude: please insert simple qtx/asm example here -->
+For example, this QTX code:
+
+```
+fadd  %y, %x, %x   ; FPU: the result lands some cycles later
+add   %z, %y, %x   ; reads %y
+```
+
+turns into this in ASM:
+
+```
+fadd r1, r0, r0 {pred=PT, stall=9, set=-, wait=-}  ; after issue, wait 9 cycles for the result to land in r1
+add r3, r1, r0 {pred=PT, stall=6, set=-, wait=-}
+```
 
 The depbar mechanism is known as the [scoreboard](https://modal.com/gpu-glossary/perf/scoreboard-stall) in Nvidia terminology.
 I avoided calling it a scoreboard so it's not confused with hardware-managed scoreboards in CPU arch.
@@ -158,9 +171,23 @@ There are 6 depbars available for each warp. Depbars are fired by:
 * an MMA instruction when all its operands are read from shmem
 * launch (see [Launch shenanigans](#launch-shenanigans))
 
-The ldg/stg instructions also fire a "read depbar" when they complete reading their operands.
+lds/ldg/sts/stg also fire a "read depbar" when they complete reading their operands.
 
 Instructions can wait for depbars if they depend on any of the events listed above.
+
+An example for depbars:
+
+```
+ldg   %w, [%z]    ; a load from global memory: who knows when
+add   %z, %w, %x  ; reads %w
+```
+
+becomes this:
+
+```
+ldg r2, [r3] {pred=PT, stall=0, set=sb0, read=sb1, wait=-}  ; fire sb1 when r3 is read, fire sb0 when data makes it into r2
+add r3, r2, r0 {pred=PT, stall=0, set=-, wait=sb0|sb1}      ; wait for both sb0 and sb1 because it depends on r2 and r3
+```
 
 ### Arithmetic units
 
@@ -178,152 +205,348 @@ defined in the [device profile](#device-profiles).
 
 The issue unit reserves RF write slots in advance for stall counted instructions. In order to
 avoid starving other RF writers (ldg, lds, acc.ld) it inserts bubbles when there is a pending
-non-ALU/SFU write.
+variable latency write. This is probably not how Nvidia does it, but it fits a tiny device better.
+See [RF](#rf) for more details.
 
-### Shared memory access slots
+### Variable-latency instruction queues
 
-Since shared memory access may take multiple cycles, there are dedicated staging registers and
-state machines called "slots". lds/sts instructions block at the issue stage if no slot is available.
+<!-- PROMPT (from claude, at cimbo's request, 2026-11-29): VARIABLE-LATENCY INSTRUCTION QUEUES.
+     The facts the section hangs on, all checked against the code today:
 
-<!-- PROMPT (from claude, at cimbo's request, 2026-11-25): WARP SCHEDULING AND ISSUE TIMING.
-     Write this section. Your own points from today, so they are not lost:
-
-     - "being able to issue continuously shouldn't depend on whether ready is registered.
-        bc like. we could have 1000 registers between ready and pick. does that mean we
-        could issue every 1000 cycles. too fragile."
-     - Your picture of issue: "select first ready warp round-robin, issue ... that priority
-        encoder would already take 1 cycle." Today issue does three jobs in that cycle:
-        decodes sixteen raw instruction words, works out sixteen ready bits (about fifteen
-        "is there room" questions, nine of them answered by other units' decisions of the
-        same cycle), then picks and issues.
-     - A HYPOTHESIS, NOT A RESULT (claude overstated it as "the realization"; Astra called
-        that out): NVIDIA's scheduler (greedy on the same warp, then youngest; Huerta et al.,
-        section 5.1) might be easier to build than pure round robin, because the issuing
-        warp could continue off a one-warp check while the wide pick is registered. The
-        paper states the behaviours only; no timing result supports the reason.
-        What was measured and argued against it the same day:
-          * Neon: the 16-way pick is only 3 to 4 of the 8 to 9 LUT levels; the fast path
-            still needs the resource checks; and a pick made earlier is stale as soon as
-            the running warp takes a slot. NVIDIA avoids that by NOT checking those
-            resources at issue (a stage and a queue after issue), not by being greedy.
-          * Astra built "greedy + registered fallback" in a scratch copy: no compiler rule
-            needed, but a nominated warp failed its recheck 43 times of 293 in four-warp
-            vadd, and diverge got 16.5% slower. Plain round robin with a registered local
-            ready bit already sustains one instruction a cycle with two or more ready warps.
-     - The direction from your talk with Neon: keep "nothing waits after issue" for
-        fixed-latency instructions (the stall counts depend on it), and give variable-latency
-        ones a small queue per unit after the register read and the address add, so issue
-        asks for one credit instead of many kinds of room. Queues kept separate by what
-        backs them up: shared memory and barriers; the load / store unit; the uniform-only
-        TMA and tensor-core commands.
-     - Two things hardware needs that the model does not account for: a decoded form of
-        each warp's next instruction (decode happens for free every cycle today), and what
-        happens when a warp is picked and then is not ready (count room from registers and
-        debit at the pick so it cannot happen, or lose the cycle).
-     - Numbers on hand: the pick and instruction mux alone mapped to 8 to 9 LUT levels on
-        7-series (trash/issue-depth-2026-11-20); a ready bit registered from current state
-        took a one-warp run of 128 independent instructions from 136 to 264 cycles (Astra);
-        NVIDIA buffers five memory instructions per sub-core and a shared load takes 23 to
-        24 cycles from issue (Huerta, section 5.4), against two load slots and about 12 here.
-     - Not decided yet: round robin or greedy as nanosm's policy; where the register goes;
-        whether readiness bits are written into the instruction word by the compiler.
-     Material: trash/issue-audit.md, and chan from 2026-11-25. Delete this prompt when the
-     section is written. -->
-
-### Warp scheduling and issue timing
+     - Why they exist. A memory instruction cannot know at issue whether its unit can take it
+       this cycle without asking the unit, and that question was the slow part of issue's
+       loop. So issue only asks "is there a credit": a counter per queue, up at issue, down
+       when the unit frees the entry. The instruction always leaves issue and waits in the
+       queue. (This replaced the "slots" the old text described.)
+     - There are three queues: shared memory's read side (lds, lds.uni, barrier probes),
+       shared memory's write side (sts, barrier changes, atomics), and the load / store
+       unit's (ldg, stg and their .v8 forms). Four entries each in the canonical profile.
+     - The engines are not queues of this kind. A tma.*, an mma.async, an mma.commit, an
+       acc.ld or acc.st goes down a dispatch pipeline of fixed depth to its unit, which has
+       its own queue (TMA 4 commands, tensor core 2) or is a single engine (acc.ld, acc.st).
+       They take a credit all the same: seven credit counters in all.
+     - A queued instruction reads its vector registers IN the queue, a cycle or more after
+       issue, through whatever register-file read ports that cycle's issued instruction
+       leaves free. That is why per-lane loads and stores have a second depbar, the read
+       depbar: a later writer of the address or data register must wait until it is read.
+     - Order. Each queue keeps a warp's instructions in order. Between shared memory's two
+       sides, issue holds a warp's load until its earlier stores have been served, and the
+       reverse. Between warps nothing is promised.
+     - Leaving. The head of a queue goes into its unit: shared memory's collect stage, the
+       load / store unit's command slots (2 active commands).
+     - Your open ideas, both yours: one general queue instead of three (your fallback if
+       issue's loop will not fit), and with several SMSPs a queue per SMSP, arbitrated at
+       the exit, so that each issue loop stays local.
+     Material: docs/machine.md, src/machine/dispatch.cpp (its opening comment),
+     src/machine/issue.cpp (admission). Delete this prompt when the section is written. -->
 
 (to write)
 
-<!-- PROMPT (from claude, at cimbo's request, 2026-11-27): WHY IS ISSUE SO COMPLICATED.
-     Write this section. Your own points, so they are not lost:
+### Issue timing and the wakeup-select loop
 
-     - "the thing is I just want to make sure the crit path wouldn't be in issue bc breaking
-        up issue isn't trivial like breaking up arithmetic somewhere and adding latency. it
-        messes with everything."
-     - "9 levels of lut6. how. we don't even have that many inputs going into the pin."
-     - "inhibited just wants to insert a bubble. that decision can be delayed for a cycle."
-     - "it's kinda ok to register the write calendar ok output ... bc they are coming from
-        the future."
-     - "6-7 levels are almost ok. like. almost. we would ideally want ~4 but what to do."
+Issue timing is kind of an Achilles' heel for this design. Actually it's an Achilles' heel for
+every design to date that has a wakeup-select loop. See [Palacharla et al. 1997](https://ftp1.cs.wisc.edu/sohi/trs/complexity.1328.pdf) and
+also "[Loose loops sink chips (2002)](https://pages.cs.wisc.edu/~markhill/restricted/hpca2002_loose_loops.pdf)".
 
-     The one fact the section hangs on: every other long path in the machine is feed-forward
-     and has a latency number in the profile (register-file read, ALU / FPU / SFU, the
-     write port, shared memory, the tensor core, the load / store unit, fetch and decode),
-     so a stage there moves a number. Issue is a LOOP that must close in one cycle if a warp
-     is to issue back to back:
+We want to be able to issue one ix every cycle from a single warp. However, one issued ix
+changes the "ready" flag for every other warp because it just took up some resources. So there
+is a long logic path between the current and the next state of the "ready" flags. We face a tradeoff:
 
-         stored bits -> ready (per warp) -> pick (16 warps) -> winner -> next stored bits
+a) Give up on issuing 1 ix/cycle from a single ready warp. Nvidia devices can do this, so giving up will
+reduce likeness and impose the wrong optimization challenge on users.
+b) Risk a timing path that may be hard to implement on real hardware. A feedback path is one of
+the most brutal things in HW design, because the usual techniques to optimize timing don't apply.
 
-     What RFC18 did about it (trash/rfc18.md; five steps, committed):
-       1-3  memory instructions wait in queues; issue asks only for a queue entry
-       4    instructions are decoded once, when their packet lands
-       5    every "is there room" question reads registers only; the two register-file
-            inhibits arrive a cycle late from a stored bit per bank
-     Known not to work: a register between ready and pick (one warp then issues every other
-     cycle: 136 -> 264 cycles on Astra's probe).
+We take b) there and do our best to optimize the path. The rationale is this:
 
-     Where the depth is (synthesis only, 7-series LUT6 levels, no routing; Astra's specimen
-     and trash/issue-levels-2026-11-27/):
-         ~50-input AND per warp        -> ready        3 levels with care
-         32-input first-set-bit        -> winner       3
-         ~33-input OR back into a bit  -> next state   2
-       about 8 with care, 10 as Yosys maps the plain text, 12 with the inhibits in the same
-       cycle. Each next-state bit depends on ~550 register bits, so the floor from counting
-       inputs alone is 4.
+* This probably won't become an ASIC, and ASICs are more forgiving of long logic paths, so we
+only need to care about FPGA.
+* An FPGA implementation would likely double pump its BRAMs and DSPs. This means the core needs
+to run at half of max DSP clock. On a hobby grade 7-series this is ~150 MHz = 6.6 ns. That would
+comfortably fit 6 logic levels and maybe 7 if low utilization. I generated some RTL prototypes
+that seem to hit 7 levels, so it seems possible to squeeze it in.
 
-     The plan for hardware, none of which the simulator can see (it models cycles, not
-     depth); the full list is in trash/backlog.md, "Issue in RTL":
-       - the winner registered in front of the wide instruction mux (fanout, not depth)
-       - one stored "own ok" bit per warp (stall, sleep, probe, depbar wait)
-       - one stored "my calendar entry is free" bit per warp, and the calendar booking
-         written a cycle late; both exact because no two fixed write delays differ by one
-         (the profile check added 2026-11-27)
-       - the next cursor taken from inside the pick; the queue-full update folded
-       Neon's count with all of them: about 7 levels, 6 with a carry chain. Not built, not
-       placed, not routed.
+What if it doesn't squeeze in? It's possible to go down to a single queue for variable latency
+instructions or reduce maximum warp count to shave off another level or two.
 
-     Still open: a target clock for the FPGA profile; place and route of the loop with the
-     register file present; several issuers (your remark: "probably we take the nvidia path
-     and assign warps to smsps statically which gives them a static allocation of ports").
-     Delete this prompt when the section is written. -->
+If it still doesn't fit, well, maybe I just suck at hardware design and there isn't anything
+further to do. You can insert a register after ready and drop the ambition of 1 ix/cycle from a
+single warp. The machine should still work, sadly without one of its family jewels.
 
-### Why issue is complicated
+### Warp scheduling
 
-(to write)
-
-## Device profiles
-
-
-
-## Internals
+Warps are scheduled in a round-robin way. We issue the next ready warp after the "head pointer"
+and move the ptr to the next slot after the issued warp. Nvidia does this differently:
+they issue the last issued warp if available, earliest PC ("youngest") otherwise.
 
 ## Register file (RF)
 
-A scratchpad which is banked per-lane (one vector lane can't read others' registers). It is
-built from three 1R 1W memories, which are called RF banks, unrelated to the per-lane thing.
-Register r lives in bank r % 3.
+The RF is the per-lane scratchpad (one vector lane can't read others' registers). Currently it is
+hardcoded to three 1R 1W banks, so register r lives in bank r % 3 and only one register can be
+read from a bank in a single cycle. That is subject to change because it's neither Nvidia nor
+is easy to fit on an FPGA.
 
-(I'm still on the fence about whether to make this two banks / configurable number of banks and
-introduce an operand collection step. Let's see.)
+Warps get their dedicated RF slices just like vector lanes. This way their RF dependencies are
+completely decoupled. Right now they share the RF equally and a lower warp count in the launch
+config results in more registers for each warp.
+
+PTX has a `setmaxnreg` directive to change each warp's RF share, but that's a TODO for us currently.
 
 ### RF port arbitration
 
 RF has input/output connections to pretty much everything else in the machine, so "who uses
 RF port X this cycle" is something we need to handle.
 
-We grant port access in sort of a round robin way between sync/async units. Sync readers such as the
-ALU, FPU etc have fixed issue-to-read time and they can read right away. Async readers such as
-stg.v8 or acc.st wait for an empty read slot. To avoid starving async readers we occasionally
-stop issuing to inject a bubble.
+The main way to mediate access is the [write calendar](#write-calendar). We only issue fixed-latency
+instructions if their write slot is guaranteed when they return. However, variable latency
+instructions need to use the RF too. They use staging buffers at the end of their queue and wait
+for ports to be available. The issue core inserts bubbles on purpose to avoid starving them.
 
-It works ~the same for writes. The difference is sync writers may have different issue-to-write
-times, which is handled using the write calendar in the issue unit.
+In particular, if a variable-latency instruction cannot use a port because it's occupied, it
+sets the "inhibit bit" for that bank. Issue refuses instructions that would use that port and
+a bubble gets inserted.
 
+This is likely *not* how Nvidia does it. According to Huerta25 [^1], fixed latency instructions
+arrive through a result queue in Ampere, and they can get forwarded to later instructions that
+want to read them. That is not happening on an FPGA. Not only the result queue would make us
+run out of flip flops, the wide muxes to forward the results would choke the router.
 
+I think this approach is OK in terms of modeling because who in the world would depend on the
+result queue for kernel performance. This way works and lets different engines use the RF just
+as well.
 
-### Other stuff
+## Shared memory (shmem)
 
-Probably some other things I missed.
+The shared memory is a common scratchpad that can be addressed by any warp or thread. It is
+byte addressed and has a number of banks (typically equal to number of lanes) that can be read
+or written in parallel.
+
+Our shmem is hardcoded to have 2 read and 2 write ports. This is a very FPGA minded decision:
+ports are more expensive in ASIC compared to FPGA. In any case, it lets us simplify shmem port
+arbitration and have an easier time reasoning about TMA/MMA bandwidth.
+
+The current port allocation is:
+
+* Read port A: shared between lds, RMW and TMA store operations.
+* Write port A: shared between sts and RMW.
+* Read port B: Reserved for [MMA](#mma) operations.
+* Write port B: Reserved for [TMA](#tma) load operations.
+
+### Bank conflicts
+
+This is the most written about GPU subject in the universe. If all your reads land in one bank
+you have to wait for the bank to finish reading your request.
+
+For the machine, the fact that the read may come back in several cycles means there has to be
+a buffer to store it into, and the buffer can be busy, and now whoever wants the buffer has
+to check if it's in use, and so on and so forth. We tank all of this complexity so the user
+can make their warps talk to each other.
+
+### Port A arbitration
+
+Port A is shared between multiple engines. When an engine starts a transaction (picks up the
+buffer to read/write) it doesn't get preempted. There is one staging buffer for Read A and Write A.
+
+Read A priorities:
+* RMW waiting to read
+* Round-robin between TMA store and lds
+
+Write A priorities:
+* RMW waiting to write
+* sts
+
+Read A and Write A currently have separate [queues](#variable-latency-instruction-queues). This
+may be too luxurious. Subject to change.
+
+Write A can be paused between an RMW read and RMW write to enforce atomicity.
+
+### Port B
+
+Now, this is not known to exist on Nvidia, but I had to introduce it for the sake of my own
+sanity. MMA operand reads and TMA loads cause a lot of problems if stuck in a queue.
+
+[MMA](#mma-tensor-core) needs maximum read bandwidth to saturate the expensive tensor core.
+That means the memory access needs to be pipelined, but there is a buffer with a state machine
+on port A, so we bypass that, and then how do others read shmem while MMA is in progress, they
+probably don't or we introduce some convoluted machinery to insert bubbles, but we don't even
+know how many bubbles to introduce. Ugh.
+
+[TMA](#tma) loads come through a long pipeline from DRAM that cannot easily apply backpressure.
+If someone is holding up port A and the TMA load has bank conflicts, the DRAM pipe will back up
+and we don't have caches in front of it to help with that. Then we either need a giant FIFO or
+some kind of per-bank arbitration which would quickly get out of hand.
+
+Can't we make it work with only port A? Maybe. It is not physically impossible. But Port B is
+plausible on an FPGA and saves a lot of complexity.
+
+## Barriers and the RMW engine
+
+<!-- PROMPT (from claude, 2026-11-29): BARRIERS. Checked against src/machine/barriers.cpp.
+
+     - A barrier (mbar) is 8 bytes of shared memory: a phase, the arrivals expected, the
+       arrivals still to come, and bytes still outstanding. A phase completes when the
+       arrivals have happened and the bytes are zero; then it flips to the next phase.
+     - It is the only way warps and engines tell each other anything. Warps: mbar.init,
+       mbar.arrive, mbar.arrive.expect_tx, and the probes mbar.test_wait / mbar.try_wait.
+       The TMA takes a copy's bytes off it. The tensor core arrives on it (mma.commit).
+     - One read-modify-write engine does every barrier change, one at a time: both words
+       read in one round, 2 cycles of compute (shmem.rmw_compute_cycles), one write round.
+       The atomics (atom.*.uni) use the same engine on one word.
+     - try_wait puts the warp to sleep in a wait slot (16 of them, sync.mbar_wait_slots);
+       a phase flip wakes everyone waiting on that address; after 65,536 cycles it gives up
+       with its predicate clear. A probe holds its warp until its predicate is written, so
+       the branch after it needs no stall.
+     - Why Hopper's barriers and not bar.sync: an engine can arrive on an mbar, nothing can
+       arrive on a bar.sync. (bar.sync can be built from an mbar in four lines.)
+     - The traps the audit found, which a reader should be told: a wait for parity 1 on a
+       fresh barrier succeeds at once; an arrival too many counts toward the next phase; an
+       expect_tx whose bytes do not match the tile's hangs the waiter.
+     - In PTX an arrival is a "release": it makes the thread's earlier stores visible to
+       whoever the barrier wakes. Here qtxc makes mbar.arrive wait for the warp's stores
+       (RFC20 will make mbar.arrive.expect_tx do the same).
+     Delete this prompt when the section is written. -->
+
+(to write)
+
+## TMA
+
+<!-- PROMPT (from claude, 2026-11-29): THE TMA. Checked against src/machine/tma.cpp,
+     tma_ports.cpp and src/tma_descriptor.hpp.
+
+     - It copies a tile between global and shared memory without a warp touching the data.
+       1 to 4 dimensions. A descriptor (64 bytes in shared memory, a `.param desc`, built in
+       the launch script) says what the tensor is: base, dimensions, strides, the tile's
+       size, the element size, the layout (dense or swizzle64) and whether it is transposed.
+       The instruction says which tile, which buffer, which barrier.
+     - A queue of 4 commands (tma.queue_commands); one walks at a time, oldest first, a
+       32-byte sector at a time; 16 sectors may be in flight (tma.sector_credits).
+     - A load: a request to the memory controller (the TMA and the load / store unit take
+       turns on one request channel), the sector comes back, and a "placement" writes it
+       into shared memory through write port B, already shuffled into the layout. Elements
+       outside the tensor are written as zero.
+     - A store: the source is read through shared memory's read port A into a store
+       register, goes out through the egress FIFO it shares with the warps' stores (the
+       TMA first), and on to memory.
+     - Done means: a load's bytes come off its barrier when the tile has landed in shared
+       memory. A store's when the tile has LEFT shared memory, which is before it is in
+       global memory. RFC20 gives a store a depbar for "in global memory"; NVIDIA has the
+       same two waits (cp.async.bulk.wait_group and its .read form).
+     - Its coordinates are uniform registers read over several cycles, which holds other
+       readers of the uniform file meanwhile.
+     - The launch uses it: the kernel's .param / .mbar / .data lines are copied in by the
+       TMA queue's first command while the warps already run. (In "Launch shenanigans"
+       this is called an epilogue; it happens at the start.)
+     - The bus is one bus, one direction at a time, 4 bytes a core cycle in the canonical
+       profile. Every kernel so far is limited by it.
+     Delete this prompt when the section is written. -->
+
+(to write)
+
+## Tensor core (MMA)
+
+<!-- PROMPT (from claude, 2026-11-29): THE TENSOR CORE. docs/tensor-core.md has the
+     mechanics with measured numbers; this section can be the why.
+
+     - The physical core is 4 x 4 x 8: one step is 128 multiply-adds, one step a cycle. A
+       command (m32n64k8, m64n64k8) is walked in steps: 128 and 256 of them.
+     - Operands are fp16 tiles in shared memory, read on read port B, one bank round a
+       cycle. A step that starts a new block of 4 rows of A needs two rounds: 136 cycles of
+       reading for m32n64k8's 128 steps.
+     - Results are fp32 in tensor memory, 14 cycles behind the reads.
+     - Why asynchronous: the warp issues the command and goes on; this is Blackwell's
+       tcgen05 shape (accumulators in their own memory), not Hopper's wgmma (accumulators in
+       registers). Two signals: its depbar comes down when the operands have been read (the
+       tiles may be refilled); mma.commit arrives on a barrier when the results are in.
+     - Why there is no precise wait for "operands read" (cimbo, 2026-11-29): the party
+       that cares whether a matmul is finished is typically another warp, and it gets the
+       commit's barrier. The issuing warp cares whether it can issue the next matmul, and
+       the queue gates that at issue by itself. Results trail the operand reads by only
+       14 cycles, so waiting for the commit's barrier before refilling the tiles costs
+       next to nothing; a second fence or a second depbar would be extra steps for no
+       reason. (`wait` and `halt` still cover the depbar. No shipped kernel waits on it
+       alone: fa32 uses commit barriers throughout.)
+     - The queue holds 2 commands, a commit counts as one, and it is one queue for the
+       whole machine.
+     - The swizzle64 layout is for it: the same 16-byte piece of any 4 neighbouring rows
+       lands on 16 different banks, so a step's operands are one round.
+     - The arithmetic is not IEEE: each step sums 8 exact products and the accumulator in
+       a 25-bit window below the largest exponent, cut toward zero, never rounded. Why
+       you chose that (cost? determinism?) is yours to say; docs/tensor-core.md shows what
+       it does to numbers.
+     Delete this prompt when the section is written. -->
+
+(to write)
+
+## Tensor memory (TMEM)
+
+<!-- PROMPT (from claude, 2026-11-29): TENSOR MEMORY. Checked against the profile and
+     src/machine/tensor_core.cpp.
+
+     - 8,192 fp32 words (16 banks of 512). It holds the accumulators: four m32n64 results
+       or two m64n64. It is the kernel's, like shared memory; qtxc places `.tmem` objects.
+     - Only the tensor core writes results into it. A warp reaches it with acc.ld and
+       acc.st, a row per lane: lane l gets row l. One engine each; an engine moves one
+       column of 16 words a cycle, so the .v8 forms (8 columns into 8 registers) take 8.
+     - Where a word is stored depends on the row length, so the reader must name the
+       writer's words-per-row.
+     - Why a separate memory at all: a result goes from the tensor core to a register only
+       when the kernel asks, without passing through shared memory. It is what Blackwell
+       does (tcgen05 and TMEM), and it keeps shared memory's ports for operands.
+     Delete this prompt when the section is written. -->
+
+(to write)
+
+## Load / store unit and global memory
+
+<!-- PROMPT (from claude, 2026-11-29): THE LSU AND GLOBAL MEMORY. Checked against
+     src/machine/lsu.cpp and gmem.cpp. The "Internals" list above links to #lsu and no
+     such section exists yet.
+
+     - Every warp's ldg / stg (and .v8, .uni) goes through one queue (4 entries), 2
+       commands active. A command reads its address and data registers AFTER issue through
+       whatever register-file read ports are free: that is the read depbar.
+     - No coalescer: every lane of a scalar ldg or stg is its own 32-byte sector request.
+       ldg.v8 / stg.v8 move the sector's eight words to or from eight registers, which is
+       how a kernel streams.
+     - No L1, no L2: every access goes to memory. A load takes about a hundred cycles at
+       best in the canonical profile (gmem.latency_dram_ticks 50, at half the core clock)
+       and a few hundred in a busy kernel; the bus moves 4 bytes a core cycle and every
+       kernel so far is limited by it. This is the price of "Choosing scope" above, and worth saying so.
+     - The memory controller is a placeholder that serves its queue in order. Nobody
+       decided that order should be a promise, and an HBM board would not give it
+       (independent ports, no order between them). trash/rfc20.md proposes what a kernel
+       may rely on instead: a warp sees its own stores; between warps only a barrier; with
+       the TMA an explicit wait; acknowledgements as the point of truth, in place of the
+       L2 NVIDIA has and we do not.
+     Delete this prompt when the section is written. -->
+
+(to write)
+
+<!-- PROMPT (from claude, 2026-11-29): THREE SMALLER GAPS, each wants a short section
+     where you see fit.
+
+     BRANCHES AND DIVERGENCE (under "SIMT core"). No prediction: nothing of a warp issues
+     until its branch has resolved (2 cycles when it falls through, 4 when taken). bra.uni
+     moves the whole warp. `@p bra` is a divergent branch: a stack of (mask, pc) per warp, 8
+     deep, the pre-Volta way (ssy pushes, sync pops), and one pc per warp. qtxc writes the
+     ssy / sync for four shapes, so an author types the branch as in PTX. Divergent code is
+     correct and slow on purpose; `@p` on the instructions is the fast path. Why pre-Volta
+     and not per-lane pcs is your decision from the summer.
+
+     QTX (the stub near the top). The compiler owns the stall counts and the depbars, names
+     the registers and lowers divergent branches; the scheduled assembly is a text a person
+     can read and edit ("asm is supposed to be at some point hand writable too like .s");
+     a kernel carries its profile's fingerprint so a schedule never runs under other
+     timings. No repeat construct, by decision. docs/qtx.md is the manual, and docs/isa.md
+     now exists for the ISA stub's link.
+
+     THE SANITIZER. On by default; it stops a run with PANIC, a cycle and a pc when a kernel
+     breaks a rule the machine does not check. It is thorough for registers and for the
+     launch, and a net with holes for memory handed between warps and engines (the audit in
+     trash/ordering-audit/). Worth a paragraph so nobody mistakes a passing run for a proof.
+     Delete this prompt when the sections are written. -->
+
+# ignore below this!!! old content
 
 ## Uniform register file (URF)
 
@@ -335,17 +558,6 @@ so it doesn't need a write calendar. Some bureaucratic instructions (TMA, MMA, e
 operands in several rounds and block issue for URF-reading instructions in the process.
 
 ## Shared memory (shmem)
-
-This is called "shmem" in contrast to Nvidia's "SMEM" purely to confuse programmers, but it
-serves the same purpose.
-
-The shmem is hardcoded to have 2 read and 2 write ports. This is a very FPGA minded decision
-but it makes the machine simple to model and this is probably not going to become an ASIC so I'm
-OK with it.
-
-Read port B is reserved for the tensor core while write port B is reserved for TMA loads.
-
-Port A writes and reads are arbitrated between different units. (TODO: list the units)
 
 ## RMW and barriers
 
@@ -666,3 +878,5 @@ device profile and fingerprint.
 - Per-row scale operand on mma accumulate (folds FA O-rescale). Paper kernel adjudicates.
 - Remaining writing: cvt list, sread set, numbers (SFU, acc.ld bandwidth,
   latency table, clock ratio, DRAM preset).
+
+[^1]: https://arxiv.org/abs/2503.20481

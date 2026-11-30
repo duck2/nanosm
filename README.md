@@ -2,18 +2,18 @@
 
 # nanosm
 
-A machine that attempts to capture the essence of a Blackwell-era GPU in a small core designed
-from scratch.
+A small core designed from scratch in the likeness of a Blackwell-era GPU. You can imagine it
+as a _chibi figure_ of a Blackwell/Ampere hybrid.
 
 It consists of a single SMSP (around 1/600th of an actual GPU), but it contains all the bells
-and whistles expected from a CUTLASS device such as async MMA, TMA, atomics and barriers in
-shared memory.
+and whistles to write a software pipelined tile kernel such as async MMA, TMA, atomics and barriers
+in shared memory.
 
-It can run kernels written in "QTX", a PTX clone, which is compiled down to .asm inserting stall
+Kernels are written in [QTX](#qtx-and-kernel-toy), a PTX clone, which is compiled down to .asm inserting stall
 counts and depbars and then into an executable. You can find a tiny Flash Attention 4 kernel
 in `kernels/fa32.qtx`.
 
-The repo includes the QTX compiler (qtxc), a sanitizer, a profiler and the reference implementation
+The repo includes the QTX compiler, a sanitizer, a profiler and the reference implementation
 of the machine written in C++.
 
 ## Identity
@@ -22,7 +22,7 @@ of the machine written in C++.
 makes this machine itself.
 
 The design target is to be a simple and transparent version of the modern Nvidia device, in the spirit
-of xv6 or nand2tetris. In the process I tried to stick close to the CUTLASS machine, but did not
+of xv6 or nand2tetris. In the process I tried to stick close to the CuTeDSL machine, but did not
 completely give up on the CUDA machine.
 
 This means modern ML kernels like FA4 get the best effort, ideally running close to theoretical limits.
@@ -56,7 +56,7 @@ Some GPU concepts do not apply due to scale or complexity constraints:
 
 Other differences:
 
-- No operand collection step. Instead, the RF has 3 1R 1W banks (subject to change)
+- No register reuse cache / operand collector.
 - Special function unit uses stall counts (uses depbars in Nvidia)
 - No constant memory or cmem[ur] path.
 - Kernel launch is a homebrew process (due to the lack of cmem[ur])
