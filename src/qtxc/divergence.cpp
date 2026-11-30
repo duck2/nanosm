@@ -75,17 +75,6 @@ void check_dangling_eof(const IrProgram& ir, std::size_t start) {
     }
 }
 
-// True if some instruction in [first, last] refers to the label and none outside does.
-bool label_private_to_range(const IrProgram& ir, int32_t lbl, std::size_t first, std::size_t last) {
-    bool inside = false;
-    for (std::size_t i = 0; i < ir.insts.size(); ++i) {
-        if (!has_displacement(ir.insts[i].opcode) || ir.insts[i].target_label != lbl) continue;
-        if (i >= first && i <= last) inside = true;
-        else return false;
-    }
-    return inside;
-}
-
 // ---- The tree of regions. Instruction numbers are the author's throughout. ----
 
 enum class Kind : uint8_t { kernel, if_then, if_else, loop };
@@ -303,17 +292,16 @@ struct Recognizer {
                 }
             }
         }
-        // The way out is at the bottom: into the closing jump; or to the join, by running off
-        // the last line or by a branch to a label on the join that only this arm uses.
+        // The way out is at `stop`, by running into it or by a branch to it. (A branch to the
+        // join from the arm that stops there goes to the if's closing sync: see step 3.) The
+        // first arm of an if / else stops at its closing jump, and may not go to the join itself.
         for (const auto& arm : arms) {
             for (std::size_t u = arm.first; u < arm.stop; ++u) {
-                const auto& inst = ir.insts[u];
-                const bool branches_out = is_branch(inst.opcode) && ir.target_of(inst) == arm.stop;
-                const bool may = arm.past > arm.stop || !branches_out ||
-                    label_private_to_range(ir, inst.target_label, arm.first, arm.stop - 1);
                 for (const auto t : cfg.successors[u]) {
-                    if ((t >= arm.first && t < arm.stop) || (t == arm.stop && may)) continue;
-                    refuse_shape(ir, u, "leaves more than one divergent region at once");
+                    if (t >= arm.first && t <= arm.stop) continue;
+                    if (t != arms.back().stop) refuse_shape(ir, u, "leaves more than one divergent region at once");
+                    refuse_shape(ir, u,
+                        "leaves the first arm of an if / else for the join without going through the arm's closing jump");
                 }
             }
         }

@@ -242,6 +242,9 @@ DONE:
 
 - A loop may have several ways out and a test at the bottom as well, if they all leave to
   the same place. It has one way in.
+- The arm that runs into the join (an if's arm, the second arm of an if / else) may also
+  branch to it, from its end or its middle: `bra JOIN`, or `@q bra JOIN` for some of its
+  lanes. The first arm of an if / else leaves only by its closing `bra JOIN`.
 - Anything else is refused with the line: a branch into the middle of an arm, a branch out
   of two of these at once, ways out of one loop that go to different places. The stack
   can be written by hand for such a kernel (`ssy`, `sync`: `kernels/diverge.qtx`); a

@@ -1086,6 +1086,127 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
     }
 }
 
+// A branch from an arm to the join the arm runs into anyway is the same as running into
+// it, whatever label it names: the `bra JOIN` generated code ends every arm with, a
+// per-lane branch (an if inside, ending at the same join), a loop's way out. Each with
+// lanes split, all taken and none taken.
+TEST(Divergence, branch_from_an_arm_to_its_own_join) {
+    const auto check_clean = [](const DivergentRun& run, uint32_t max_peak, const std::string& what) {
+        require_eq(run.machine->divergence_depth(0), 0u, what + ": stack depth at halt");
+        require_eq(run.machine->active_mask(0), uint64_t{0xffff}, what + ": active mask at halt");
+        require(run.peak_depth <= max_peak, what + ": peak depth " + std::to_string(run.peak_depth) +
+            " exceeded " + std::to_string(max_peak));
+    };
+    const std::string head =
+        "sread %lane, LANE_ID\n"
+        "shli  %off, %lane, 2\n";
+    const std::string tail =
+        "JOIN:\n"
+        "stg   [%off], %v\n"
+        "halt\n";
+
+    for (const uint32_t limit : {8u, 16u, 0u}) {
+        const std::string n = std::to_string(limit);
+
+        // Both arms of an if / else end in `bra JOIN`.
+        const auto both = run_divergent(head +
+            "setp.lt.u32 p0, %lane, " + n + "\n"
+            "@p0 bra THEN\n"
+            "mov   %v, 10\n"
+            "bra   JOIN\n"
+            "THEN:\n"
+            "mov   %v, 20\n"
+            "bra   JOIN\n" + tail);
+        check_clean(both, 2, "if / else, second arm ends in bra JOIN, limit " + n);
+        require_lanes(gmem_lanes(*both.machine, 0), [&](uint32_t lane) { return lane < limit ? 20u : 10u; },
+            "if / else, second arm ends in bra JOIN, limit " + n);
+
+        // The arm of a one-sided if ends in `bra JOIN`.
+        const auto one = run_divergent(head +
+            "mov   %v, 10\n"
+            "setp.lt.u32 p0, %lane, " + n + "\n"
+            "@p0 bra JOIN\n"
+            "addi  %v, %v, 5\n"
+            "bra   JOIN\n" + tail);
+        check_clean(one, 2, "if, arm ends in bra JOIN, limit " + n);
+        require_lanes(gmem_lanes(*one.machine, 0), [&](uint32_t lane) { return lane < limit ? 10u : 15u; },
+            "if, arm ends in bra JOIN, limit " + n);
+
+        // A jump to the join from the middle of the arm, over a line that then never runs.
+        const auto early = run_divergent(head +
+            "mov   %v, 10\n"
+            "setp.lt.u32 p0, %lane, " + n + "\n"
+            "@p0 bra JOIN\n"
+            "addi  %v, %v, 5\n"
+            "bra   JOIN\n"
+            "addi  %v, %v, 100\n" + tail);
+        check_clean(early, 2, "if, bra JOIN mid-arm, limit " + n);
+        require_lanes(gmem_lanes(*early.machine, 0), [&](uint32_t lane) { return lane < limit ? 10u : 15u; },
+            "if, bra JOIN mid-arm, limit " + n);
+    }
+
+    // A per-lane branch to the arm's own join: an if inside the arm that ends where the
+    // arm does. Outer taken below `a`, inner taken below `b`.
+    for (const auto& [a, b] : std::vector<std::pair<uint32_t, uint32_t>>{{4u, 8u}, {16u, 0u}, {0u, 16u}, {0u, 0u}}) {
+        const std::string what = "outer below " + std::to_string(a) + ", inner below " + std::to_string(b);
+        const std::string preds =
+            "setp.lt.u32 p0, %lane, " + std::to_string(a) + "\n"
+            "setp.lt.u32 p1, %lane, " + std::to_string(b) + "\n";
+
+        const auto in_if = run_divergent(head + preds +
+            "mov   %v, 0\n"
+            "@p0 bra JOIN\n"
+            "mov   %v, 1\n"
+            "@p1 bra JOIN\n"
+            "mov   %v, 2\n" + tail);
+        check_clean(in_if, 4, "per-lane bra JOIN in an if's arm, " + what);
+        require_lanes(gmem_lanes(*in_if.machine, 0), [&](uint32_t lane) { return lane < a ? 0u : lane < b ? 1u : 2u; },
+            "per-lane bra JOIN in an if's arm, " + what);
+
+        const auto in_else = run_divergent(head + preds +
+            "@p0 bra THEN\n"
+            "mov   %v, 1\n"
+            "bra   JOIN\n"
+            "THEN:\n"
+            "mov   %v, 2\n"
+            "@p1 bra JOIN\n"
+            "mov   %v, 3\n"
+            "bra   JOIN\n" + tail);
+        check_clean(in_else, 4, "per-lane bra JOIN in a second arm, " + what);
+        require_lanes(gmem_lanes(*in_else.machine, 0),
+            [&](uint32_t lane) { return lane >= a ? 1u : lane < b ? 2u : 3u; },
+            "per-lane bra JOIN in a second arm, " + what);
+
+        // An if / else inside the arm whose own `bra JOIN` names the outer join: both end there.
+        const auto if_else_in_if = run_divergent(head + preds +
+            "mov   %v, 0\n"
+            "@p0 bra JOIN\n"
+            "mov   %v, 1\n"
+            "@p1 bra INNER\n"
+            "bra   JOIN\n"
+            "INNER:\n"
+            "mov   %v, 2\n" + tail);
+        check_clean(if_else_in_if, 4, "if / else in an if's arm, one join, " + what);
+        require_lanes(gmem_lanes(*if_else_in_if.machine, 0),
+            [&](uint32_t lane) { return lane < a ? 0u : lane < b ? 2u : 1u; },
+            "if / else in an if's arm, one join, " + what);
+
+        // A loop in the arm, left at the top to the same join (lanes leave after lane & 3 trips).
+        const auto loop = run_divergent(head + preds +
+            "andi  %lim, %lane, 3\n"
+            "mov   %v, 0\n"
+            "@p0 bra JOIN\n"
+            "HEAD:\n"
+            "setp.ge.u32 p2, %v, %lim\n"
+            "@p2 bra JOIN\n"
+            "addi  %v, %v, 1\n"
+            "bra   HEAD\n" + tail);
+        check_clean(loop, 4, "loop in an if's arm leaving to JOIN, " + what);
+        require_lanes(gmem_lanes(*loop.machine, 0), [&](uint32_t lane) { return lane < a ? 0u : lane & 3u; },
+            "loop in an if's arm leaving to JOIN, " + what);
+    }
+}
+
 // Sixteen lanes leaving a Shape 4 loop one per trip: peak stack depth stays 2
 // (well within the canonical profile's 8-entry stack).
 TEST(Divergence, sixteen_lanes_leave_shape4_one_per_trip) {
@@ -1325,7 +1446,8 @@ TEST(Divergence, lowered_shape_refusals) {
         "JOIN: halt\n",
         {"line 5:", "bra MID"}, "jump from arm 1 into middle of arm 2");
 
-    // 2. Jump out of two regions at once (per-lane bra to outer join, unconditional bra, loop break inside if, multi-loop break, continue).
+    // 2. From the first arm of an if / else to the join, other than by the jump that closes
+    // the arm (a per-lane branch, a jump): it would pass the arm's sync by.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "setp.lt.u32 p0, %l, 8\n"
@@ -1336,19 +1458,23 @@ TEST(Divergence, lowered_shape_refusals) {
         "bra JOIN\n"
         "ELSE: mov %x, 2\n"
         "JOIN: halt\n",
-        {"line 5:", "@p1 bra JOIN", "leaves more than one divergent region"}, "per-lane bra from arm 1 to outer join");
+        {"line 5:", "@p1 bra JOIN", "leaves the first arm of an if / else for the join"},
+        "per-lane bra from the first arm to the join");
 
     expect_refusal(
         "sread %l, LANE_ID\n"
         "setp.lt.u32 p0, %l, 8\n"
-        "setp.lt.u32 p1, %l, 4\n"
-        "@p0 bra JOIN\n"
+        "@p0 bra ELSE\n"
         "mov %x, 1\n"
-        "@p1 bra JOIN\n"
-        "mov %x, 2\n"
+        "bra JOIN\n"
+        "mov %x, 3\n"
+        "bra JOIN\n"
+        "ELSE: mov %x, 2\n"
         "JOIN: halt\n",
-        {"line 6:", "@p1 bra JOIN", "leaves more than one divergent region"}, "per-lane bra from shape 1 arm to outer join");
+        {"line 5:", "bra JOIN", "leaves the first arm of an if / else for the join", "closing jump"},
+        "jump from the middle of the first arm to the join");
 
+    // 3. Jump out of two regions at once (per-lane bra out of a nested if, unconditional bra, loop break inside if, multi-loop break, continue).
     expect_refusal(
         "sread %l, LANE_ID\n"
         "setp.lt.u32 p0, %l, 12\n"
@@ -1368,10 +1494,12 @@ TEST(Divergence, lowered_shape_refusals) {
         "setp.lt.u32 p1, %l, 8\n"
         "@p0 bra OUTER\n"
         "@p1 bra INNER\n"
+        "mov %x, 1\n"
         "bra OUTER\n"
+        "mov %x, 3\n"
         "INNER: mov %x, 2\n"
         "OUTER: halt\n",
-        {"line 6:", "bra OUTER", "leaves more than one divergent region"}, "unconditional bra out of two ifs");
+        {"line 7:", "bra OUTER", "leaves more than one divergent region"}, "unconditional bra out of two ifs");
 
     expect_refusal(
         "sread %l, LANE_ID\n"
@@ -1420,7 +1548,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "DONE: halt\n",
         {"line 7:", "bra LOOP", "leaves more than one divergent region"}, "per-lane continue out of if");
 
-    // 3. Loop with two ways in (multi-entry, two outside edges into one entry, conditional jump into mid-entry).
+    // 4. Loop with two ways in (multi-entry, two outside edges into one entry, conditional jump into mid-entry).
     expect_refusal(
         "sread %l, LANE_ID\n"
         "usread %w, WARP_ID\n"
@@ -1461,7 +1589,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "DONE: halt\n",
         {"line 9:", "@p0 bra STEP", "entry cannot hold an ssy"}, "conditional jump into mid-entry loop");
 
-    // 4. Ways out of one loop leaving to different places.
+    // 5. Ways out of one loop leaving to different places.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "mov %i, 0\n"
@@ -1477,7 +1605,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "halt\n",
         {"line 8:", "@p0 bra HEAD", "different target than line 5"}, "loop exits to different places");
 
-    // 5. Backward per-lane branch not exiting a loop (two back-edges to one header).
+    // 6. Backward per-lane branch not exiting a loop (two back-edges to one header).
     expect_refusal(
         "sread %l, LANE_ID\n"
         "mov %i, 0\n"
@@ -1490,7 +1618,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "DONE: halt\n",
         {"line 6:", "@p1 bra HEAD", "not one of the four per-lane branch shapes"}, "inner back-edge to shared header");
 
-    // 6. Non-per-lane loop exit (@!PT bra HEAD falling through to DONE) cannot bypass sync.
+    // 7. Non-per-lane loop exit (@!PT bra HEAD falling through to DONE) cannot bypass sync.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "mov %i, 0\n"
