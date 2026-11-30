@@ -1473,6 +1473,7 @@ TEST(Mma, mma_three_uniform_reads) {
         umov ur3, 5
         umov ur4, 8192
         mbar.init [ur4], 1
+        fence.sh
     )";
     const std::string tail = "mma.commit [ur4]\n" + wait_on("ur4") + "halt\n";
     const auto machine_for = [&](const std::string& body) {
@@ -1481,16 +1482,16 @@ TEST(Mma, mma_three_uniform_reads) {
         return std::make_unique<nanosm::Machine>(profile, compile(setup + body + tail, profile), std::move(launch),
             nanosm::TraceOptions{.timeline = true});
     };
-    // pcs: the setup is 6 instructions, so the matmul is pc 48.
+    // pcs: the setup is 7 instructions, so the matmul is pc 56.
     auto refused = machine_for(R"(
         mma.async.init.m64n64k8 [ur2], [ur0], [ur1]
         uaddi ur5, ur3, 1
         mma.async.init.m64n64k8 [ur2], [ur0], [ur1]
     )");
     refused->run(40000);
-    const auto first = issued_at(*refused, 48).at(0);
-    require(issued_at(*refused, 56).at(0) == first + 2, "the uniform reader behind the matmul was not refused once");
-    require(issued_at(*refused, 64).at(0) == first + 3, "the second matmul did not issue the cycle after the reader");
+    const auto first = issued_at(*refused, 56).at(0);
+    require(issued_at(*refused, 64).at(0) == first + 2, "the uniform reader behind the matmul was not refused once");
+    require(issued_at(*refused, 72).at(0) == first + 3, "the second matmul did not issue the cycle after the reader");
     std::vector<uint64_t> accepts;
     for (const auto& event : refused->trace().events()) {
         if (event.category == nanosm::TraceCategory::mma && event.name.starts_with("mma.async"))
@@ -1509,8 +1510,8 @@ TEST(Mma, mma_three_uniform_reads) {
         mov r1, 7
     )");
     free_ports->run(40000);
-    const auto matmul = issued_at(*free_ports, 48).at(0);
-    require(issued_at(*free_ports, 56).at(0) == matmul + 1 && issued_at(*free_ports, 64).at(0) == matmul + 2,
+    const auto matmul = issued_at(*free_ports, 56).at(0);
+    require(issued_at(*free_ports, 64).at(0) == matmul + 1 && issued_at(*free_ports, 72).at(0) == matmul + 2,
         "the uniform write that reads nothing or the vector mov waited");
     require(free_ports->trace().summary().urf_read_ports_held == 0, "nothing was refused");
     for (uint32_t row = 0; row < 64; row += 9) {

@@ -720,8 +720,9 @@ inline nanosm::DeviceProfile fast_bus_profile(uint32_t pluck) {
 // A tensor-core run in qtx: ur0 and ur1 hold the A and B objects' shmem
 // addresses (rows a_spacing and b_spacing bytes apart), ur2 the result's tmem
 // pointer, ur4 the commit's mbar (initialised by the kernel). `commands`
-// mma.async of `shape` into the result, the first an init; mma.commit; a
-// wait for the commit (label "wait"); `tail` (an acc.ld through ur2, say);
+// mma.async of `shape` into the result, the first an init; fence.sh (the
+// mbar.init at the RAM before the commit uses it, docs/qtx.md); mma.commit;
+// a wait for the commit (label "wait"); `tail` (an acc.ld through ur2, say);
 // halt.
 struct MmaRun {
     std::string shape = "m64n64k8";
@@ -744,7 +745,7 @@ inline std::string mma_kernel(const MmaRun& run) {
         std::to_string(run.acc) + "\numov ur4, " + std::to_string(run.mbar) + "\nmbar.init [ur4], 1\n";
     text += "mma.async.init." + run.shape + operands;
     for (uint32_t command = 1; command < run.commands; ++command) text += "mma.async." + run.shape + operands;
-    return text + "mma.commit [ur4]\n" + wait_on("ur4") + run.tail + "halt\n";
+    return text + "fence.sh\nmma.commit [ur4]\n" + wait_on("ur4") + run.tail + "halt\n";
 }
 
 // ---- shared memory, the RMW engine, the LSU (shmem_test, rmw_test, lsu_test) ----

@@ -412,36 +412,88 @@ void Sanitizer::record_simt_shmem_grant(uint64_t cycle, SimtShmemHolder holder, 
     }
 }
 
-void Sanitizer::check_engine_footprint(
-    const IssueSite& site, const std::string& label, uint64_t begin, uint64_t end, bool write) const {
-    // The issuing warp's own accesses first ("missing fence.sh"), then the
-    // other warps' ("shmem race"); the first conflicting access is reported.
+Sanitizer::PendingOverlap Sanitizer::pending_overlap(
+    const SimtShmemAccess& access, uint64_t begin, uint64_t end, uint64_t cycle) {
+    PendingOverlap overlap{std::numeric_limits<uint64_t>::max(), 0, 0};
+    for (const auto& round : access.rounds) {
+        if (round.ram_cycle.has_value() && *round.ram_cycle <= cycle) continue; // reached the RAM
+        for (const auto address : round.addresses) {
+            const uint64_t a = address;
+            const uint64_t b = a + access.access_bytes;
+            if (b <= begin || a >= end) continue;
+            overlap.first = std::min(overlap.first, std::max(a, begin));
+            overlap.last = std::max(overlap.last, std::min(b, end));
+            ++overlap.accesses;
+        }
+    }
+    return overlap;
+}
+
+std::string Sanitizer::describe_simt_access(const SimtShmemAccess& access) {
+    return format_instruction(access.inst, false) + " (pc " + std::to_string(access.pc) + ", issued cycle " +
+        std::to_string(access.issue_cycle) + "), whose " +
+        (access.write ? "write has not reached the RAM" : "read has not sampled the RAM");
+}
+
+void Sanitizer::check_engine_footprint(const IssueSite& site, uint64_t issue_cycle, const std::string& label,
+    uint64_t begin, uint64_t end, bool write, const ShmemOwner& claim) const {
+    // The issuing warp's own accesses first, then the other warps' ("shmem
+    // race"); the first conflicting access is reported. The warp issues in
+    // program order, so its access recorded (at its issue + 1) after the
+    // command's issue + 1 comes after the command: it touches bytes the
+    // command owns from now on, the race an access issued after the accept
+    // meets (check_simt_shmem_access, with its text); fence.sh would not
+    // order it. One issued before the command wants fence.sh between them.
     for (const bool own : {true, false}) {
         for (const auto& access : simt_shmem_) {
             if ((access.warp == site.warp) != own) continue;
             if (!write && !access.write) continue; // read / read never conflicts
-            uint64_t first = std::numeric_limits<uint64_t>::max();
-            uint64_t last = 0;
-            for (const auto& round : access.rounds) {
-                if (round.ram_cycle.has_value() && *round.ram_cycle <= site.cycle) continue; // reached the RAM
-                for (const auto address : round.addresses) {
-                    const uint64_t a = address;
-                    const uint64_t b = a + access.access_bytes;
-                    if (b <= begin || a >= end) continue;
-                    first = std::min(first, std::max(a, begin));
-                    last = std::max(last, std::min(b, end));
-                }
+            const auto overlap = pending_overlap(access, begin, end, site.cycle);
+            if (overlap.last <= overlap.first) continue;
+            const auto bytes = half_open(overlap.first, overlap.last);
+            if (own && access.issue_cycle > issue_cycle + 1) {
+                const auto opcode = access.inst.opcode;
+                const auto words = std::to_string(overlap.accesses) + (overlap.accesses == 1 ? " word," : " words,");
+                const auto text = is_mbar_rmw(opcode) ? opcode_name(opcode) + " writes mbar"
+                    : is_mbar_predicate_writer(opcode) ? opcode_name(opcode) + " reads mbar"
+                    : is_atomic(opcode) ? opcode_name(opcode) + " writes " + words
+                    : access.write ? "sts writes " + words : "lds reads " + words;
+                throw_issue_panic(IssueSite{site.cycle, access.warp, access.pc, access.inst},
+                    shmem_race(text, overlap.first, overlap.last, claim));
             }
-            if (last <= first) continue;
-            const auto what = format_instruction(access.inst, false) + " (pc " + std::to_string(access.pc) +
-                ", issued cycle " + std::to_string(access.issue_cycle) + "), whose " +
-                (access.write ? "write has not reached the RAM" : "read has not sampled the RAM");
             if (own) {
-                throw_issue_panic(site, "missing fence.sh: " + label + " bytes " + half_open(first, last) +
-                    " overlap this warp's earlier " + what + "; issue fence.sh between them");
+                throw_issue_panic(site, "missing fence.sh: " + label + " bytes " + bytes +
+                    " overlap this warp's earlier " + describe_simt_access(access) + "; issue fence.sh between them");
             }
-            throw_issue_panic(site, "shmem race: " + label + " bytes " + half_open(first, last) + " overlap warp " +
-                std::to_string(access.warp) + "'s " + what + "; order them with an mbar");
+            throw_issue_panic(site, "shmem race: " + label + " bytes " + bytes + " overlap warp " +
+                std::to_string(access.warp) + "'s " + describe_simt_access(access) + "; order them with an mbar");
+        }
+    }
+}
+
+void Sanitizer::check_engine_barrier(
+    const IssueSite& site, uint64_t issue_cycle, const std::string& label, uint32_t mbar) const {
+    // What the engine's complete_tx or arrive will find is whatever the RAM
+    // holds when it comes, and the accept-time peek of a TMA's barrier
+    // (pending_tma_completion_mbar) sees only the writes already granted. A
+    // write that makes the barrier must be at the RAM by the accept; an
+    // arrival need not (it is one of the phase's own events). A write the
+    // warp issues after the command is not this check's.
+    const auto bytes = half_open(mbar, mbar + 8ull);
+    for (const bool own : {true, false}) {
+        for (const auto& access : simt_shmem_) {
+            if ((access.warp == site.warp) != own || !access.write) continue;
+            const auto opcode = access.inst.opcode;
+            if (is_mbar_rmw(opcode) && opcode != Opcode::mbar_init_i && opcode != Opcode::mbar_init_r) continue;
+            if (own && access.issue_cycle > issue_cycle + 1) continue; // recorded at its issue + 1
+            const auto overlap = pending_overlap(access, mbar, mbar + 8ull, site.cycle);
+            if (overlap.last <= overlap.first) continue;
+            if (own) {
+                throw_issue_panic(site, "missing fence.sh: " + label + " " + bytes + " is made by this warp's earlier " +
+                    describe_simt_access(access) + "; issue fence.sh between them");
+            }
+            throw_issue_panic(site, "shmem race: " + label + " " + bytes + " is made by warp " +
+                std::to_string(access.warp) + "'s " + describe_simt_access(access) + "; order them with an mbar");
         }
     }
 }
@@ -553,7 +605,7 @@ void Sanitizer::check_kernel_end(uint64_t cycle) const {
 }
 
 void Sanitizer::record_tma_accept(
-    const IssueSite& site, uint64_t command, uint32_t descriptor_address,
+    const IssueSite& site, uint64_t issue_cycle, uint64_t command, uint32_t descriptor_address,
     const std::array<uint8_t, tma_descriptor_bytes>& descriptor_bytes, bool load,
     uint32_t shmem_address, uint32_t completion_mbar, std::optional<uint64_t> completion_mbar_word) {
     ShmemOwner descriptor_owner;
@@ -564,12 +616,13 @@ void Sanitizer::record_tma_accept(
     descriptor_owner.warp = site.warp;
     descriptor_owner.pc = site.pc;
     descriptor_owner.issue_cycle = site.cycle;
+    descriptor_owner.completion_mbar = completion_mbar;
 
     // Nothing the engine will read may still be travelling
     // to the RAM -- first the descriptor itself (an sts that wrote it needs a
     // fence.sh), so the bytes decoded below are the ones the engine reads.
-    check_engine_footprint(site, "tma #" + std::to_string(command) + " descriptor", descriptor_owner.begin,
-        descriptor_owner.end, false);
+    check_engine_footprint(site, issue_cycle, "tma #" + std::to_string(command) + " descriptor",
+        descriptor_owner.begin, descriptor_owner.end, false, descriptor_owner);
 
     // The descriptor the engine will read later. An invalid one has no box
     // owner: the engine's own descriptor read will panic.
@@ -593,26 +646,43 @@ void Sanitizer::record_tma_accept(
     }
 
     std::optional<ShmemOwner> data_owner;
-    descriptor_owner.completion_mbar = completion_mbar;
+    const auto name = std::string(load ? "tma load #" : "tma store #") + std::to_string(command);
     if (descriptor.has_value()) {
         const auto [begin, end] = tma_shmem_span(*descriptor, shmem_address);
-        const auto label = std::string(load ? "tma load #" : "tma store #") +
-            std::to_string(command) + (load ? " destination" : " source");
+        const auto label = name + (load ? " destination" : " source");
+        ShmemOwner box = descriptor_owner;
+        box.kind = load ? ShmemOwnerKind::tma_load : ShmemOwnerKind::tma_store;
+        box.write = load;
+        box.begin = static_cast<uint32_t>(std::min<uint64_t>(begin, std::numeric_limits<uint32_t>::max()));
+        box.end = static_cast<uint32_t>(std::min<uint64_t>(end, std::numeric_limits<uint32_t>::max()));
         // The box against SIMT accesses still travelling to the RAM: a load's
         // placements write it, a store's source reads read it.
-        check_engine_footprint(site, label, begin, end, load);
-        // A load writes its box: any owner conflicts. A store reads it: only
-        // a pending writer conflicts.
-        if (const auto* owner = shmem_owner_overlapping(begin, end, !load))
-            throw_issue_panic(site, shmem_race(label, begin, end, *owner));
-        if (end <= std::numeric_limits<uint32_t>::max()) {
-            ShmemOwner owner = descriptor_owner;
-            owner.kind = load ? ShmemOwnerKind::tma_load : ShmemOwnerKind::tma_store;
-            owner.write = load;
-            owner.begin = static_cast<uint32_t>(begin);
-            owner.end = static_cast<uint32_t>(end);
-            data_owner = owner;
+        check_engine_footprint(site, issue_cycle, label, begin, end, load, box);
+        // A store reads its box: only a pending writer conflicts. A load
+        // writes it: every owner conflicts but an earlier TMA store's
+        // source, unless that store still checks its words' row spacing.
+        // The TMA walks one command at a time, oldest first (an earlier load's
+        // placements may still be on their way: a zero fill of this load
+        // could land before them, so an earlier load conflicts), and a
+        // store's walk ends at the grant of its last source read on A-read.
+        // This load's descriptor read is granted on A-read after that, and
+        // the load places nothing before its descriptor's words are back.
+        // Every shared-memory service reaches the RAM D cycles after its
+        // grant, so the store has sampled each source word before the
+        // load's first placement lands. A swizzle64 store checks the row
+        // spacing of the words it reads as it reads them
+        // (check_tma_store_source) against the shadow this accept rewrites:
+        // it keeps the conflict.
+        for (const auto& owner : shmem_owners_) {
+            if (!(begin < owner.end && owner.begin < end) || (!load && !owner.write)) continue;
+            if (load && owner.kind == ShmemOwnerKind::tma_store &&
+                std::none_of(tma_store_spacings_.begin(), tma_store_spacings_.end(),
+                    [&](const TmaStoreSpacing& store) { return store.command == owner.command; })) {
+                continue;
+            }
+            throw_issue_panic(site, shmem_race(label, begin, end, owner));
         }
+        if (end <= std::numeric_limits<uint32_t>::max()) data_owner = box;
     }
     if (const auto* owner = shmem_owner_overlapping(
             descriptor_owner.begin, descriptor_owner.end, true)) {
@@ -620,6 +690,7 @@ void Sanitizer::record_tma_accept(
             "tma #" + std::to_string(command) + " descriptor", descriptor_owner.begin,
             descriptor_owner.end, *owner));
     }
+    check_engine_barrier(site, issue_cycle, name + " barrier", completion_mbar);
     shmem_owners_.push_back(descriptor_owner);
     if (data_owner.has_value()) shmem_owners_.push_back(*data_owner);
     // Row spacing (record_mma_row_spacing). A swizzle64 tile is its span's
@@ -711,7 +782,7 @@ void Sanitizer::check_tma_store_source(
 }
 
 void Sanitizer::record_mma_accept(
-    const IssueSite& site, uint64_t command, const TmemRegion& result, uint8_t depbar,
+    const IssueSite& site, uint64_t issue_cycle, uint64_t command, const TmemRegion& result, uint8_t depbar,
     std::optional<std::pair<uint32_t, uint32_t>> a_span,
     std::optional<std::pair<uint32_t, uint32_t>> b_span) {
     for (const bool a_operand : {true, false}) {
@@ -719,11 +790,6 @@ void Sanitizer::record_mma_accept(
         if (!span.has_value()) continue; // the machine's footprint check already panicked
         const auto label = "mma.async #" + std::to_string(command) +
             (a_operand ? " A operand" : " B operand");
-        // The port-B reads against SIMT writes still
-        // travelling to the RAM (an sts into the tile needs a fence.sh).
-        check_engine_footprint(site, label, span->first, span->second, false);
-        if (const auto* owner = shmem_owner_overlapping(span->first, span->second, true))
-            throw_issue_panic(site, shmem_race(label, span->first, span->second, *owner));
         ShmemOwner owner;
         owner.kind = a_operand ? ShmemOwnerKind::mma_a : ShmemOwnerKind::mma_b;
         owner.command = command;
@@ -733,6 +799,11 @@ void Sanitizer::record_mma_accept(
         owner.pc = site.pc;
         owner.issue_cycle = site.cycle;
         owner.depbar = depbar;
+        // The port-B reads against SIMT writes still
+        // travelling to the RAM (an sts into the tile needs a fence.sh).
+        check_engine_footprint(site, issue_cycle, label, span->first, span->second, false, owner);
+        if (const auto* other = shmem_owner_overlapping(span->first, span->second, true))
+            throw_issue_panic(site, shmem_race(label, span->first, span->second, *other));
         shmem_owners_.push_back(owner);
     }
 

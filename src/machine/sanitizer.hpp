@@ -211,11 +211,20 @@ public:
     // engine-command accepts (record_tma_accept, record_mma_accept) intersect
     // their footprint with the rounds that have not reached the RAM by the
     // accept cycle (ungranted, or ram_cycle later than it): an overlap where
-    // at least one side writes PANICs -- with the issuing warp's own access
-    // "missing fence.sh", with another warp's "shmem race". Read/read overlap
+    // at least one side writes PANICs -- with an access the issuing warp
+    // issued before the command "missing fence.sh", with one it issued after
+    // the command (in the cycles between its issue and its accept) the
+    // "shmem race" an access issued after the accept gets
+    // (check_simt_shmem_access: the command's wait orders it), with another
+    // warp's "shmem race". Read/read overlap
     // never PANICs. This diagnoses the PHYSICAL hazard present at accept; it
     // does not track whether a fence.sh was issued, so an
     // unfenced command whose warp's accesses already reached the RAM passes.
+    // The same accepts (and an mma.commit's, check_engine_barrier) check the
+    // command's barrier against the SIMT writes that make one -- an
+    // mbar.init, an sts or an atomic over its bytes, not an arrival -- still
+    // travelling to the RAM: the warp's own, issued before the command,
+    // "missing fence.sh"; another warp's "shmem race".
     void record_simt_shmem_issue(const IssueSite& site, SimtShmemHolder holder, uint32_t index,
         const std::vector<std::vector<uint32_t>>& rounds, uint32_t access_bytes, bool write);
     // The next round of the oldest access in (holder, index) with rounds left
@@ -245,7 +254,8 @@ public:
 
     // Panics on a conflict, else records the descriptor (and box) owners.
     // First the missing-fence / race check: the descriptor's 64 bytes, then
-    // the box (a load's destination is written, a store's source read).
+    // the box (a load's destination is written, a store's source read), then
+    // the barrier. issue_cycle: the command's issue (site.cycle is its accept).
     // descriptor_bytes: what the engine's later A-read will see -- memory as
     // of this cycle's clock edge (anything still in flight PANICked above).
     // load / shmem_address / completion_mbar: the instruction's direction, its
@@ -254,9 +264,15 @@ public:
     // recorded for the command's complete_tx (the hardware
     // reads no mbar at TMA start; this peek is sanitizer-only metadata).
     void record_tma_accept(
-        const IssueSite& site, uint64_t command, uint32_t descriptor_address,
+        const IssueSite& site, uint64_t issue_cycle, uint64_t command, uint32_t descriptor_address,
         const std::array<uint8_t, tma_descriptor_bytes>& descriptor_bytes, bool load,
         uint32_t shmem_address, uint32_t completion_mbar, std::optional<uint64_t> completion_mbar_word);
+    // An engine command's barrier [mbar, mbar + 8) at its accept (site; issued
+    // at issue_cycle) against the SIMT writes that make a barrier and have not
+    // reached the RAM (the missing-fence / race block above). `label` names
+    // the barrier ("mma.commit #4 barrier").
+    void check_engine_barrier(
+        const IssueSite& site, uint64_t issue_cycle, const std::string& label, uint32_t mbar) const;
     // A complete_tx reaches its mbar, whose current phase is `phase`: it must
     // be the phase its sender meant -- a TMA command's accept-time peek
     // (tma_command), else the host's stated parity. A mismatch PANICs ("wrong
@@ -283,9 +299,9 @@ public:
     // Panics on a conflict (first the missing-fence / race check of both
     // operand spans, port-B reads; then its result words against every
     // transfer that owns one), else records the A/B operand owners and the
-    // result's tmem owner.
+    // result's tmem owner. issue_cycle: the command's issue.
     void record_mma_accept(
-        const IssueSite& site, uint64_t command, const TmemRegion& result, uint8_t depbar,
+        const IssueSite& site, uint64_t issue_cycle, uint64_t command, const TmemRegion& result, uint8_t depbar,
         std::optional<std::pair<uint32_t, uint32_t>> a_span,
         std::optional<std::pair<uint32_t, uint32_t>> b_span);
     // ---- row spacing: a reader states its writer's (src/layout.hpp) ----
@@ -452,9 +468,23 @@ private:
     };
 
     // The missing-fence / race check of one footprint range of an engine
-    // command accepted at site (label: e.g. "tma load #3 destination").
-    void check_engine_footprint(
-        const IssueSite& site, const std::string& label, uint64_t begin, uint64_t end, bool write) const;
+    // command accepted at site and issued at issue_cycle (label: e.g. "tma
+    // load #3 destination"); `claim` is the owner the command becomes of the
+    // range (the PANIC text for an access its warp issued after it).
+    void check_engine_footprint(const IssueSite& site, uint64_t issue_cycle, const std::string& label,
+        uint64_t begin, uint64_t end, bool write, const ShmemOwner& claim) const;
+    // The bytes of [begin, end) an access's rounds that have not reached the
+    // RAM by `cycle` touch: [first, last) (empty: last <= first), and how
+    // many lane accesses they are.
+    struct PendingOverlap {
+        uint64_t first = 0;
+        uint64_t last = 0;
+        uint32_t accesses = 0;
+    };
+    [[nodiscard]] static PendingOverlap pending_overlap(
+        const SimtShmemAccess& access, uint64_t begin, uint64_t end, uint64_t cycle);
+    // "sts [r2], r3 (pc 40, issued cycle 17), whose write has not reached the RAM"
+    [[nodiscard]] static std::string describe_simt_access(const SimtShmemAccess& access);
     [[nodiscard]] const LiveMbar* live_mbar_overlapping(uint64_t begin, uint64_t end) const;
     [[nodiscard]] std::optional<LiveMbarHit> live_mbar_hit(
         const std::vector<std::pair<uint32_t, uint32_t>>& byte_ranges) const;
@@ -562,6 +592,7 @@ public:
     NANOSM_SANITIZER_NOOP(record_mbar_init)
     NANOSM_SANITIZER_NOOP(check_live_mbar_write)
     NANOSM_SANITIZER_NOOP(record_tma_accept)
+    NANOSM_SANITIZER_NOOP(check_engine_barrier)
     NANOSM_SANITIZER_NOOP(check_complete_tx_phase)
     NANOSM_SANITIZER_NOOP(record_mbar_tx)
     NANOSM_SANITIZER_NOOP(check_kernel_end)

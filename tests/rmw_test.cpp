@@ -999,7 +999,8 @@ TEST(Rmw, every_uniform_op_under_a_partial_mask) {
         image_bytes(launch.gmem_image, 4096);
     };
     const auto tma_operands = one_tma_operands(1024);
-    const std::string mma_tail = "umov ur4, 4160\nmbar.init [ur4], 1\nmma.commit [ur4]\n" + wait_on("ur4") + "halt\n";
+    const std::string mma_tail =
+        "umov ur4, 4160\nmbar.init [ur4], 1\nfence.sh\nmma.commit [ur4]\n" + wait_on("ur4") + "halt\n";
     const std::vector<std::pair<std::string, std::string>> cases = {
         {"lds.uni", "umov ur0, 0\nlds.uni r1, [ur0]\nhalt\n"},
         {"ldg.uni", "umov ur0, 0\nldg.uni r1, [ur0]\nhalt\n"},

@@ -615,9 +615,11 @@ Machine::TmaCommand Machine::tma_command_from(const TmaReadHolding& holding, Wir
     // record_tma_accept (missing fence.sh / race) -- and the
     // phase of its completion mbar now, the accept-time peek a TMA's
     // complete_tx is checked against (the hardware reads no mbar). The
-    // engine accepts the command now, at its push.
+    // engine accepts the command now, at its push, issue_to_tma_command after
+    // its issue.
     const auto descriptor_bytes = tma_descriptor_at_accept(command.descriptor_address, w);
-    sanitizer_.record_tma_accept(where, command.id, command.descriptor_address, descriptor_bytes,
+    sanitizer_.record_tma_accept(where, cycle_ - issue_to_tma_command(tma_coordinate_count(inst.opcode), config_),
+        command.id, command.descriptor_address, descriptor_bytes,
         command.direction == TmaDirection::load, command.shmem_address, command.mbar_address,
         pending_tma_completion_mbar(command.mbar_address, w));
     trace_->tma_command_begin(cycle_, command.id, header.warp, command.descriptor_address,

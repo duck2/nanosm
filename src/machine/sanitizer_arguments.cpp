@@ -97,7 +97,10 @@ std::array<uint8_t, tma_descriptor_bytes> Machine::tma_descriptor_at_accept(uint
 // stages, oldest first, then this cycle's grants: an RMW's write among them),
 // then the RMW's computed update (its ALU stages and this cycle's update:
 // its write is granted later). None when the mbar is outside shmem (the
-// dispatch has panicked then).
+// dispatch has panicked then). A write that makes the barrier and is not
+// granted yet (an mbar.init or an sts still in its side's queue, collect or
+// serve stage, an init's RMW before its write) is a PANIC at this accept
+// (Sanitizer::check_engine_barrier); an arrival not granted yet is not seen.
 // Sanitizer-only: the hardware reads no mbar at TMA start.
 std::optional<uint64_t> Machine::pending_tma_completion_mbar(uint32_t mbar, const Wires& w) const {
     if (mbar % 8 != 0 || static_cast<uint64_t>(mbar) + 8 > shmem_bytes()) return std::nullopt;

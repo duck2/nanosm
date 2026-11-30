@@ -64,6 +64,13 @@ std::string tma_store_spacing_program(uint32_t load_at, int32_t store_y) {
         "tma.store.2d [64, ur10], [ur2], [ur4]\n" + wait_on("ur4", "STORED") + "halt\n";
 }
 
+// The number right after `key` in a PANIC text (a pc).
+uint32_t number_after(const std::string& text, const std::string& key) {
+    const auto at = text.find(key);
+    require(at != std::string::npos, "no '" + key + "' in: " + text);
+    return static_cast<uint32_t>(std::stoul(text.substr(at + key.size())));
+}
+
 } // namespace
 
 // Who owns a shared-memory range from its acceptance, and who may not touch
@@ -153,6 +160,169 @@ TEST(Sanitizer, sanitizer_tma_and_mma_accept_conflicts) {
         "mma.async.init.m64n64k8 [ur2], [ur0], [ur1]\ntma.store.1d [4096, ur8], [ur10], [ur4]\n" + wait_on("ur4") +
         "halt\n"), tma_launch());
     readers.run(20000);
+}
+
+// An engine command is accepted a few cycles after its issue (issue_to_dispatch,
+// issue_to_tma_command), and its warp issues on meanwhile. A shared-memory
+// access issued after the command, still on its way to the RAM at the accept,
+// touches bytes the command owns from then on: the PANIC names the access and
+// the command, and the wait that orders them, as for an access issued after
+// the accept (fence.sh would not order them). An access issued before the
+// command and not at the RAM yet wants fence.sh between them.
+TEST(Sanitizer, an_access_issued_after_an_engine_command) {
+    NANOSM_EXPECTS_SANITIZER_PANIC();
+    const auto& profile = canonical_profile();
+    const std::string lanes = "sread r20, LANE_ID\nshli r20, r20, 2\nmov r21, 7\n";
+    const std::string mma_operands = "umov ur0, 0\numov ur1, 1024\numov ur2, 0\n";
+    struct Later {
+        std::string what;
+        std::string kernel;
+        std::vector<std::string> needles;
+    };
+    const std::vector<Later> later{
+        {"an sts into a matmul's A operand after its mma.async",
+            lanes + mma_operands + "mma.async.init.m64n64k8 [ur2], [ur0], [ur1]\nsts [r20], r21\nhalt\n",
+            {"reason=shmem race: sts writes 16 words, bytes [0, 64) owned by mma.async #1 [queued] (warp 0 pc ",
+                "read-owner of its A operand [0, 1024) until its final operand read); wait the operand-consumed "
+                "depbar sb",
+                " of warp 0 / commit mbar first inst='sts [r20], r21"}},
+        {"an sts into a TMA store's source after it",
+            lanes + tma_operands_asm(10, 0, 4, 4160, 8) + "tma.store.1d [4096, ur8], [ur10], [ur4]\nsts [r20], r21\n" +
+                wait_on("ur4") + "halt\n",
+            {"reason=shmem race: sts writes 16 words, bytes [0, 64) owned by tma store #0 (warp 0 pc ",
+                "read-owner of its source [0, 1024) until its last source read); wait the TMA completion mbar "
+                "[4160] first inst='sts [r20], r21"}},
+        {"an sts into a TMA load's destination after it",
+            lanes + tma_operands_asm(10, 0, 4, 4160, 8) + "tma.load.1d [ur10], [4096, ur8], [ur4]\nsts [r20], r21\n" +
+                wait_on("ur4") + "halt\n",
+            {"reason=shmem race: sts writes 16 words, bytes [0, 64) owned by tma load #0 (warp 0 pc ",
+                "write-owner of its destination [0, 1024) until its last shmem write commits); wait the TMA "
+                "completion mbar [4160] first inst='sts [r20], r21"}},
+    };
+    for (const auto& row : later) {
+        const auto message = panic_of(profile, compile(row.kernel, profile), tma_launch(), row.what);
+        for (const auto& needle : row.needles) require_mentions(message, {needle}, row.what);
+        require(message.find("fence.sh") == std::string::npos, row.what + ": advises fence.sh: " + message);
+        require(number_after(message, " pc=") > number_after(message, "(warp 0 pc "),
+            row.what + ": the PANIC does not name the later instruction: " + message);
+    }
+    const auto message = panic_of(profile,
+        compile(mma_operands + lanes + "sts [r20], r21\nmma.async.init.m64n64k8 [ur2], [ur0], [ur1]\nhalt\n", profile),
+        tma_launch(), "an sts into a matmul's A operand before its mma.async, no fence.sh");
+    require_mentions(message, {"reason=missing fence.sh: mma.async #1 A operand bytes [0, 64) overlap this warp's "
+        "earlier sts [r20], r21 (pc ", ", issued cycle ", "), whose write has not reached the RAM; issue fence.sh "
+        "between them inst='mma.async.init.m64n64k8"}, "the earlier sts");
+}
+
+// Two TMA commands over one buffer, the second accepted while the first
+// still owns it. The TMA walks one command at a time, oldest first, so a
+// tma.store's source reads all sample shared memory before a later tma.load
+// over it places anything: the pair runs, and the store takes the old words.
+// A tma.load after a tma.load is no such pair: a zero fill of the later one
+// is placed at once, ahead of the earlier one's data still on its way from
+// global memory. That, a tma.store of a tma.load's destination (the store
+// reads before the load lands), and a swizzle64 store's source (it checks its
+// words' row spacing as it reads them) stay races.
+TEST(Sanitizer, tma_after_tma_over_one_buffer) {
+    const auto& profile = canonical_profile();
+    const auto launch = [] {
+        auto result = tma_launch();
+        auto& shmem = result.test_shmem.back().bytes;
+        auto& gmem = result.gmem_image.back().bytes;
+        for (uint32_t i = 0; i < 256; ++i) write_u32(gmem, 1024 + 4 * i, 7 * i + 3);
+        write_tma_descriptor(shmem, 4224, plain_tma_1d(256, 1024));
+        return result;
+    };
+    // ur4: the first command's barrier (4160), ur5 the second's (4168).
+    const auto pair = [](const std::string& first, const std::string& second) {
+        return tma_operands_asm(10, 0, 4, 4160, 8) + "umov ur5, 4168\n" + first + "\n" + second + "\n" +
+            wait_on("ur4", "FIRST") + wait_on("ur5", "SECOND") + "halt\n";
+    };
+    nanosm::Machine store_load(profile,
+        compile(pair("tma.store.1d [4096, ur8], [ur10], [ur4]", "tma.load.1d [ur10], [4224, ur8], [ur5]"), profile),
+        launch(), nanosm::TraceOptions{.timeline = true});
+    store_load.run(20000);
+    for (uint32_t i = 0; i < 256; ++i) {
+        require_eq(store_load.read_gmem_u32(4 * i), 3 * i + 1, "the store's word " + std::to_string(i));
+        require_eq(store_load.read_shmem_u32(4 * i), 7 * i + 3, "the load's word " + std::to_string(i));
+    }
+    const auto commands = events_named(store_load, "tma command");
+    const auto source_reads = events_named(store_load, "tma store read");
+    require(commands.size() == 2 && !source_reads.empty() &&
+            commands[1].start_cycle < source_reads.back().start_cycle,
+        "the load was accepted after the store's last source read; the test proves nothing");
+#if NANOSM_SANITIZER
+    struct Race {
+        std::string what;
+        std::string kernel;
+        nanosm::Launch launch;
+        std::string needle;
+    };
+    std::vector<Race> races;
+    races.push_back({"a tma.load after a tma.load",
+        pair("tma.load.1d [ur10], [4096, ur8], [ur4]", "tma.load.1d [ur10], [4224, ur8], [ur5]"), launch(),
+        "reason=shmem race: tma load #1 destination bytes [0, 1024) owned by tma load #0"});
+    races.push_back({"a tma.store after a tma.load",
+        pair("tma.load.1d [ur10], [4096, ur8], [ur4]", "tma.store.1d [4224, ur8], [ur10], [ur5]"), launch(),
+        "reason=shmem race: tma store #1 source bytes [0, 1024) owned by tma load #0"});
+    races.push_back({"a tma.load after a swizzle64 tma.store",
+        tma_operands_asm(2, 1024, 4, 136, 10, {0, 0}) + tma_operands_asm(1, 1024, 3, 128, 8, {0, 0}) +
+            "tma.store.2d [64, ur10], [ur2], [ur4]\ntma.load.2d [ur1], [0, ur8], [ur3]\n" + wait_on("ur4", "STORED") +
+            wait_on("ur3", "LOADED") + "halt\n",
+        tma_store_spacing_launch(), "reason=shmem race: tma load #1 destination bytes [1024, 1088) owned by tma store #0"});
+    for (auto& race : races) {
+        require_mentions(panic_of(profile, compile(race.kernel, profile), std::move(race.launch), race.what),
+            {race.needle}, race.what);
+    }
+#endif
+}
+
+// A barrier the warp has just made with mbar.init must be at the RAM before a
+// TMA command or an mma.commit uses it: write fence.sh between them. Without
+// it the command PANICs at its accept, whatever the barrier's bytes were
+// before (`stale`, low bit 0 or 1: the accept-time peek of a TMA's barrier
+// sees only writes already granted). An arrival still on its way at the
+// accept is no error: mbar.arrive.expect_tx right before the tma.load is.
+TEST(Sanitizer, a_barrier_made_before_an_engine_command) {
+    const auto& profile = canonical_profile();
+    const auto launch = [](uint64_t stale) {
+        auto result = tma_launch();
+        write_u64(result.test_shmem.back().bytes, 4176, stale);
+        return result;
+    };
+    const auto tma = [](bool fence) {
+        return tma_operands_asm(10, 0, 4, 4176, 8) + "mbar.init [ur4], 1\n" + (fence ? "fence.sh\n" : "") +
+            "mbar.arrive.expect_tx [ur4], 1024\ntma.load.1d [ur10], [4096, ur8], [ur4]\n" + wait_on("ur4") + "halt\n";
+    };
+    const auto commit = [](bool fence) {
+        return std::string("umov ur4, 4176\nmbar.init [ur4], 1\n") + (fence ? "fence.sh\n" : "") + "mma.commit [ur4]\n" +
+            wait_on("ur4") + "halt\n";
+    };
+    for (const uint64_t stale : {uint64_t{0}, uint64_t{1}}) {
+        const auto with = " (stale word " + std::to_string(stale) + ")";
+#if NANOSM_SANITIZER
+        require_mentions(panic_of(profile, compile(tma(false), profile), launch(stale), "tma.load" + with),
+            {"reason=missing fence.sh: tma load #0 barrier [4176, 4184) is made by this warp's earlier mbar.init "
+             "[ur4], 1 (pc ", "whose write has not reached the RAM; issue fence.sh between them inst='tma.load.1d"},
+            "tma.load" + with);
+        require_mentions(panic_of(profile, compile(commit(false), profile), launch(stale), "mma.commit" + with),
+            {"reason=missing fence.sh: mma.commit #", " barrier [4176, 4184) is made by this warp's earlier mbar.init "
+             "[ur4], 1 (pc ", "issue fence.sh between them inst='mma.commit [ur4]"}, "mma.commit" + with);
+#endif
+        nanosm::Machine loaded(profile, compile(tma(true), profile), launch(stale), nanosm::TraceOptions{.timeline = true});
+        loaded.run(20000);
+        require_lanes(shmem_lanes(loaded, 0), [](uint32_t lane) { return 5 * lane + 2; }, "the fenced load" + with);
+        // The RMWs: the init, the arrival, the load's complete_tx. The
+        // arrival's write is granted at its slice's end - 1, at or after the
+        // load's accept: it reaches the RAM after it.
+        const auto rmws = events_named(loaded, "mbar RMW");
+        const auto commands = events_named(loaded, "tma command");
+        require(rmws.size() == 3 && commands.size() == 1 &&
+                rmws[1].start_cycle + rmws[1].duration_cycles > commands[0].start_cycle,
+            "the arrival was at the RAM by the load's accept; the test proves nothing" + with);
+        nanosm::Machine committed(profile, compile(commit(true), profile), launch(stale));
+        committed.run(20000);
+    }
 }
 
 // An mbar RMW inside an owned range is an access too: a SIMT arrive whose

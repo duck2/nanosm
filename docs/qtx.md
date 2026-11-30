@@ -292,7 +292,7 @@ instruction raises and its unit lowers. A warp has six, `sb0` .. `sb5`:
 | an instruction that reads a register | a load still to write it |
 | an instruction that writes a register | a load still to write it, and a load or store still to read it |
 | `acc.ld`, `acc.st` | the warp's earlier `acc.st`; an `acc.st` also for its earlier `acc.ld` |
-| `mbar.arrive` | the warp's stores (`sts`, `stg`, `acc.st`), so that whoever the arrival wakes sees them. Not its loads; and `mbar.arrive.expect_tx` waits for nothing |
+| `mbar.arrive`, `mbar.arrive.expect_tx` | the warp's stores (`sts`, `stg`, `acc.st`), so that whoever the arrival wakes sees them. Not its loads |
 | an instruction that names a `.param`, `.mbar` or `.data` line | the launch flag that covers it, the first time |
 | `halt`, `wait`, a `sync` the kernel wrote itself | every counter raised by work this warp issued (not a launch flag it has not named, not the TMA) |
 
@@ -429,6 +429,7 @@ from NVIDIA's PTX ISA manual; where a row says "none", the machine has no such t
 | `atom.shared.add.u32` | `atom.add.uni`, `.and`, `.xor`, `.exch`: one access for the warp, at a uniform address |
 | `bar.sync` | none. Warps wait for each other with `mbar.*` |
 | `mbarrier.init`, `.arrive`, `.arrive.expect_tx`, `.try_wait.parity`, `.test_wait.parity` | `mbar.init`, `mbar.arrive`, `mbar.arrive.expect_tx`, `mbar.try_wait`, `mbar.test_wait` |
+| `fence.mbarrier_init` after `mbarrier.init` | `fence.sh` after `mbar.init`, before a TMA instruction or an `mma.commit` uses the barrier. A barrier declared with `.mbar` needs neither: the launch makes it |
 | `cp.async.bulk.tensor.Nd` (the TMA) | `tma.load.Nd`, `tma.store.Nd` |
 | `wgmma.mma_async`, `tcgen05.mma` | `mma.async.SHAPE` |
 | `wgmma.commit_group` / `wait_group`, `tcgen05.commit` | `mma.commit [barrier]`, then wait on the barrier |

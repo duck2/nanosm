@@ -612,6 +612,10 @@ void Machine::dispatch_mma(const DispatchEntry& op, Wires& w) {
         command.commit = true;
         command.warp = op.warp;
         command.mbar_address = mbar_address_operand(op);
+        // (S) its barrier against the SIMT writes that make one still on their
+        // way to the RAM (dispatched issue_to_dispatch after its issue)
+        sanitizer_.check_engine_barrier(site(op), cycle_ - issue_to_dispatch(config_),
+            "mma.commit #" + std::to_string(command.id) + " barrier", command.mbar_address);
         w.dispatch.mma = std::move(command);
         return;
     }
@@ -690,7 +694,7 @@ void Machine::dispatch_mma(const DispatchEntry& op, Wires& w) {
         sanitizer_.record_mma_row_spacing(site(op), command.id, command.init, result,
             operand_words(a, a_spacing, true), a_spacing, operand_words(b, b_spacing, false), b_spacing);
     }
-    sanitizer_.record_mma_accept(site(op), command.id, result, command.depbar,
+    sanitizer_.record_mma_accept(site(op), cycle_ - issue_to_dispatch(config_), command.id, result, command.depbar,
         mma_operand_span(a, a_spacing, true, shape), mma_operand_span(b, b_spacing, false, shape));
     trace_->mma_command(cycle_, command.id, op.warp, command.init);
     w.dispatch.mma = std::move(command);
