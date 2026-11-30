@@ -23,6 +23,11 @@ void check_rf_read_round(const Instruction& inst, const DeviceProfile& profile, 
     }
 }
 
+std::string cannot_be_masked(std::string_view name) {
+    return std::string(name) + " cannot be masked (@p): only per-lane instructions can (arithmetic, mov, sread, ur2r, "
+        "the special functions, cvt, setp, lds, sts, ldg, stg, ldg.v8, stg.v8)";
+}
+
 namespace {
 
 // An acc.ld / acc.st names the words per row of its region: a power of two,
@@ -50,9 +55,7 @@ void check_write_mask(const Instruction& inst, const DeviceProfile& profile, con
         can_be_masked(inst.opcode)) {
         return;
     }
-    throw SimError(where + ": " + opcode_name(inst.opcode, &profile.mma_shapes) +
-        " cannot be masked (@p): only per-lane instructions can (arithmetic, mov, sread, ur2r, the "
-        "special functions, cvt, setp, lds, sts, ldg, stg, ldg.v8, stg.v8)");
+    throw SimError(where + ": " + cannot_be_masked(opcode_name(inst.opcode, &profile.mma_shapes)));
 }
 
 // ldg.v8 / stg.v8 move one sector per lane, a lane's eight words: they need

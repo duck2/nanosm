@@ -59,6 +59,10 @@ struct AssemblyProgram {
     // sections the instruction's source named. The scheduler turns them into
     // waits (schedule.cpp); assembly's waits are the author's.
     std::vector<uint8_t> named_flags;
+    // qtx only, one per instruction: true for a nop written `fence.g`, which
+    // waits for the counters of the warp's sts / stg / stg.v8 and of its
+    // tma.stores; a nop written `wait` waits for every live counter.
+    std::vector<bool> global_fences;
     // After allocation (qtx), or as an assembly's `.name` lines say: each
     // name and its physical number. `notes`: one per instruction, a comment
     // the assembly carries; `warnings`: diagnostics emitted during compilation;

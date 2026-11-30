@@ -554,3 +554,83 @@ NEXT:
     check("wait\nhalt\n", nanosm::Opcode::nop);
     check("halt\n", nanosm::Opcode::halt);
 }
+
+// fence.g is a nop that waits for the store counter (sts / stg) and the
+// tma.store counter live there, and for nothing else: not a global load's
+// counter, nor its late-read counter. After it those counters are known down:
+// an arrival does not wait for the store again, nor `halt`.
+TEST(Schedule, fence_g_waits_for_the_store_counters) {
+    struct Scheduled {
+        nanosm::AssemblyProgram program;
+        const nanosm::Instruction& at(nanosm::Opcode opcode) const {
+            const auto& insts = program.instructions;
+            const auto found = std::find_if(insts.begin(), insts.end(),
+                [&](const nanosm::Instruction& inst) { return inst.opcode == opcode; });
+            require(found != insts.end(), "no " + opcode_name(opcode));
+            return *found;
+        }
+        uint8_t set(nanosm::Opcode opcode) const {
+            require(at(opcode).control.set_depbar < 6, opcode_name(opcode) + " sets no depbar");
+            return static_cast<uint8_t>(1u << at(opcode).control.set_depbar);
+        }
+        uint8_t wait(nanosm::Opcode opcode) const { return at(opcode).control.wait_mask; }
+    };
+    // `body`, then fence.g, an arrival that waits for the warp's stores, halt.
+    const auto schedule = [](const std::string& body) {
+        return Scheduled{qtx_program(R"(
+            umov ur0, 64
+            mbar.init [ur0], 1
+            umov ur4, 1024
+            umov ur3, 128
+            umov ur8, 0
+            mov r0, 0
+            mov r1, 7
+)" + body + R"(
+            fence.g
+            mbar.arrive [ur0]
+            halt
+)", canonical_profile())};
+    };
+    const auto fence_waits = [](const Scheduled& s, uint8_t want, const std::string& what) {
+        require(s.at(nanosm::Opcode::nop).text == "nop", what + ": fence.g was not emitted as a nop");
+        require_eq(s.wait(nanosm::Opcode::nop), want, what + ": fence.g's wait mask");
+        require_eq(s.at(nanosm::Opcode::nop).control.stall, uint8_t{0}, what + ": fence.g's stall");
+        require_eq(static_cast<uint8_t>(s.wait(nanosm::Opcode::mbar_arrive) & want), uint8_t{0},
+            what + ": the arrival waits again for what fence.g waited for");
+        require_eq(static_cast<uint8_t>(s.wait(nanosm::Opcode::halt) & want), uint8_t{0},
+            what + ": halt waits again for what fence.g waited for");
+    };
+    using nanosm::Opcode;
+
+    // After an stg, with a global load in flight: the store's counter, not the
+    // load's nor the late reads'; halt still waits for the load.
+    {
+        const auto s = schedule("ldg r2, [r0 + 64]\nstg [r0], r1\n");
+        require(s.set(Opcode::ldg) != s.set(Opcode::stg) && s.at(Opcode::ldg).control.read_depbar < 6,
+            "the ldg and the stg have counters of their own, and a late-read one");
+        fence_waits(s, s.set(Opcode::stg), "stg with an ldg in flight");
+        require((s.wait(Opcode::halt) & s.set(Opcode::ldg)) != 0, "halt does not wait for the ldg");
+    }
+    // After a tma.store: its counter.
+    {
+        const auto s = schedule("tma.store.1d [0, ur8], [ur4], [ur3]\n");
+        fence_waits(s, s.set(Opcode::tma_store_1d), "tma.store");
+    }
+    // After both: both.
+    {
+        const auto s = schedule("stg [r0], r1\ntma.store.1d [0, ur8], [ur4], [ur3]\n");
+        require(s.set(Opcode::stg) != s.set(Opcode::tma_store_1d), "the stg and the tma.store share a counter");
+        fence_waits(s, static_cast<uint8_t>(s.set(Opcode::stg) | s.set(Opcode::tma_store_1d)), "stg and tma.store");
+    }
+    // With no store live, on nothing: nothing in flight, or only a load.
+    fence_waits(schedule(""), 0, "nothing live");
+    {
+        const auto s = schedule("ldg r2, [r0 + 64]\n");
+        fence_waits(s, 0, "an ldg only");
+        require((s.wait(Opcode::halt) & s.set(Opcode::ldg)) != 0, "halt does not wait for the ldg");
+    }
+    // The scheduled assembly shows the nop and its wait.
+    require(nanosm::emit_asm(schedule("stg [r0], r1\n").program).find("        nop {pred=PT, stall=0, set=-, wait=sb") !=
+            std::string::npos,
+        "the scheduled asm does not show fence.g's nop");
+}

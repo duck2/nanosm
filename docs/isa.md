@@ -313,7 +313,7 @@ build/qtxas profiles/nanosm-v0.json K.asm K.hex     assembly -> hex
   instruction. qtxc writes every field; a hand-written block may leave any out (the default
   is `pred=PT, stall=0, set=-, wait=-`), and `read=` appears only when it names a depbar.
   The assembly refuses what is qtx only: `ld.param` (write the `umov` and `lds.uni` it
-  stands for) and `wait` (write `nop {wait=...}`); `not`, `fneg`, `fabs` and constants in
+  stands for), `wait` and `fence.g` (write `nop {wait=...}`); `not`, `fneg`, `fabs` and constants in
   place of registers are qtx's too.
 - **Hex**: one word a line, 16 hex digits, with the instruction decoded after a `;`. Its
   header adds `.registers`, the register count.

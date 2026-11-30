@@ -197,7 +197,8 @@ bool is_draining_sync(
     return insts[idx].opcode == Opcode::sync && (idx >= sync_targets.size() || sync_targets[idx].empty());
 }
 
-uint8_t needed_wait_mask(const Instruction& inst, const AsyncState& state, uint8_t named_flags, bool drains_sync) {
+uint8_t needed_wait_mask(
+    const Instruction& inst, const AsyncState& state, uint8_t named_flags, bool drains_sync, bool global_fence) {
     uint8_t wait = 0;
     for (const auto s : vector_sources(inst)) wait |= state.pending_register[s];
     if (const auto dst = vector_destination(inst); dst.has_value()) {
@@ -214,14 +215,20 @@ uint8_t needed_wait_mask(const Instruction& inst, const AsyncState& state, uint8
     // An arrival, with or without expect_tx, publishes the warp's earlier stores to
     // whoever the barrier wakes: it waits until they are in memory. Not for a
     // tma.store's counter: a warp that arms the barrier of its next tma.load
-    // right after a tma.store does not wait for the store to drain; `wait`
-    // before the arrival publishes the store's bytes.
+    // right after a tma.store does not wait for the store to drain; `fence.g`
+    // (or `wait`) before the arrival publishes the store's bytes.
     if (inst.opcode == Opcode::mbar_arrive || inst.opcode == Opcode::mbar_arrive_expect_tx_i ||
         inst.opcode == Opcode::mbar_arrive_expect_tx_r) {
         wait |= state.store_barriers;
         wait |= state.acc_store_barriers;
     }
-    if (inst.opcode == Opcode::halt || inst.opcode == Opcode::nop || (inst.opcode == Opcode::sync && drains_sync)) {
+    // `fence.g` is a nop that waits for the store counters (sts, stg, stg.v8)
+    // and the tma.store counter; `wait` is one that waits for every live one.
+    if (inst.opcode == Opcode::nop && global_fence) {
+        wait |= state.store_barriers;
+        wait |= state.tma_store_barriers;
+    } else if (inst.opcode == Opcode::halt || inst.opcode == Opcode::nop ||
+               (inst.opcode == Opcode::sync && drains_sync)) {
         wait |= state.live;
     }
     wait |= static_cast<uint8_t>(named_flags & state.flag_pending);
@@ -264,8 +271,8 @@ void record_async_effects(const Instruction& inst, AsyncState& state, bool drain
         state.acc_store_mask |= bit;
         for (unsigned j = 0; j < register_span(inst.opcode); ++j) state.pending_async_read_mask[inst.src1 + j] |= bit;
     } else if (is_tma_store(inst.opcode)) {
-        // Down when memory has acknowledged its last write: `wait`, `halt` and
-        // a sync the kernel wrote wait for it (they wait for `live`), nothing else.
+        // Down when memory has acknowledged its last write: `fence.g`, `wait`,
+        // `halt` and a sync the kernel wrote wait for it, nothing else.
         state.tma_store_barriers |= set_bit(inst.control.set_depbar);
     }
 }
@@ -469,7 +476,7 @@ std::vector<uint8_t> pin_depbars(
             inst.control.wait_mask = 0;
 
             const bool drains = is_draining_sync(program.instructions, program.sync_targets, index);
-            cur.release(needed_wait_mask(inst, cur, program.named_flags[index], drains));
+            cur.release(needed_wait_mask(inst, cur, program.named_flags[index], drains, program.global_fences[index]));
 
             const auto& lb = loop_bars[lid];
             if (inst.opcode == Opcode::lds || inst.opcode == Opcode::lds_uni || inst.opcode == Opcode::ldg ||
@@ -559,8 +566,8 @@ void schedule_async_waits(
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
                 const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
-                const auto w = static_cast<uint8_t>(
-                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx], drains));
+                const auto w = static_cast<uint8_t>(pinned_wait[idx] |
+                    needed_wait_mask(inst, cur, program.named_flags[idx], drains, program.global_fences[idx]));
                 wait_masks[idx] = w;
                 cur.release(w);
                 record_async_effects(inst, cur, drains);
@@ -582,8 +589,8 @@ void schedule_async_waits(
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
                 const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
-                const auto w = static_cast<uint8_t>(
-                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx], drains));
+                const auto w = static_cast<uint8_t>(pinned_wait[idx] |
+                    needed_wait_mask(inst, cur, program.named_flags[idx], drains, program.global_fences[idx]));
                 candidate[idx] = w;
                 if (w != wait_masks[idx]) shrank = true;
                 cur.release(wait_masks[idx]);
@@ -601,8 +608,8 @@ void schedule_async_waits(
             for (std::size_t idx = block.first; idx <= block.last; ++idx) {
                 const auto& inst = program.instructions[idx];
                 const bool drains = is_draining_sync(program.instructions, program.sync_targets, idx);
-                const auto need = static_cast<uint8_t>(
-                    pinned_wait[idx] | needed_wait_mask(inst, cur, program.named_flags[idx], drains));
+                const auto need = static_cast<uint8_t>(pinned_wait[idx] |
+                    needed_wait_mask(inst, cur, program.named_flags[idx], drains, program.global_fences[idx]));
                 if ((need & ~candidate[idx]) != 0) { sound = false; break; }
                 cur.release(candidate[idx]);
                 record_async_effects(inst, cur, drains);

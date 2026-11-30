@@ -174,6 +174,8 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile);
 
 void check_instruction(const Instruction& inst, const DeviceProfile& profile, const std::string& where);
 void check_rf_read_round(const Instruction& inst, const DeviceProfile& profile, const std::string& where);
+// "NAME cannot be masked (@p): ..." for an instruction that takes no write mask.
+std::string cannot_be_masked(std::string_view name);
 
 } // namespace qtxc_internal
 

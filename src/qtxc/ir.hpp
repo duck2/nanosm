@@ -62,6 +62,7 @@ struct IrInst {
     std::array<std::string, 2> imm_text{}; // written immediate(s) for asm emission (e.g. name, float, offset, mma A/B spacing)
     bool is_const_load = false;
     bool implicit_halt = false;            // true for the implicit halt appended at end of file
+    bool global_fence = false;             // a nop written fence.g: it waits for the store counters only
     std::vector<int32_t> sync_labels;      // exact label targets for compiler-placed sync; empty for manual sync
 };
 

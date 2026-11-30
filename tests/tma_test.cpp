@@ -882,11 +882,12 @@ std::vector<uint64_t> write_acks(const nanosm::Machine& machine) {
 
 // Warp 0 stores lanes 0..7's words (1000 + lane) from shmem 1024 into gmem
 // store_dst with one tma.store.1d (descriptor at 0, barrier at tma_mbar),
-// waits on its barrier, [`wait`,] loads the words back with ldg and stores
-// what it read at store_res. Warp 1 fills the egress FIFO: two ldg.v8 put 32
-// read sectors into the controller's queue, then a stg.v8 puts 16 sectors
-// behind them. `pad` dependent uaddi before the store move it against that.
-std::string egress_full_store(uint32_t pad, bool wait) {
+// waits on its barrier, [`after_barrier`: `wait` or `fence.g`,] loads the
+// words back with ldg and stores what it read at store_res. Warp 1 fills the
+// egress FIFO: two ldg.v8 put 32 read sectors into the controller's queue,
+// then a stg.v8 puts 16 sectors behind them. `pad` dependent uaddi before the
+// store move it against that.
+std::string egress_full_store(uint32_t pad, const std::string& after_barrier) {
     std::string source = R"(
         usread ur0, WARP_ID
         sread r0, LANE_ID
@@ -904,7 +905,7 @@ std::string egress_full_store(uint32_t pad, bool wait) {
         umov ur9, 0
 )";
     for (uint32_t i = 0; i < pad; ++i) source += "uaddi ur9, ur9, 1\n";
-    source += "tma.store.1d [0, ur8], [ur4], [ur3]\n" + wait_on("ur3", "STORED") + (wait ? "wait\n" : "") + R"(
+    source += "tma.store.1d [0, ur8], [ur4], [ur3]\n" + wait_on("ur3", "STORED") + after_barrier + "\n" + R"(
         addi r4, r1, 4096
         addi r5, r1, 8192
 @p2     ldg r6, [r4]
@@ -931,7 +932,7 @@ NOISE:
 }
 
 // The words egress_full_store's reader saw (7: the old bytes).
-std::vector<uint32_t> egress_full_reads(uint32_t pad, bool wait) {
+std::vector<uint32_t> egress_full_reads(uint32_t pad, const std::string& after_barrier) {
     auto launch = launch_warps(2);
     auto& shmem = image_bytes(launch.test_shmem, 8192);
     write_tma_descriptor(shmem, 0, plain_tma_1d(8, store_dst));
@@ -943,7 +944,7 @@ std::vector<uint32_t> egress_full_reads(uint32_t pad, bool wait) {
     }
     for (uint32_t i = 0; i < 2048; ++i) write_u32(gmem, 0x10000 + 4 * i, i);
     const auto& profile = canonical_profile();
-    nanosm::Machine machine(profile, compile(egress_full_store(pad, wait), profile), std::move(launch));
+    nanosm::Machine machine(profile, compile(egress_full_store(pad, after_barrier), profile), std::move(launch));
     machine.run(50000);
     for (uint32_t i = 0; i < 8; ++i) require(machine.read_gmem_u32(store_dst + 4 * i) == 1000 + i, "the store's bytes at the end");
     std::vector<uint32_t> reads;
@@ -968,26 +969,144 @@ nanosm::Launch store_launch(const nanosm::TmaDescriptor& descriptor, uint32_t wa
     return launch;
 }
 
+// egress_full_store's two warps, warp 0 with an ldg kept in flight across
+// the store: lane l loads the word at kept_src + 32 l (its own sector) before
+// the tma.store, `fence` (`fence.g` or `wait`) follows the barrier, then the
+// reader, and last the kept word is stored at store_res + 256 + 4 l.
+constexpr uint32_t kept_src = 0x3000;
+
+std::string kept_load_store(uint32_t pad, const std::string& fence) {
+    auto source = egress_full_store(pad, fence);
+    const std::string store = "tma.store.1d [0, ur8], [ur4], [ur3]\n";
+    source.replace(source.find(store), 0, "addi r34, r2, " + std::to_string(kept_src) + "\nldg r35, [r34]\n");
+    const std::string reader_end = "@p2     stg [r5], r6\n";
+    source.replace(source.find(reader_end) + reader_end.size(), 0, "stg [r5 + 256], r35\n");
+    return source;
+}
+
+struct KeptLoadRun {
+    std::vector<uint32_t> reads;    // the reader's eight words
+    std::vector<uint32_t> kept;     // the kept load's 16 words
+    uint64_t landed = 0;            // the kept load's depbar down
+    uint64_t acknowledged = 0;      // the tma.store's depbar down
+    uint64_t fence_issued = 0;      // warp 0's nop
+};
+
+KeptLoadRun run_kept_load(uint32_t pad, const std::string& fence) {
+    auto launch = launch_warps(2);
+    auto& shmem = image_bytes(launch.test_shmem, 8192);
+    write_tma_descriptor(shmem, 0, plain_tma_1d(8, store_dst));
+    write_mbar(shmem, tma_mbar, mbar_state(1, 0, 32));
+    auto& gmem = image_bytes(launch.gmem_image, 0x50000);
+    for (uint32_t i = 0; i < 8; ++i) {
+        write_u32(gmem, store_dst + 4 * i, 7);
+        write_u32(gmem, store_res + 4 * i, 0xdead);
+    }
+    for (uint32_t lane = 0; lane < 16; ++lane) write_u32(gmem, kept_src + 32 * lane, 5000 + lane);
+    for (uint32_t i = 0; i < 2048; ++i) write_u32(gmem, 0x10000 + 4 * i, i);
+    const auto& profile = canonical_profile();
+    const auto kernel = compile(kept_load_store(pad, fence), profile);
+    const auto [store_pc, store_bar] = tma_stores_of(kernel).at(0);
+    const auto load_pc = pc_of(kernel, nanosm::Opcode::ldg);
+    const auto load_bar = nanosm::decode(kernel.words.at(load_pc / 8)).control.set_depbar;
+    const auto fence_pc = pc_of(kernel, nanosm::Opcode::nop);
+    require(load_pc < store_pc && store_pc < fence_pc && load_bar < 6 && load_bar != store_bar,
+        "the kept ldg, the tma.store and warp 0's nop, in order, on counters of their own");
+    nanosm::Machine machine(profile, kernel, std::move(launch), nanosm::TraceOptions{.timeline = true});
+    std::vector<std::pair<uint64_t, uint32_t>> load_values, store_values;
+    while (!machine.done()) {
+        tick_capped(machine);
+        const auto record = [&](auto& values, uint8_t bar) {
+            const auto value = machine.depbar_value(0, bar);
+            if (values.empty() || values.back().second != value) values.emplace_back(machine.cycle(), value);
+        };
+        record(load_values, load_bar);
+        record(store_values, store_bar);
+    }
+    // The first fall to zero after the instruction's issue.
+    const auto down_after = [](const std::vector<std::pair<uint64_t, uint32_t>>& values, uint64_t issue) {
+        for (const auto& [cycle, value] : values) {
+            if (cycle > issue && value == 0) return cycle;
+        }
+        throw std::runtime_error("a depbar never came down");
+    };
+    KeptLoadRun run;
+    const auto load_issue = issued_at(machine, load_pc);
+    const auto store_issue = issued_at(machine, store_pc);
+    const auto fence_issue = issued_at(machine, fence_pc);
+    require(load_issue.size() == 1 && store_issue.size() == 1 && fence_issue.size() == 1,
+        "the kept ldg, the tma.store and the nop issue once each");
+    run.landed = down_after(load_values, load_issue[0]);
+    run.acknowledged = down_after(store_values, store_issue[0]);
+    run.fence_issued = fence_issue[0];
+    for (uint32_t i = 0; i < 8; ++i) run.reads.push_back(machine.read_gmem_u32(store_res + 4 * i));
+    for (uint32_t lane = 0; lane < 16; ++lane) run.kept.push_back(machine.read_gmem_u32(store_res + 256 + 4 * lane));
+    return run;
+}
+
 } // namespace
 
 // The audit's case: another warp has filled the egress FIFO, so the store's
 // sector waits in its store register after its barrier completed. Read back
 // after the barrier alone, the bytes can be the old ones (the barrier says
 // only that the tile has left shared memory); after the barrier and `wait`
-// they are the new ones, whatever the store's offset against the noise.
+// they are the new ones, whatever the store's offset against the noise; and
+// after the barrier and `fence.g` at every offset where the barrier alone
+// reads old bytes.
 TEST(TmaSlow, tma_store_wait_then_ldg_behind_a_full_egress) {
     uint32_t stale_without_wait = 0;
     for (uint32_t pad = 0; pad < 120; ++pad) {
-        const auto with_wait = egress_full_reads(pad, true);
+        const auto with_wait = egress_full_reads(pad, "wait");
         for (uint32_t i = 0; i < 8; ++i) {
             require(with_wait[i] == 1000 + i, "pad " + std::to_string(pad) + ", barrier and wait: word " +
                 std::to_string(i) + " read " + std::to_string(with_wait[i]));
         }
-        const auto without = egress_full_reads(pad, false);
-        if (std::any_of(without.begin(), without.end(), [](uint32_t word) { return word == 7; })) ++stale_without_wait;
+        const auto without = egress_full_reads(pad, "");
+        if (std::none_of(without.begin(), without.end(), [](uint32_t word) { return word == 7; })) continue;
+        ++stale_without_wait;
+        const auto with_fence = egress_full_reads(pad, "fence.g");
+        for (uint32_t i = 0; i < 8; ++i) {
+            require(with_fence[i] == 1000 + i, "pad " + std::to_string(pad) + ", barrier and fence.g: word " +
+                std::to_string(i) + " read " + std::to_string(with_fence[i]));
+        }
     }
     // The hazard is real here: without `wait` some offset reads old bytes.
     require(stale_without_wait > 0, "no offset read the old bytes without wait: the case no longer tests anything");
+}
+
+// The same two warps, warp 0 keeping an ldg of 16 sectors in flight across
+// its tma.store, barrier and fence. Behind the full egress, the reader after
+// `fence.g` reads the new bytes at every offset, and where the store is
+// acknowledged before the kept load lands, fence.g lets the warp go on before
+// the landing; `wait` in its place holds it until the load has landed too.
+TEST(Tma, fence_g_after_a_tma_store_does_not_wait_for_a_load) {
+    uint32_t acknowledged_first = 0;
+    for (uint32_t pad = 0; pad < 120; pad += 8) {
+        const auto at = "pad " + std::to_string(pad) + ", ";
+        const auto fence = run_kept_load(pad, "fence.g");
+        const auto wait = run_kept_load(pad, "wait");
+        for (const auto* run : {&fence, &wait}) {
+            const std::string which = run == &fence ? "fence.g" : "wait";
+            for (uint32_t i = 0; i < 8; ++i) {
+                require_eq(run->reads[i], 1000 + i, at + which + ": the reader's word " + std::to_string(i));
+            }
+            for (uint32_t lane = 0; lane < 16; ++lane) {
+                require_eq(run->kept[lane], 5000 + lane, at + which + ": the kept load's word " + std::to_string(lane));
+            }
+            require(run->fence_issued >= run->acknowledged, at + which + " issued before the store was acknowledged");
+        }
+        require(wait.fence_issued >= wait.landed, at + "wait issued before the kept load landed");
+        require(fence.landed == wait.landed && fence.acknowledged == wait.acknowledged,
+            at + "the two kernels differ before their fence");
+        if (fence.acknowledged < fence.landed) {
+            ++acknowledged_first;
+            require(fence.fence_issued < fence.landed, at + "fence.g waited for the kept load: issued at c" +
+                std::to_string(fence.fence_issued) + ", the load landed at c" + std::to_string(fence.landed) +
+                ", the store acknowledged at c" + std::to_string(fence.acknowledged));
+        }
+    }
+    require(acknowledged_first > 0, "no offset had the store acknowledged before the kept load landed: "
+        "the case no longer tests anything");
 }
 
 // A store clipped to nothing makes no write and still lowers its depbar

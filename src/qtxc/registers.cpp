@@ -779,6 +779,7 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile) 
     program.copies = ir.copies;
     program.instructions.reserve(ir.insts.size());
     program.named_flags.reserve(ir.insts.size());
+    program.global_fences.reserve(ir.insts.size());
     program.notes.reserve(ir.insts.size());
     program.sync_targets.resize(ir.insts.size());
 
@@ -826,6 +827,7 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile) 
         }
         program.instructions.push_back(std::move(inst));
         program.named_flags.push_back(src.named_flags);
+        program.global_fences.push_back(src.global_fence);
         program.notes.push_back(src.note);
     }
 

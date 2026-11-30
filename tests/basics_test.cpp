@@ -542,6 +542,20 @@ TEST(Basics, nop_in_hand_assembly) {
     expect_error([&] { (void)qtx_program("nop\nhalt\n", profile); }, {"qtx has no nop"}, "nop in qtx");
 }
 
+// fence.g's refusals: an operand and a mask, as on `wait`, the message naming
+// fence.g as written; and in hand assembly, where one writes the nop.
+TEST(Basics, fence_g_refusals) {
+    const auto& profile = canonical_profile();
+    expect_error([&] { (void)qtx_program("mov r1, 0\nfence.g r1\nhalt\n", profile); },
+        {"line 2: expected 0 operands, got 1"}, "fence.g with an operand");
+    const auto masked = error_of([&] { (void)qtx_program("setp.eq.u32 p0, r0, 0\n@p0 fence.g\nhalt\n", profile); },
+        "fence.g with a mask");
+    require_mentions(masked, {"line 2: fence.g cannot be masked (@p)"}, "fence.g with a mask");
+    require(masked.find("nop") == std::string::npos, "the refusal names qtxc's nop: " + masked);
+    expect_error([&] { (void)nanosm::assemble_asm(hand_asm(profile, "fence.g\nhalt"), profile); },
+        {"line 2: fence.g is qtx", "nop {wait="}, "fence.g in assembly");
+}
+
 TEST(Basics, mbar_try_wait_sleeps_and_engine_completion_wakes) {
     auto launch = launch_warps(1);
     image_bytes(launch.test_shmem, 128);

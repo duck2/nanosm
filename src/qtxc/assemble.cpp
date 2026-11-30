@@ -227,6 +227,8 @@ AssemblyProgram parse_asm(std::string_view written, const DeviceProfile& profile
                 ": ld.param is qtx; assembly writes the umov and the lds.uni it stands for");
         } else if (op == "wait") {
             throw SimError("line " + std::to_string(line) + ": wait is qtx; assembly writes nop {wait=sb0|...}");
+        } else if (op == "fence.g") {
+            throw SimError("line " + std::to_string(line) + ": fence.g is qtx; assembly writes nop {wait=sb0|...}");
         } else if (op == "mov") {
             expect_count(args, 2, line);
             inst.dst = static_cast<uint8_t>(binder.vreg(args[0], line));

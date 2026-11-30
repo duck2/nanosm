@@ -170,7 +170,7 @@ source (for `fma`, either multiplicand) may be a uniform register.
 | barriers | `mbar.init [u], count`; `mbar.arrive [u]`; `mbar.arrive.expect_tx [u], bytes`; `mbar.try_wait p, [u], parity`; `mbar.test_wait p, [u], parity` |
 | TMA | `tma.load.Nd [buffer], [DESC, coord0], [barrier]`; `tma.store.Nd [DESC, coord0], [buffer], [barrier]` |
 | tensor core | `mma.async.SHAPE [acc], [a, spacing], [b, spacing]`; `mma.async.init.SHAPE`; `mma.commit [barrier]`; `acc.ld`, `acc.st`, `acc.ld.v8`, `acc.st.v8` |
-| other | `ld.param.u32 d, [NAME]`, `ld.param.f32`; `wait` |
+| other | `ld.param.u32 d, [NAME]`, `ld.param.f32`; `wait`; `fence.g` |
 
 Small print that the table leaves out:
 
@@ -295,6 +295,7 @@ instruction raises and its unit lowers. A warp has six, `sb0` .. `sb5`:
 | `mbar.arrive`, `mbar.arrive.expect_tx` | the warp's stores (`sts`, `stg`, `acc.st`), so that whoever the arrival wakes sees them. Not its loads, not its `tma.store`s |
 | an instruction that names a `.param`, `.mbar` or `.data` line | the launch flag that covers it, the first time |
 | `halt`, `wait`, a `sync` the kernel wrote itself | every counter raised by work this warp issued, a `tma.store`'s included (not a launch flag it has not named) |
+| `fence.g` | the counter of the warp's `sts`, `stg` and `stg.v8`, and that of its `tma.store`s. Not its loads, not a launch flag. An `acc.st` delays it only when all six counters were in use and the `acc.st` had to share the stores' |
 
 Nothing else waits. A branch waits for its predicate only. No engine waits for the warp's
 memory writes, and the warp waits for no engine but through a `tma.store`'s counter:
@@ -353,13 +354,15 @@ by the kernel, as in PTX, and the machine checks little of it:
   memory is not settled. Safe today: a warp's `ldg` reads what that warp's earlier `stg`
   wrote; between warps, order through a barrier; and the TMA is a separate path from the
   warps' loads and stores, so a `tma.load` after an `stg` of the same bytes can read the
-  old bytes, and an `stg` still queued can land after a later `tma.store`. Write `wait`
-  after the `stg` first. Do not build on anything else.
+  old bytes, and an `stg` still queued can land after a later `tma.store`. Write `fence.g`
+  (or `wait`) after the `stg` first. Do not build on anything else.
 - **A `tma.store`'s barrier** says that the tile has left shared memory, so the buffer
   may be reused. It does not say the bytes are in global memory: after the barrier alone,
-  an `ldg` or a `tma.load` of them can read the old ones. `wait` after a `tma.store` holds
-  the warp until memory has acknowledged the store's writes. To tell another warp the
-  bytes are there, `wait`, then `mbar.arrive`.
+  an `ldg` or a `tma.load` of them can read the old ones. `fence.g` after a `tma.store`
+  holds the warp until memory has acknowledged the store's writes (and those of its
+  earlier `stg`s; its `sts`s share their counter, so it waits for them too). `wait` also
+  works, and waits for the warp's loads as well. To tell another warp the bytes are there,
+  `fence.g`, then `mbar.arrive`.
 - **Between warps**, only a barrier orders anything: an `lds`, an `acc.ld` or an
   `mma.async` in one warp does not wait for another warp's `sts`, `acc.st` or matmul.
   Matmuls from two warps into one accumulator run in the order they were issued, which a
@@ -433,6 +436,8 @@ from NVIDIA's PTX ISA manual; where a row says "none", the machine has no such t
 | `mbarrier.init`, `.arrive`, `.arrive.expect_tx`, `.try_wait.parity`, `.test_wait.parity` | `mbar.init`, `mbar.arrive`, `mbar.arrive.expect_tx`, `mbar.try_wait`, `mbar.test_wait` |
 | `fence.mbarrier_init` after `mbarrier.init` | `fence.sh` after `mbar.init`, before a TMA instruction or an `mma.commit` uses the barrier. A barrier declared with `.mbar` needs neither: the launch makes it |
 | `cp.async.bulk.tensor.Nd` (the TMA) | `tma.load.Nd`, `tma.store.Nd` |
+| `cp.async.bulk.commit_group`, `cp.async.bulk.wait_group 0` after a store (the destination is written) | `fence.g` after the `tma.store`. It also waits for the warp's `stg`s and `sts`s. There are no groups and no count |
+| `cp.async.bulk.wait_group.read` (the source has been read) | the `tma.store`'s barrier |
 | `wgmma.mma_async`, `tcgen05.mma` | `mma.async.SHAPE` |
 | `wgmma.commit_group` / `wait_group`, `tcgen05.commit` | `mma.commit [barrier]`, then wait on the barrier |
 | `tcgen05.ld`, `tcgen05.st` | `acc.ld`, `acc.st` and their `.v8` forms |

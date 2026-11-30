@@ -1,6 +1,6 @@
 // QTX frontend (src/qtxc/): parses QTX source text into IrProgram with 32-bit
 // virtual register IDs, symbolic branch targets, lowered QTX pseudo-ops
-// (ld.param, wait, not, fneg, fabs, natural constant operands), and launch-flag
+// (ld.param, wait, fence.g, not, fneg, fabs, natural constant operands), and launch-flag
 // tracking. Standard forms delegate to parse_standard_op.
 
 #include "qtxc/internal.hpp"
@@ -415,7 +415,13 @@ IrProgram parse_qtx(std::string_view written, const DeviceProfile& profile) {
                 ": qtx has no nop; wait waits for the warp's outstanding asynchronous work");
         } else if (op == "wait") {
             expect_count(args, 0, line);
+            if (ir_has_mask(inst)) throw SimError("line " + std::to_string(line) + ": " + cannot_be_masked(op));
             inst.opcode = Opcode::nop;
+        } else if (op == "fence.g") {
+            expect_count(args, 0, line);
+            if (ir_has_mask(inst)) throw SimError("line " + std::to_string(line) + ": " + cannot_be_masked(op));
+            inst.opcode = Opcode::nop;
+            inst.global_fence = true;
         } else if (op == "not") {
             expect_count(args, 2, line);
             inst.opcode = Opcode::xori;
