@@ -35,18 +35,58 @@ files is at the top of `src/machine/machine.cpp`.
                                         +== TMA ================== shared memory
 
  shared memory   port A: the warps' loads and stores, barriers and atomics, TMA store reads
-                 port B: TMA load writes, the tensor core's operand reads
+                 port B: TMA load writes; the tensor core's operand reads (a write side and
+                         a read side: the two do not compete)
 
  tensor core     operands from shared memory -> accumulators in tensor memory,
                  which the warps read and write a row per lane
 ```
 
 A warp waits in four ways: a stall count the compiler put after an instruction, a depbar
-(a per-warp counter raised by a load or a store until it completes, and by a matmul until
-it has read its operands; a per-lane load or store may also raise a second one, its read
+(a per-warp counter raised by a load, a store, an atomic or an accumulator transfer until
+it completes, by a matmul until it has read its operands, and at the start by the launch
+until the kernel's parameters have arrived; a per-lane load or store may also raise a second one, its read
 depbar, until it has read its registers), a
 barrier in shared memory (how warps wait for each other and for the engines), or a unit
 with no room.
+
+## From an instruction to the one that reads its result
+
+There is no bypass around the register file: a result is written into it and read back
+out. So an instruction that reads another's register result issues no sooner than
+
+```
+ rf.read_latency_cycles + the unit's latency + rf.write_depth_cycles + 1
+```
+
+cycles after it. In `nanosm-v0` the read takes 2 and the write 2, so the register file's
+share is 5 whatever the unit:
+
+| unit | its latency | from the profile | cycles to a dependent instruction |
+|---|---:|---|---:|
+| ALU: the integer instructions, `mov`, `sread`, `ur2r` | 1 | `core.alu_latency_cycles` | 6 |
+| FPU: the float instructions, `mul24.u32`, `cvt.pack.f16x2` | 4 | `core.fadd_latency_cycles` | 9 |
+| special-function unit: `ex2`, `rcp` | 11 | `sfu.latency_cycles` (8), plus 3 because it serves `sfu.lanes` (4) of the 16 lanes a cycle | 16 |
+
+A predicate and a uniform register do not go through the vector register file and are
+nearer:
+
+| from | to | cycles |
+|---|---|---:|
+| an integer `setp` | an instruction masked by its predicate, or a `bra` on it | 4 |
+| a `setp.f32` (the FPU's) | the same | 7 |
+| a uniform instruction (`umov`, `uadd`, `usread`, `r2ur`, ...) | an instruction that reads its uniform register | 4 |
+| a `usetp` | an instruction that uses its predicate (a `bra.uni`, most often) | 3 |
+
+qtxc writes the distance as the stall count of the first instruction (`fadd ... {stall=9}`
+followed by its reader), less whatever independent instructions the kernel puts between
+the two. Other warps issue in those cycles.
+
+Every instruction that writes a vector register on a fixed schedule is one of these three
+delays. `sread`, `mov` and `ur2r` compute nothing and go through the ALU all the same:
+issue's write calendar books a result's write port by its delay from issue (1 + read +
+latency: 4, 7 and 14 here), and each further delay would be one more thing for issue to
+check.
 
 ## Issue's loop
 

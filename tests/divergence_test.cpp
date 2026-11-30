@@ -1616,7 +1616,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "setp.lt.u32 p0, %i, %l\n"
         "@p0 bra HEAD\n"
         "DONE: halt\n",
-        {"line 6:", "@p1 bra HEAD", "not one of the four per-lane branch shapes"}, "inner back-edge to shared header");
+        {"line 6:", "@p1 bra HEAD", "not one of the four divergent branch shapes"}, "inner back-edge to shared header");
 
     // 7. Non-per-lane loop exit (@!PT bra HEAD falling through to DONE) cannot bypass sync.
     expect_refusal(
@@ -1628,7 +1628,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "addi %i, %i, 1\n"
         "@!PT bra HEAD\n"
         "DONE: halt\n",
-        {"line 7:", "@!PT bra HEAD", "not one of the four per-lane branch shapes"}, "@!PT bra loop exit to DONE");
+        {"line 7:", "@!PT bra HEAD", "not one of the four divergent branch shapes"}, "@!PT bra loop exit to DONE");
 }
 
 // A kernel with manual ssy/sync beside a plain per-lane bra is left completely

@@ -70,7 +70,7 @@ cycle (`docs/machine.md`, "Issue's loop").
 | field | canonical | what it is |
 |---|---|---|
 | `mma.shapes` | m64n64k8, m32n64k8 | the matmul shapes this device has instructions for |
-| `mma.core_m`, `core_n`, `core_k` | 4, 4, 8 | the physical core: one step of this size enters per cycle, so these set the rate |
+| `mma.core_m`, `core_n`, `core_k` | 4, 4, 8 | the physical core: a step of this size is one cycle's work, so these set the rate (in this profile a step that starts a new block of A rows takes two cycles to read its operands: [tensor-core.md](tensor-core.md), "How long a matmul takes") |
 | `mma.queue_commands` | 2 | matmul commands waiting |
 | `mma.result_latency_cycles` | 8 | from a step entering the core to its results |
 | `mma.layout` | swizzle64 | how operand tiles lie in shared memory (`dense` is an unswizzled baseline) |

@@ -16,7 +16,7 @@ A kernel is one `.qtx` file: every warp starts at its first instruction and runs
 `halt` or the end of the file. You write instructions on named registers; the compiler, qtxc, numbers the
 registers, makes each instruction wait for what it depends on, and places the memory you
 declare. Limits are the profile's; qtxc refuses what does not fit and names the line. The
-instruction set is `src/isa.hpp`.
+instruction set, word by word, is [isa.md](isa.md).
 
 ```
 ; OUT[i] = 3 * IN[i] + 1, one unsigned word per lane of every warp.
@@ -76,6 +76,9 @@ A kernel declares what a launch must give it, beside its code:
 - These lines reach shared memory by a copy that runs while the kernel has already started,
   in the order written. An instruction that names one waits for it, unless every path to it
   has named that line before (then it has landed); code that names none runs meanwhile.
+  The wait belongs to the name: an address written as a number, or computed from one line's
+  name to reach a later line, does not wait for those bytes (`wait` does not either), and
+  the sanitizer stops a run that reads them too early.
 - `ld.param.u32 %x, [COUNT]` (or `.f32`) reads a parameter into every lane. Of a `ptr` it
   reads the low word: a global address is one 32-bit register.
 - A name is its address in shared memory: `umov %m, FULL[1]`.
@@ -121,8 +124,10 @@ A kernel declares what a launch must give it, beside its code:
 ## Masks
 
 `@p0` or `@!p0` before a per-lane instruction writes only the lanes where the predicate is
-set (clear): `@p0 add %x, %x, %y`. It costs what the unmasked instruction costs. Uniform
-instructions, barriers, the TMA and the tensor core refuse a mask.
+set (clear): `@p0 add %x, %x, %y`. It costs what the unmasked instruction costs. Only the
+per-lane instructions take one: the integer, float and compare instructions, `mov`, `sread`, `ur2r`,
+`ex2`, `rcp`, and `lds sts ldg stg ldg.v8 stg.v8`. Everything else refuses a mask (uniform instructions,
+`lds.uni`, `ldg.uni`, the atomics, barriers, the TMA, the tensor core).
 
 ## Memory
 
@@ -159,7 +164,7 @@ source (for `fma`, either multiplicand) may be a uniform register.
 | compare, per lane | `setp.{eq,ne,lt,le,gt,ge}.{u32,s32} p, a, b\|imm`; `setp.{eq,ne,lt,le,gt,ge}.f32 p, a, b\|f` (on the FPU: its predicate comes later than an integer compare's). A NaN makes every float compare false except `ne`, which it makes true; -0 equals +0. |
 | uniform | `umov d, a\|imm`; `uadd usub ushl ushr uand uor uxor d, a, b\|imm`; `uaddi ushli ushri uandi uori uxori d, a, imm`; `usetp.{...}.{u32,s32} p, a, b\|imm` |
 | branch | `bra.uni L`; `@p bra.uni L` (every lane must agree); `halt` (the end of the file is one too) |
-| per-lane branch | `@p bra L`: each lane takes it or not ("Per-lane branches" below). `ssy L` and `sync`, the stack operations under it, are qtxc's to write; a kernel may write them itself instead (`kernels/diverge.qtx`). |
+| divergent branch | `@p bra L`: each lane takes it or not ("Divergent branches" below). `ssy L` and `sync`, the stack operations under it, are qtxc's to write; a kernel may write them itself instead (`kernels/diverge.qtx`). |
 | shared memory | `lds d, [a + imm]`; `sts [a + imm], s`; `lds.uni d, [u + imm]`; `atom.{add,and,xor,exch}.uni d, [u + imm], u2`; `fence.sh` |
 | global memory | `ldg d, [a + imm]`; `stg [a + imm], s` (a word per lane); `ldg.v8 d0, [a + imm]`; `stg.v8 [a + imm], s0` (a sector of eight words per lane); `ldg.uni d, [u + imm]`. The `imm` of `lds`, `sts`, `ldg`, `stg`, `ldg.v8`, `stg.v8` is signed 19-bit (-262144 .. 262143). |
 | barriers | `mbar.init [u], count`; `mbar.arrive [u]`; `mbar.arrive.expect_tx [u], bytes`; `mbar.try_wait p, [u], parity`; `mbar.test_wait p, [u], parity` |
@@ -193,7 +198,7 @@ Small print that the table leaves out:
 - In `fma d, a, b, c` either multiplicand may be uniform or a float literal; the addend
   `c` may not.
 - No uniform instruction takes `@p` (a conditional `bra.uni` is the exception: its
-  predicate is the condition). Where a per-lane branch has split the lanes and only some
+  predicate is the condition). Where a divergent branch has split the lanes and only some
   are active, uniform arithmetic (`umov`, `uadd`, `usetp`, ...) still runs: it happens once
   in every arm that issues it, and `usetp` writes its predicate in the active lanes only.
   What cannot run there is anything that acts for the whole warp or reads lane 0: `r2ur`,
@@ -212,7 +217,7 @@ Small print that the table leaves out:
   or not. (qtxc shares a register between names only when the kernel would not fit
   otherwise; with `.warps`, it tries sharing before refusing the warp count.)
 
-## Per-lane branches
+## Divergent branches
 
 `@p bra L` is a branch each lane takes or not. Write it the way the code reads; qtxc adds
 the `ssy` and `sync` that run one group of lanes, then the other, then bring them back
@@ -260,6 +265,54 @@ DONE:
   stores stay in flight through a `sync` qtxc placed, as through a branch; a `sync` the
   kernel wrote itself waits for all of the warp's.
 
+## What an instruction waits for
+
+qtxc makes every instruction wait for what it depends on, in two ways, and the scheduled
+assembly shows both in each instruction's `{...}`.
+
+A result that arrives a fixed number of cycles after its instruction (the ALU's, the
+FPU's, the special-function unit's, a uniform instruction's) is waited for with a **stall**: `stall=9` on an `fadd`
+says the warp's next instruction issues nine cycles after it, because that instruction
+reads its result. `docs/machine.md` ("From an instruction to the one that reads its result")
+has the numbers. An independent instruction written between the two uses those cycles.
+
+A result that arrives whenever it arrives is waited for with a **depbar**, a counter the
+instruction raises and its unit lowers. A warp has six, `sb0` .. `sb5`:
+
+| who raises one | until | in the assembly |
+|---|---|---|
+| a load: `lds`, `lds.uni`, `ldg`, `ldg.v8`, `ldg.uni`, an atomic, `acc.ld`, `acc.ld.v8` | its data is in the register | `set=` |
+| a store: `sts`, `stg`, `stg.v8`, `acc.st`, `acc.st.v8` | it is in memory | `set=` |
+| a per-lane load or store (`lds`, `ldg`, `ldg.v8`, `sts`, `stg`, `stg.v8`), a second one | it has read its address and data registers, which it does after it is issued | `read=` |
+| `mma.async` | the tensor core has read its operands | `set=` |
+| the launch, up to four (`core.launch_flags`) | the kernel's `.param`, `.mbar` and `.data` lines have arrived | `.flag` |
+
+| who waits (`wait=`) | for |
+|---|---|
+| an instruction that reads a register | a load still to write it |
+| an instruction that writes a register | a load still to write it, and a load or store still to read it |
+| `acc.ld`, `acc.st` | the warp's earlier `acc.st`; an `acc.st` also for its earlier `acc.ld` |
+| `mbar.arrive` | the warp's stores (`sts`, `stg`, `acc.st`), so that whoever the arrival wakes sees them. Not its loads; and `mbar.arrive.expect_tx` waits for nothing |
+| an instruction that names a `.param`, `.mbar` or `.data` line | the launch flag that covers it, the first time |
+| `halt`, `wait`, a `sync` the kernel wrote itself | every counter raised by work this warp issued (not a launch flag it has not named, not the TMA) |
+
+Nothing else waits. A branch waits for its predicate only. No engine waits for the warp's
+memory writes, and the warp waits for no engine: "Handing memory over" below.
+
+- A counter counts, so several instructions can share one, and whoever waits on it waits
+  for all of them. A warp's `sts` and `stg` share one, and its `acc.st` another when one
+  is free; the late reads share one; so do the matmuls. (An `acc.st` guards the registers
+  it stores with its own counter, not a late-read one.) A load takes the counter an earlier load of the same register has, if it can.
+- Six is not many. A kernel that loads and stores has a store counter and a late-read
+  counter in use, and a launch flag or two at its start, which leaves three or four for
+  loads in flight. When a seventh thing needs a counter, its
+  instruction waits for the oldest one first (a matmul's only if there is no other). A
+  `wait=` on a load can be that; it can also be the load's own register still awaited, or
+  a launch flag. Loading eight words with one `ldg.v8` takes one counter where eight `ldg` would
+  take eight.
+- Because counters are shared, an instruction sometimes waits for something it does not
+  depend on. The assembly shows which counter; the run's trace shows how long.
+
 ## Barriers and the engines
 
 Warps signal each other, and the TMA and the tensor core signal warps, through barriers. A
@@ -279,9 +332,48 @@ A TMA descriptor (`.param desc D`, built in the launch script with `tma_desc(...
 `src/tma_descriptor.hpp`) says what a tensor is and how big a tile is; the instruction
 says which tile, where in shared memory and which barrier to tell. `mma.commit [%m]` is
 one arrival made by the tensor core when the matmuls queued before it are done. `wait`
-holds a warp until its own loads and stores have finished; it does not wait for a TMA copy
-or a matmul's results. `kernels/pipeline_tma.qtx` and `kernels/fa32.qtx` are the patterns
-whole.
+holds a warp until everything it has in flight has come down: its loads and stores, and
+its matmuls' reading of their operands. It does not wait for a TMA copy or for a matmul's
+results; barriers say those (with one exception, below). [tensor-core.md](tensor-core.md) is the tensor core, tensor
+memory and the TMA in full, with a complete small kernel. `kernels/pipeline_tma.qtx` and
+`kernels/fa32.qtx` are the patterns whole.
+
+### Handing memory over
+
+qtxc orders registers for you. Memory that one party writes and another reads is ordered
+by the kernel, as in PTX, and the machine checks little of it:
+
+- **To an engine, in one warp.** Before a `tma.store` or an `mma.async` reads what the
+  warp stored with `sts`, write `fence.sh`: it holds the warp until its own shared-memory
+  accesses (`lds`, `sts`, atomics, `mbar.*`) have reached the RAM. It covers nothing
+  else: not global memory, not tensor memory, not another warp. The same before a TMA or
+  an `mma.commit` uses a barrier the warp has just made with `mbar.init`. Before an
+  `mma.async` adds to an accumulator the warp wrote with `acc.st`, write `wait`.
+- **Global memory.** What a kernel may rely on about the order of accesses to global
+  memory is not settled. Safe today: a warp's `ldg` reads what that warp's earlier `stg`
+  wrote; between warps, order through a barrier; and the TMA is a separate path from the
+  warps' loads and stores, so a `tma.load` after an `stg` of the same bytes can read the
+  old bytes, and an `stg` still queued can land after a later `tma.store`. Write `wait`
+  after the `stg` first. Do not build on anything else.
+- **A `tma.store`'s barrier** says that the tile has left shared memory, so the buffer
+  may be reused. It does not say the bytes are in global memory, and nothing does until
+  the kernel ends: an `ldg` or a `tma.load` of bytes a `tma.store` is writing can read
+  the old ones.
+- **Between warps**, only a barrier orders anything: an `lds`, an `acc.ld` or an
+  `mma.async` in one warp does not wait for another warp's `sts`, `acc.st` or matmul.
+  Matmuls from two warps into one accumulator run in the order they were issued, which a
+  barrier must decide.
+- **The sanitizer is a net with holes here.** It stops a run when a warp's access and an
+  engine's overlap at that cycle; a few instructions more in between and the same
+  missing fence passes. It does not look at global memory, nor at two warps' ordinary
+  loads and stores. A run that passes has not shown that the handoffs are right.
+
+A barrier has traps of its own. It starts in phase 0, so a wait for parity 1 on a fresh
+barrier succeeds at once, and so does a second wait whose parity was not flipped. An
+arrival beyond the expected count is not refused: it counts toward the next phase. A
+`try_wait` gives up after `sync.mbar_try_wait_timeout_cycles` with its predicate clear
+and the warp goes on, so always branch back on it. An `expect_tx` whose bytes are not the
+tile's leaves the phase open and the waiter waiting.
 
 ## Good to know before the first kernel
 
@@ -297,10 +389,55 @@ whole.
   issued before a `bra` or `bra.uni` stays in flight across it; the instruction that reads
   the loaded register is the one that waits. A loop can keep loads in flight round its back
   edge by loading into two registers in turn (a second load into one register waits for
-  the first to land). `halt` and `wait` wait for the warp's own loads and stores, and so
-  does a `sync` the kernel wrote itself.
+  the first to land). `halt` and `wait` wait for everything the warp has in flight, and
+  so does a `sync` the kernel wrote itself.
 - **A warp's own shared-memory accesses happen in the order written.** An `lds` after an
-  `sts` of the same warp sees the store; no `fence.sh` is needed between them.
+  `sts` of the same warp sees the store; no `fence.sh` is needed between them. The tensor
+  core is not the warp: before an `mma.async` reads a tile the warp stored, write
+  `fence.sh` (and `wait` after an `acc.st` into its accumulator). qtxc does not add them.
 - **There is no shuffle between lanes, on purpose.** Lanes combine through shared memory:
   each lane stores its value in its own word, loads another lane's (the address differs in
   one bit: `xori`), combines, and repeats for each bit of the lane number.
+
+## Coming from PTX
+
+qtx reads like PTX and is a smaller language on a smaller machine. The PTX spellings are
+from NVIDIA's PTX ISA manual; where a row says "none", the machine has no such thing.
+
+| PTX | qtx |
+|---|---|
+| `.reg .u32 %a;` declarations | none: a name exists from its first write. `.reg %a<8>` only declares eight neighbours for a `.v8` instruction |
+| a type on every instruction (`add.s32`, `mul.f32`), `;` after each | a type only where it changes the meaning (`setp.lt.u32` / `.s32` / `.f32`, `mul24.u32`, `ld.param.u32` / `.f32`); one instruction a line; `;` starts a comment |
+| `mov.u32 %a, 5;` | `mov %a, 5`; any 32-bit constant or a float literal works |
+| `add sub and or xor shl shr` | the same names; registers are 32 bits; `shr` is logical |
+| `mul.lo.s32` | `mul24.u32`: the low 24 bits of each operand, unsigned. No full multiply, no divide |
+| `add.f32 sub.f32 mul.f32 fma.rn.f32 max.f32 min.f32 neg.f32 abs.f32` | `fadd fsub fmul fma fmax fmin fneg fabs` |
+| `ex2.approx.f32`, `rcp.approx.f32` | `ex2`, `rcp`. No `sqrt`, `rsqrt`, `sin`, `cos`, `lg2`, `div` |
+| `cvt` between integers and floats | none. `cvt.pack.f16x2` packs two floats into one word of two half floats |
+| 64-bit integers, `f64` | none; an address is one 32-bit register |
+| `setp.lt.f32 %p, %a, %b;` | `setp.lt.f32 p0, %a, %b`; seven predicates, `p0` .. `p6`, or a name |
+| `@%p add ...` | `@p0 add ...`, `@!p0 add ...` |
+| `selp` | none: write the value under a mask (`@p0 mov %x, %y`) |
+| `@%p bra L;` | the same; qtxc writes the divergence stack's `ssy` / `sync` ("Divergent branches") |
+| `bra.uni L;` | the same; `@p bra.uni L` is a promise that every lane agrees, and lanes that do not are a sanitizer `PANIC` |
+| `ret;` | `halt`, or the end of the file |
+| `ld.global`, `st.global` | `ldg`, `stg`; `ldg.v8`, `stg.v8` for a sector of eight words per lane |
+| `ld.shared`, `st.shared` | `lds`, `sts` |
+| `ld.param.u64 %a, [name];` | `ld.param.u32 %a, [NAME]` or `.f32` |
+| `.shared .align 4 .b8 buf[64];` | `.shmem BUF, bytes=64` |
+| `%tid.x`, `%laneid`, `%warpid` | `sread %x, THREAD_ID` or `LANE_ID`; `usread %u, WARP_ID` or `N_WARPS` |
+| `atom.shared.add.u32` | `atom.add.uni`, `.and`, `.xor`, `.exch`: one access for the warp, at a uniform address |
+| `bar.sync` | none. Warps wait for each other with `mbar.*` |
+| `mbarrier.init`, `.arrive`, `.arrive.expect_tx`, `.try_wait.parity`, `.test_wait.parity` | `mbar.init`, `mbar.arrive`, `mbar.arrive.expect_tx`, `mbar.try_wait`, `mbar.test_wait` |
+| `cp.async.bulk.tensor.Nd` (the TMA) | `tma.load.Nd`, `tma.store.Nd` |
+| `wgmma.mma_async`, `tcgen05.mma` | `mma.async.SHAPE` |
+| `wgmma.commit_group` / `wait_group`, `tcgen05.commit` | `mma.commit [barrier]`, then wait on the barrier |
+| `tcgen05.ld`, `tcgen05.st` | `acc.ld`, `acc.st` and their `.v8` forms |
+
+Two things a PTX author will not expect. A warp-uniform value has registers and
+instructions of its own (`umov`, `uadd`, `usetp`, `bra.uni` on its predicate): addresses of
+tiles, loop counters and barrier parities live there. And the waits are in the open: what
+NVIDIA's toolchain puts into the machine code below PTX (a stall count and dependency
+barriers on each instruction, as the community's SASS disassemblers show them), qtxc
+writes into the scheduled assembly, a text you can read and edit ("What an instruction
+waits for").

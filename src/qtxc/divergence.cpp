@@ -1,6 +1,6 @@
-// Divergence lowering (src/qtxc/). An author writes per-lane branches (`@p bra L`) and no
+// Divergence lowering (src/qtxc/). An author writes divergent branches (`@p bra L`) and no
 // `ssy` / `sync`; this pass finds the four shapes such branches may make and writes the
-// stack operations (docs/qtx.md "Per-lane branches"; kernels/diverge.qtx is one by hand):
+// stack operations (docs/qtx.md "Divergent branches"; kernels/diverge.qtx is one by hand):
 //
 //   if                   @p bra JOIN / arm / JOIN:
 //                        -> ssy JOIN / @p bra S / arm / S: sync / JOIN:
@@ -184,7 +184,7 @@ struct Recognizer {
         for (const auto u : body) {
             for (const auto t : cfg.successors[u]) {
                 if (in_loop(loop, t)) continue;
-                if (!is_per_lane_bra(ir.insts[u])) refuse_shape(ir, u, "is not one of the four per-lane branch shapes");
+                if (!is_per_lane_bra(ir.insts[u])) refuse_shape(ir, u, "is not one of the four divergent branch shapes");
                 if (loops.loop_id[cfg.block_of[u]] != loop.id) {
                     refuse_shape(ir, u, "leaves more than one divergent region at once");
                 }
@@ -274,7 +274,7 @@ struct Recognizer {
         for (const auto& arm : arms) {
             for (std::size_t i = arm.first; i < arm.past; ++i) {
                 if (loop_exit[i]) refuse_shape(ir, i, "leaves more than one divergent region at once");
-                if (scope[i] != s) refuse_shape(ir, br, "is not one of the four per-lane branch shapes");
+                if (scope[i] != s) refuse_shape(ir, br, "is not one of the four divergent branch shapes");
             }
         }
         // Lanes are split everywhere in an arm.
@@ -311,7 +311,7 @@ struct Recognizer {
         Region r{.kind = Kind::if_then, .scope = s, .br = br, .end = ir.target_of(ir.insts[br]), .ssy_at = br};
         if (r.end <= br) { // backward, and not a loop's way out
             check_dangling_eof(ir, br + 1);
-            refuse_shape(ir, br, "is not one of the four per-lane branch shapes");
+            refuse_shape(ir, br, "is not one of the four divergent branch shapes");
         }
         if (!reaches(s, arm_end, r.end)) refuse_shape(ir, br, "leaves more than one divergent region at once");
 

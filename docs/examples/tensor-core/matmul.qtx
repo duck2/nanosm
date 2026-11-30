@@ -1,0 +1,104 @@
+; C = A x B: A 32 x 16 fp16, B 16 x 64 fp16, C 32 x 64 fp32, all row-major
+; in global memory. One warp. B comes in by the TMA; the warp writes A into
+; shared memory itself with sts. Two m32n64k8 matmuls: k = 0..7, then 8..15.
+
+.warps 1
+.param desc BDESC            ; B, transposed by the TMA: 64 stored rows of 16 fp16
+.param ptr  A
+.param ptr  C
+.mbar  B_LANDED, expect 1
+.mbar  DONE,     expect 1
+.shmem ABUF, rows=32, cols=16, elem=2   ; row m: A[m][0..15], 32 bytes
+.shmem BBUF, rows=64, cols=16, elem=2   ; row n: B[0..15][n], 32 bytes
+.tmem  ACC,  rows=32, cols=64
+.reg   %a<8>, %c<8>, %d<8>
+.ureg  %coord<2>
+
+; B: one TMA load, swizzle64 and transposed (the launch script's descriptor).
+        umov  %landed, B_LANDED
+        umov  %bbuf, BBUF
+        umov  %coord0, 0
+        umov  %coord1, 0
+        mbar.arrive.expect_tx [%landed], BBUF.bytes
+        tma.load.2d [%bbuf], [BDESC, %coord0], [%landed]
+
+; A: lane l loads rows l and l + 16 (32 bytes each: one ldg.v8).
+        sread %lane, LANE_ID
+        shli  %row, %lane, 5             ; 32 bytes a row
+        ld.param.u32 %src, [A]
+        add   %src, %src, %row
+        ldg.v8 %a0, [%src]
+
+; Where row l lands: swizzle64 with 32-byte rows. The unshuffled address is
+; ABUF + 32 l; its row number R is that address / 32. Word j of the row goes
+; to the unshuffled address XOR ((R >> 1) & 1) << 4 XOR ((R >> 2) & 3) << 2
+; XOR 4 j. Row l + 16 has the same constant, 512 bytes on.
+        addi  %dst, %row, ABUF           ; unshuffled address of row l
+        shri  %r, %dst, 5                ; R
+        andi  %slot, %r, 2               ; (R >> 1) & 1, at bit 1
+        shli  %slot, %slot, 3            ;   ... moved to bit 4
+        andi  %word, %r, 12              ; (R >> 2) & 3, at bits 2-3 already
+        or    %flip, %slot, %word
+        xor   %w0, %dst, %flip
+        xori  %w1, %w0, 4
+        xori  %w2, %w0, 8
+        xori  %w3, %w0, 12
+        xori  %w4, %w0, 16
+        xori  %w5, %w0, 20
+        xori  %w6, %w0, 24
+        xori  %w7, %w0, 28
+        sts   [%w0], %a0
+        sts   [%w1], %a1
+        sts   [%w2], %a2
+        sts   [%w3], %a3
+        sts   [%w4], %a4
+        sts   [%w5], %a5
+        sts   [%w6], %a6
+        sts   [%w7], %a7
+        ldg.v8 %a0, [%src + 512]         ; row l + 16
+        sts   [%w0 + 512], %a0
+        sts   [%w1 + 512], %a1
+        sts   [%w2 + 512], %a2
+        sts   [%w3 + 512], %a3
+        sts   [%w4 + 512], %a4
+        sts   [%w5 + 512], %a5
+        sts   [%w6 + 512], %a6
+        sts   [%w7 + 512], %a7
+        fence.sh                         ; the stores reach shared memory first
+
+B_WAIT: mbar.try_wait p1, [%landed], 0
+@!p1    bra.uni B_WAIT
+
+; ACC = A[:, 0..7] B[0..7, :], then ACC += A[:, 8..15] B[8..15, :]. The
+; second pair of operands starts at the second 16-byte piece of row 0.
+        umov  %acc, ACC
+        umov  %ap, ABUF
+        umov  %bp, BBUF
+        umov  %done, DONE
+        mma.async.init.m32n64k8 [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi %ap, %ap, 16
+        uaddi %bp, %bp, 16
+        mma.async.m32n64k8 [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        mma.commit [%done]
+DONE_WAIT:
+        mbar.try_wait p1, [%done], 0
+@!p1    bra.uni DONE_WAIT
+
+; Out: lane l takes row l (from %top) and row l + 16 (from %bottom), eight
+; columns per acc.ld.v8, and writes them as one sector each.
+        ld.param.u32 %out, [C]
+        shli  %orow, %lane, 8            ; 256 bytes a row of C
+        add   %out, %out, %orow
+        umov  %top, ACC
+        uaddi %bottom, %top, 16 * ACC.row_words
+        uaddi %end, %top, ACC.row_words
+OUT:    acc.ld.v8 %c0, [%top, ACC.row_words]
+        acc.ld.v8 %d0, [%bottom, ACC.row_words]
+        uaddi %top, %top, 8
+        uaddi %bottom, %bottom, 8
+        usetp.lt.u32 p2, %top, %end
+        stg.v8 [%out], %c0
+        stg.v8 [%out + 16 * 256], %d0
+        addi  %out, %out, 32
+@p2     bra.uni OUT
+        halt
