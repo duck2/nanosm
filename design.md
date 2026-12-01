@@ -168,7 +168,6 @@ There are 6 depbars available for each warp. Depbars are fired by:
 
 * a load (lds/ldg) when its data lands in RF
 * a store (sts/stg) when its data is committed
-* an MMA instruction when all its operands are read from shmem
 * launch (see [Launch shenanigans](#launch-shenanigans))
 
 lds/ldg/sts/stg also fire a "read depbar" when they complete reading their operands.
@@ -210,37 +209,29 @@ See [RF](#rf) for more details.
 
 ### Variable-latency instruction queues
 
-<!-- PROMPT (from claude, at cimbo's request, 2026-11-29): VARIABLE-LATENCY INSTRUCTION QUEUES.
-     The facts the section hangs on, all checked against the code today:
+Variable-latency instructions go into their respective queue when issued. They are blocked from
+being issued if the target queue is full.
 
-     - Why they exist. A memory instruction cannot know at issue whether its unit can take it
-       this cycle without asking the unit, and that question was the slow part of issue's
-       loop. So issue only asks "is there a credit": a counter per queue, up at issue, down
-       when the unit frees the entry. The instruction always leaves issue and waits in the
-       queue. (This replaced the "slots" the old text described.)
-     - There are three queues: shared memory's read side (lds, lds.uni, barrier probes),
-       shared memory's write side (sts, barrier changes, atomics), and the load / store
-       unit's (ldg, stg and their .v8 forms). Four entries each in the canonical profile.
-     - The engines are not queues of this kind. A tma.*, an mma.async, an mma.commit, an
-       acc.ld or acc.st goes down a dispatch pipeline of fixed depth to its unit, which has
-       its own queue (TMA 4 commands, tensor core 2) or is a single engine (acc.ld, acc.st).
-       They take a credit all the same: seven credit counters in all.
-     - A queued instruction reads its vector registers IN the queue, a cycle or more after
-       issue, through whatever register-file read ports that cycle's issued instruction
-       leaves free. That is why per-lane loads and stores have a second depbar, the read
-       depbar: a later writer of the address or data register must wait until it is read.
-     - Order. Each queue keeps a warp's instructions in order. Between shared memory's two
-       sides, issue holds a warp's load until its earlier stores have been served, and the
-       reverse. Between warps nothing is promised.
-     - Leaving. The head of a queue goes into its unit: shared memory's collect stage, the
-       load / store unit's command slots (2 active commands).
-     - Your open ideas, both yours: one general queue instead of three (your fallback if
-       issue's loop will not fit), and with several SMSPs a queue per SMSP, arbitrated at
-       the exit, so that each issue loop stays local.
-     Material: docs/machine.md, src/machine/dispatch.cpp (its opening comment),
-     src/machine/issue.cpp (admission). Delete this prompt when the section is written. -->
+Right now there are separate queues for:
 
-(to write)
+* Shmem port A reads (see: [Port A arbitration](#port-a-arbitration))
+* Shmem port A writes
+* Global memory reads/writes
+
+The following aren't implemented as queues, but they still have credit counters to signal
+availability for the issue unit:
+
+* TMA commands
+* MMA commands
+* TMEM <-> RF commands (acc.ld, acc.st)
+
+(One TODO is to have a common queue that can dispatch to those to make the issue path easier
+to handle.)
+
+Currently shmem ordering is handled here as well. Warps need to see their shmem writes in program
+order so the issue unit will hold a warp's load until its earlier stores have been served.
+
+<!-- todo: RF reads when leaving the queue -->
 
 ### Issue timing and the wakeup-select loop
 
@@ -252,9 +243,9 @@ We want to be able to issue one ix every cycle from a single warp. However, one 
 changes the "ready" flag for every other warp because it just took up some resources. So there
 is a long logic path between the current and the next state of the "ready" flags. We face a tradeoff:
 
-a) Give up on issuing 1 ix/cycle from a single ready warp. Nvidia devices can do this, so giving up will
+* a) Give up on issuing 1 ix/cycle from a single ready warp. Nvidia devices can do this, so giving up will
 reduce likeness and impose the wrong optimization challenge on users.
-b) Risk a timing path that may be hard to implement on real hardware. A feedback path is one of
+* b) Risk a timing path that may be hard to implement on real hardware. A feedback path is one of
 the most brutal things in HW design, because the usual techniques to optimize timing don't apply.
 
 We take b) there and do our best to optimize the path. The rationale is this:
@@ -379,34 +370,107 @@ some kind of per-bank arbitration which would quickly get out of hand.
 Can't we make it work with only port A? Maybe. It is not physically impossible. But Port B is
 plausible on an FPGA and saves a lot of complexity.
 
-## Barriers and the RMW engine
+## Atomics and barriers (RMW)
 
-<!-- PROMPT (from claude, 2026-11-29): BARRIERS. Checked against src/machine/barriers.cpp.
+If we are going to run software pipelined kernels we need a way to communicate between warps and
+all the different engines. That is handled by barriers and atomic ops.
 
-     - A barrier (mbar) is 8 bytes of shared memory: a phase, the arrivals expected, the
-       arrivals still to come, and bytes still outstanding. A phase completes when the
-       arrivals have happened and the bytes are zero; then it flips to the next phase.
-     - It is the only way warps and engines tell each other anything. Warps: mbar.init,
-       mbar.arrive, mbar.arrive.expect_tx, and the probes mbar.test_wait / mbar.try_wait.
-       The TMA takes a copy's bytes off it. The tensor core arrives on it (mma.commit).
-     - One read-modify-write engine does every barrier change, one at a time: both words
-       read in one round, 2 cycles of compute (shmem.rmw_compute_cycles), one write round.
-       The atomics (atom.*.uni) use the same engine on one word.
-     - try_wait puts the warp to sleep in a wait slot (16 of them, sync.mbar_wait_slots);
-       a phase flip wakes everyone waiting on that address; after 65,536 cycles it gives up
-       with its predicate clear. A probe holds its warp until its predicate is written, so
-       the branch after it needs no stall.
-     - Why Hopper's barriers and not bar.sync: an engine can arrive on an mbar, nothing can
-       arrive on a bar.sync. (bar.sync can be built from an mbar in four lines.)
-     - The traps the audit found, which a reader should be told: a wait for parity 1 on a
-       fresh barrier succeeds at once; an arrival too many counts toward the next phase; an
-       expect_tx whose bytes do not match the tile's hangs the waiter.
-     - In PTX an arrival is a "release": it makes the thread's earlier stores visible to
-       whoever the barrier wakes. Here qtxc makes mbar.arrive wait for the warp's stores
-       (RFC20 will make mbar.arrive.expect_tx do the same).
-     Delete this prompt when the section is written. -->
+Both are handled by a "read-modify-write" (RMW) engine implementing [operations](https://en.wikipedia.org/wiki/Read%E2%80%93modify%E2%80%93write) everyone has seen
+in their microarchitecture class. We have one engine for the entire device. Therefore, both
+atomic ops and barrier ops are warp-uniform, i.e. all of your lanes need to be active to issue
+them. That's different from Nvidia but it didn't seem to break anything.
 
-(to write)
+Atomic ops consist of `atom.{add,and,xor,exch}.uni`. Each does what you expect from it. The RMW
+pauses all shmem stores while its operation is underway.
+
+Our atomics only exist in shmem because there isn't anyone in the outside world to sync with using
+gmem atomics.
+
+### The barrier (mbar)
+
+A barrier (mbarrier in Nvidia, mbar here because reasons) is an 8-byte value sitting in shared
+memory. It looks like:
+
+```
+[phase] [valid] [expected arrivals] [remaining arrivals] [tx_bytes]
+0       1       2                   17                   32       64
+```
+
+This implements something like Java's [phasers](https://docs.oracle.com/javase/8/docs/api/java/util/concurrent/Phaser.html),
+but it also has tx_bytes for TMA to use it. I searched for it but couldn't find a widely used
+CS term for this kind of reusable barrier with numbered phases and an option to arrive without
+waiting. Nvidia added it starting with Ampere. Maybe some principal engineer at Nvidia really
+liked phasers. Who knows.
+
+The mbar is typically used like this: you set your expected arrivals once at the start, then
+you wait on a certain phase with `try_wait` (called "parity"). If current phase != parity it
+skips the wait. If `phase = 0`, `mbar.try_wait 1` will fall through and vice versa.
+
+If we decide to wait, the warp goes into a wait slot with the mbar address and starts sleeping.
+(shmem addresses are small so it's ok to have a bunch of comparators for this)
+
+Note that we added an actual hardware sleep here. It's not a spin lock! Well, there is a timeout for
+`try_wait` but it's 64K cycles in the canonical profile so it never times out in practice (matches
+Nvidia).
+
+Other warps can arrive at the barrier. When remaining arrivals = 0 and tx_bytes = 0, the RMW "flips"
+the barrier: it resets remaining arrivals from expected arrivals, flips the phase bit and wakes
+up any sleeping warps in the wait slots with matching mbar address.
+
+### Mbar gotchas
+
+One common question is why one would wait on a certain phase instead of just waiting in general.
+That is to cover the case where you start `try_wait` *after* the barrier has flipped. Since there
+is a phase bit you would see that it already flipped and you don't need to actually wait.
+
+Now you could ask: what if it flipped twice before I started waiting? That's called the
+[ABA problem](https://en.wikipedia.org/wiki/ABA_problem). Unfortunately the hardware don't handle that.
+Neither does Nvidia. The usual defense in software is having a two barrier handshake.
+It's a bit tricky. To cite `fa32.qtx`:
+
+```
+// softmax warp
+mbar.try_wait p1, [%s_ready], %block  // wait for S ready from tensor core
+// [...] compute P
+mbar.arrive [%p_ready] // flip "P ready"
+
+// matmul warp
+mbar.try_wait p1, [%p0_ready], %prev_parity  // wait for P ready from softmax warp
+mma.async ...
+mma.commit [%s0_ready]  // flip "S ready"
+```
+
+This is a way to "ack" before each flip so one warp can't flip the barrier several times.
+A further question: how do the warps get past the first `try_wait`? Because the barrier is initialized
+to phase=0 and the first `try_wait`s are set to wait on parity=1 so they fall through. Please don't
+be mad at me. This is exactly [how CUTLASS does it](https://github.com/NVIDIA/cutlass/blob/main/include/cutlass/pipeline/sm90_pipeline.hpp) for Hopper.
+
+Another question I kept having was why does the phase bit keep going back and forth instead of
+just stopping after one flip. That seems to be providing the reusability in a loop.
+All in all you could have a different barrier impl for your GPU. Nvidia didn't have this before Ampere.
+
+The `tx_bytes` part didn't even exist in Ampere. It came with Hopper. What it does in nanosm is this:
+the TMA warp calls `mbar.arrive.expect_tx` to arrive *and* bump tx_bytes. Then the barrier is being
+held up only by `tx_bytes`. The TMA engine reduces `tx_bytes` with each new tile that lands. When
+`tx_bytes == 0` the barrier flips as described above.
+
+`tx_bytes < 0` does not flip a barrier. It just means the TMA arrived before the barrier arrived.
+When the `arrive.expect_tx` comes with the expected byte count it should flip properly. If it never
+flips properly the sanitizer will complain at the end of the program.
+
+### Using the mbar
+
+To create a barrier either use the `.mbar` directive or `mbar.init`. `mbar.init` currently needs a
+`fence.sh` after it (subject to change)
+
+To wait on a barrier, `mbar.test_wait` (doesn't need wait slot) or `mbar.try_wait`.
+
+To arrive on a barrier, `mbar.arrive` from SIMT, `mbar.arrive.expect_tx` to let TMA arrive on it,
+or `mma.commit` to let MMA arrive on it.
+
+Both `mbar.arrive` forms have "release" semantics (same with Nvidia). That means they wait for
+all synchronous loads/stores to complete before arriving. You can use `mbar.arrive.relaxed`
+to skip waiting for loads/stores.
 
 ## TMA
 
@@ -577,207 +641,6 @@ probably requires more explanations
 
 --- old material (ignore below this, probably outdated)
 
-- Issue
-- SIMT (vector pipeline)
-- Shared memory
-- TMA
-- MMA
-- TMEM
-
-## identity
-- Blackwell-like asynchrony on Fermi-like control. One SM. Small enough to hold in one head.
-- No L1/L2 cache
-- Pose nvidia-like difficulty (pipelining, warp specialization, banking); delete nvidia-like paperwork
-- Configurable where possible: DRAM behavior, matmul sizes, instruction latency
-
-## Engines
-1. SIMT (warps, vector lanes, RF<->RF, gmem<->RF, shmem<->RF, tmem->RF)
-2. DMA (async bulk-copying device, gmem<->shmem)
-3. MMA (tensor core, tmem->tmem, shmem->tmem)
-
-## Memory
-1. RF
-2. tmem, holds MMA accumulators
-3. shmem, provides warp/engine communication and staging area
-4. no L1/L2
-5. gmem (dram)
-
-## RF
-3r 3w banked RF. The canonical profile says three separate 1r 1w banks. The reason to have this is to avoid
-the need for an operand collector while having peace of mind about draining MMA results on time.
-Should be OK if we have 2/3rd the RF capacity of an nvidia device? Maybe we could do with
-fewer warps by skipping operand collection latency...
-
-SIMT, global loads and MMA drain all want to write to RF so conflicts can occur. SIMT always
-takes precedence in writes as it needs to satisfy a stall count. Global loads and MMA drain can
-wait as they fire a depbar for completion anyway.
-
-To avoid completely starving ldg and acc.ld stall SIMT instructions targeting a bank if the bank
-has pending write from another source.
-
-We probably need to allocate write slots for conflict resolution between SIMT warps. Stall
-if unable to grab a write slot in the future.
-
-No operand collector implies that an instruction can't read from the same bank twice. This is
-an old-GPU behavior but eh what to do. I feel like the compiler can handle it?
-
-There is no dynamic RF-ready scoreboard. The qtx compiler emits fixed stall counts and depbar
-waits. Hand asm that reads or overwrites a register before its scheduled write commits PANICS;
-only actual resource contention (for example a reserved write slot) may structurally stall issue.
-
-Bank mapping is reg mod n_banks, so three consecutive registers cover the three banks in the
-canonical profile. tma coordinate capture (rfc01) relies on this. Capacity is rows per physical
-bank; one row holds one lane-wide 32 bit vector register. Allocation uses the kernel's exact
-contiguous register count, then active_warps * allocated rows must fit every bank. There is no
-independent magic max_warps field. Add scheduler warp slots only if we actually build that resource.
-The canonical 176 rows per bank are provisional; with a 64-register allocation they derive the old
-eight-warp result instead of declaring it independently.
-
-## Shmem
-<64KB software managed cache. Banked to provide high bw access. Typically has n_banks = n_lanes.
-Simple bank conflict handler:
-  Any conflict: serialized access (>n_banks latency)
-  No conflict: full throughput (>1 latency)
-  Broadcast access (every lane reads the same addr): >1 latency
-
-There are many configurations this can take. This may be swept later, but by default, banks have
-one RW port and one R port. Port A is shared between SIMT and DMA, and port B is dedicated to MMA.
-
-(This comes from FPGA-brained thinking: muxes and routing are expensive, and both SIMT and DMA
-may write to any bank, so this maintains some hope that they may share a crossbar. Maybe it's
-not that expensive on an ASIC, in that case, feel free to ask your claude to change it.)
-
-Write conflicts are UB. For R/W conflicts i think we should behave read-first, but dropping this
-constraint may bring hardware performance, at least on an FPGA.
-
-Provides atomics. An atomic request blocks others until it's served. Implemented by dedicated
-RMW engine on port A. MMA can line up on port A to fire its mbar events.
-
-No FIFO on port B. Port A currently has one active request slot and no input FIFO. lds/sts stall
-structurally until that slot is free, but retire as soon as the request is accepted; they do not
-block their warp while bank-conflict rounds execute. Both set a depbar. lds clears it after the
-final RF write commits, sts after the final shmem write commits.
-
-## Sync items
-1. depbar (good old nvidia style depbar, encode set/wait in instruction. Warp-local: six counters
-   next to the warp's PC in the scheduler. An accepted async instruction atomically increments its
-   set counter and its architectural completion decrements it. A wait mask makes the instruction
-   ineligible while any selected counter is nonzero. Engines clear them, but the namespace is the
-   warp's; qtxc allocates indices statically, no cross-warp ownership protocol. Counter packing
-   width is not architectural yet; underflow PANICS)
-2. fence.sh (clear depbar when every port A write accepted before the fence has committed)
-3. fence.g (clear depbar when no more global stores in queue)
-
-Fences are machine-wide: they cover writes from every warp and engine, not just the issuing warp.
-A warp's own ordering is already free (in-order issue plus depbar), so a fence exists only to make
-other agents' writes visible; warp-scoping it would buy nothing.
-4. shmem atomics
-5. mbar (sync device provided by shmem atomics)
-
-No hbar or hardware barrier file in v0. Mbar state stays in shmem. A small profile-sized exact
-wake table holds only the warps currently parked in mbar.try_wait; it is not sized from RF
-residency.
-
-## Mbar
-mbar is an opaque 8-byte-aligned 64 bit object in shmem. Physically it's two adjacent 32 bit
-words in two banks. From low to high its fields are phase:1, valid:1, expected arrivals:15,
-remaining arrivals:15, and remaining tx bytes:32. Thus one phase accepts at most 32767 arrival
-events and 2^32-1 exact transaction bytes. The valid bit distinguishes zeroed shmem from an
-initialized barrier.
-
-mbar.* is warp-uniform: thread 0 makes one request on behalf of the warp, test_wait and try_wait
-broadcast their predicate, and an incomplete try_wait sleeps the whole warp. Executing one under
-a nonuniform mask PANICS. expected counts arrival events from warps or engines; waiting warps and
-active lanes are not participants and don't affect the count.
-
-The RMW engine has no input FIFO, matching port A's single-request discipline. It serves one
-operation at a time; a SIMT mbar operation stalls structurally at issue while port A or the engine
-is busy, exactly like lds/sts, and each engine (DMA completing tx, MMA committing) holds at most
-one pending mbar event of its own and lines up for the free engine ahead of new SIMT work. Requests
-live with their requesters, so there is no shared queue to size. One update takes two core cycles:
-read both words, then validate/update/write both words and broadcast any phase change. A warp's own
-sts before mbar.arrive needs no fence: both serialize through port A, so the arrive cannot start
-until the store's rounds have committed. Since atomics block the banks anyway, making mbar 32 bit
-saves four bytes per barrier but doesn't buy useful concurrency. 64 bit also avoids prematurely
-squeezing the arrival and exact-byte tx counts.
-
-mbar.init [x], n: phase=0, expected=n, remaining=n, tx=0.
-mbar.arrive [x]: atomic remaining--.
-mbar.arrive.expect_tx [x], bytes: atomic remaining-- and tx+=bytes. These have to happen in
-one RMW bc doing arrive first could briefly complete the barrier before tx is added.
-
-complete_tx [x], bytes, parity isn't a SIMT instruction. DMA does it internally after the
-corresponding shmem writes have actually committed. The engine request carries the phase captured
-for that transfer; it atomically does tx-=bytes and PANICS if the mbar has already changed phase.
-
-MMA operand-consumed clears a depbar belonging to the issuing warp; it doesn't touch an mbar.
-Software may wait for that depbar and do an ordinary mbar.arrive to hand a consumed shmem stage
-back to another warp. mma.commit [x] snapshots the issuing warp's earlier MMA commands and makes
-the engine line up an arrive RMW on port A after their results have committed to tmem. This exists
-for cross-warp result-ready notification; a warp that only needs its own completion uses a depbar.
-
-After every update, if remaining==0 and tx==0, phase flips and remaining reloads from expected.
-mbar.test_wait p, [x], parity is a plain single-cycle port A read of the word holding phase; it
-sets p=(phase != parity) and never blocks. The RMW engine writes phase last, so a test racing an
-update observes either the old or the new phase, and both are legal outcomes.
-
-mbar.try_wait p, [x], parity first reserves one of the profile's mbar_wait_slots and installs
-{warp, address, parity, pdst}, then performs the same phase test. If complete it writes p=true and
-immediately frees the slot. Otherwise the warp parks without further port A reads. When the RMW
-engine flips a phase it broadcasts {address, new phase}; every exact matching slot writes p=true,
-wakes its warp and frees itself. Install-before-probe closes the check/sleep race. If all slots are
-occupied, a new try_wait stalls structurally before its probe; every warp may use the instruction,
-but only the profile-defined number may be parked concurrently.
-
-An incomplete wait that reaches mbar_try_wait_timeout_cycles writes p=false and frees its slot.
-Software loops on false for a long wait, for example `W: mbar.try_wait p0, [x], parity; @!p0 bra.uni
-W`. A phase flip on the deadline wins and returns true. Exact wake is correctness, not merely a
-latency hint, so timeout needs no second shmem probe. The canonical profile starts with eight slots
-and a 64-cycle timeout. Slot-full stalls, parked cycles, initial probes, exact wakes and timeouts
-are separate trace counts.
-
-One-bit parity names only the current incomplete phase or the immediately preceding phase.
-Software must successfully observe a phase before arrivals for the phase after it begin; a retry
-loop is not an ABA defense. Software keeps and flips parity only after a successful wait.
-
-The RMW engine owns barrier state and phase-change events; the waiter table owns only useful sleep
-state. Underflow, overflow, reinitializing or repurposing an mbar with a live waiter, completing
-bytes against the wrong phase, etc PANIC. A wait over several mbar addresses is not an instruction
-in v0; sequential try_wait loops do wait-all and unusual state machines can use mbar.test_wait.
-
-## Memory ordering
-
-Within one path, accesses complete in issue order. Rules exist only where paths cross. Even in
-that case we try to stay close to the "natural law" ie whatever is easier to implement, unless
-there is heavy performance cost
-
-TMA complete_tx is issued only after its corresponding port A writes commit. Therefore a phase
-completion observed by mbar.try_wait or mbar.test_wait is enough to gate MMA reads of that tile;
-fence.sh is not needed on the TMA -> mbar -> MMA path. fence.sh is for explicitly ordering ordinary
-port A writes before a later cross-path handoff.
-
-Further rules get invented on the road (example kernels), not legislated here.
-
-## SIMT core
-Not much to describe. L lanes, W warps, pre-Volta reconv stack (we don't care about communication
-between divergent branches as it's not optimal to begin with)
-
-v0 branching is uniform-only: bra is unconditional, bra.uni is the only predicable opcode, and a
-bra.uni whose predicate is not warp-uniform PANICS. Divergence and the reconv stack stay reserved.
-setp.{eq,ne,lt,le,gt,ge} writes a per-lane predicate file p0..p6 at alu latency; predicate RAW/WAW
-before the scheduled write commits PANICS like any RF hazard (no scoreboard). Branch displacements
-are signed byte offsets from the following PC.
-
-Every branch is a block boundary in the toolchain: qtxc makes it wait all live depbars and carry a
-stall that covers outstanding fixed-latency writes, so any control transfer arrives with clean
-timing state and the linear scheduling scan stays sound. This is software-visible: depbar-based
-async (ldg prefetch) cannot stay in flight across a backedge. Deliberate v0 cost — mbar-based
-async (tma) is untouched by it, so pipelined loops keep their engine overlap.
-
-For now stick to shmem as the cross-lane/cross-warp channel. No shfl
-
-SFU instructions added as needed. Instruction latency/throughput configurable
-
 ## MMA (tensor core)
 
 `mma.async[.init] ACC, [rA], [rB]` captures two uniform shmem byte addresses and autonomously
@@ -873,10 +736,5 @@ device profile and fingerprint.
 - No traps: every error PANICS deterministically (pc, reason, cycle, full state) — hazard violation, mbar
   misuse, OOB (incl. shmem, no wrapping), misalign, stack overflow, cycle cap (the whole sandbox).
 - Initial state = FF reset: all architectural state zeroed; gmem = the loaded image.
-
-## open
-- Per-row scale operand on mma accumulate (folds FA O-rescale). Paper kernel adjudicates.
-- Remaining writing: cvt list, sread set, numbers (SFU, acc.ld bandwidth,
-  latency table, clock ratio, DRAM preset).
 
 [^1]: https://arxiv.org/abs/2503.20481
