@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nanosm</title>
+<!--
+  Attributions:
+  the mascot: a web neon
+  dithered mascot with nvidia-green eyes: another web neon
+  idea for landing page: a web fable 5.2
+-->
+<link rel="preload" href="fonts/recursive.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/departure-mono.woff" as="font" type="font/woff" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<input type="checkbox" id="theme">
+
+<header class="top">
+  <div class="brand">
+    <svg class="die" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
+      <rect x="1" y="1" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <rect x="4" y="4" width="3" height="3" fill="currentColor"/>
+      <rect x="9" y="4" width="3" height="3" fill="currentColor" opacity="0.45"/>
+      <rect x="4" y="9" width="3" height="3" fill="currentColor" opacity="0.45"/>
+      <rect x="9" y="9" width="3" height="3" fill="currentColor"/>
+    </svg>
+    <h1>nanosm</h1>
+  </div>
+  <nav>
+    <a href="nanosm-playground.html">Playground</a>
+    <a href="#">Docs</a>
+    <a href="https://github.com/duck2/nanosm">GitHub</a>
+    <label class="theme" for="theme" title="Theme">
+      <svg class="ic moon" viewBox="0 0 12 12"><path d="M10.6 7.6A5 5 0 0 1 4.4 1.4a5 5 0 1 0 6.2 6.2z"/></svg>
+      <svg class="ic sun" viewBox="0 0 12 12" shape-rendering="crispEdges"><path d="M4 4h4v4h-4zM5 0h2v2h-2zM5 10h2v2h-2zM0 5h2v2h-2zM10 5h2v2h-2zM1 1h2v2h-2zM9 1h2v2h-2zM1 9h2v2h-2zM9 9h2v2h-2z"/></svg>
+    </label>
+  </nav>
+</header>
+
+<main>
+  <!-- says what it is the way a README does, flatly, and lets the list of machinery do the boasting -->
+  <div class="blurb">
+    <figure class="mascot"><picture><source media="(max-width: 700px)" srcset="img/mascot-104.png 1x, img/mascot-208.png 2x"><img src="img/mascot-164.png" srcset="img/mascot-164.png 1x, img/mascot-328.png 2x" width="164" height="319" alt="The nanosm figure: a small engineer in a lab coat, a metronome in one hand."></picture></figure>
+    <div class="words">
+      <h2>nanosm is a reasonably sized GPU.</h2>
+      <p class="lede">This is one SMSP designed from scratch in the modern Nvidia style, simulated cycle by cycle. Blackwell has about 600 of these. Blackwell is obviously too big.</p>
+      <p class="lede">nanosm has a tensor core, a tile mover, and atomics and barriers in shared memory. That is enough to run Flash Attention on six warps (see below).</p>
+      <p class="sub">Graphics not included.</p>
+      <div class="cta">
+        <a class="key go" href="nanosm-playground.html">Open the playground</a>
+        <a class="key" href="https://github.com/duck2/nanosm">GitHub</a>
+      </div>
+    </div>
+  </div>
+
+  <div class="hero">
+    <div class="panel">
+      <div class="tabs"><span class="tab m">fa32.qtx</span></div>
+      <div class="inner">
+        <div class="machine">
+          <div class="box warp w0"><b>W0</b></div><div class="box warp w1"><b>W1</b></div><div class="box warp w2"><b>W2</b></div><div class="box warp w3"><b>W3</b></div><div class="box warp w4"><b>W4</b></div><div class="box warp w5"><b>W5</b></div>
+          <div class="box still"><b>Register file</b></div><div class="box still"><b>Shared memory</b></div><div class="box still"><b>TMEM</b></div>
+          <div class="box unit u-tma"><b>TMA</b></div><div class="box unit u-bus"><b>Bus</b></div><div class="box unit u-tc"><b>Tensor core</b></div>
+        </div>
+        <div class="time">
+          <span style="grid-row:1">TMA</span>
+          <div class="lane" style="grid-row:1"><i class="mv" style="left:2%;width:5.6%"><b>Q0</b></i><i class="mv" style="left:8%;width:11.6%"><b>K0</b></i><i class="mv" style="left:20%;width:5.6%"><b>Q1</b></i><i class="mv" style="left:26%;width:11.6%"><b>K1</b></i><i class="mv" style="left:38%;width:12.6%"><b>V0</b></i><i class="mv" style="left:51%;width:12.6%"><b>V1</b></i><i class="mv" style="left:78%;width:9.6%"><b>O0</b></i><i class="mv" style="left:88%;width:9.6%"><b>O1</b></i></div>
+          <span style="grid-row:2">Bus</span>
+          <div class="lane" style="grid-row:2"><i class="mv" style="left:2%;width:61.6%"><b>40 KiB in</b></i><i class="mv" style="left:78%;width:19.6%"><b>16 KiB out</b></i></div>
+          <span style="grid-row:3">Tensor core</span>
+          <div class="lane" style="grid-row:3"><i class="mv" style="left:20%;width:6.6%"><b>S00</b></i><i class="mv" style="left:27%;width:6.6%"><b>S10</b></i><i class="mv" style="left:40%;width:6.6%"><b>S01</b></i><i class="mv" style="left:47%;width:6.6%"><b>S11</b></i><i class="mv" style="left:54%;width:5.6%"><b>O00</b></i><i class="mv" style="left:60%;width:5.6%"><b>O10</b></i><i class="mv" style="left:66%;width:5.6%"><b>O01</b></i><i class="mv" style="left:72%;width:5.6%"><b>O11</b></i></div>
+          <span style="grid-row:4">W0 loads</span>
+          <div class="lane" style="grid-row:4"><i class="is" style="left:0%;width:3.0%"></i><i class="ho" style="left:3%;width:17.0%"><b>TMA queue</b></i><i class="is" style="left:20%;width:1.0%"></i><i class="ho" style="left:21%;width:5.0%"></i><i class="is" style="left:26%;width:1.0%"></i><i class="ho" style="left:27%;width:51.0%"><b>the output</b></i><i class="is" style="left:78%;width:2.0%"></i><i class="ho" style="left:80%;width:20.0%"></i></div>
+          <span style="grid-row:5">W1 matmuls</span>
+          <div class="lane" style="grid-row:5"><i class="ho" style="left:0%;width:20.0%"><b>Q0 K0</b></i><i class="is" style="left:20%;width:2.0%"></i><i class="ho" style="left:22%;width:5.0%"></i><i class="is" style="left:27%;width:2.0%"></i><i class="ho" style="left:29%;width:11.0%"><b>K1</b></i><i class="is" style="left:40%;width:2.0%"></i><i class="ho" style="left:42%;width:5.0%"></i><i class="is" style="left:47%;width:2.0%"></i><i class="ho" style="left:49%;width:5.0%"><b>V0</b></i><i class="is" style="left:54%;width:2.0%"></i><i class="ho" style="left:56%;width:4.0%"></i><i class="is" style="left:60%;width:2.0%"></i><i class="ho" style="left:62%;width:4.0%"></i><i class="is" style="left:66%;width:2.0%"></i><i class="ho" style="left:68%;width:4.0%"></i><i class="is" style="left:72%;width:2.0%"></i><i class="ho" style="left:74%;width:26.0%"></i></div>
+          <span style="grid-row:6">W2 softmax</span>
+          <div class="lane" style="grid-row:6"><i class="ho" style="left:0%;width:27.0%"><b>S_READY</b></i><i class="is" style="left:27%;width:11.0%"></i><i class="ho" style="left:38%;width:9.0%"></i><i class="is" style="left:47%;width:9.0%"></i><i class="ho" style="left:56%;width:4.0%"></i><i class="is" style="left:60%;width:4.0%"></i><i class="ho" style="left:64%;width:8.0%"></i><i class="is" style="left:72%;width:6.0%"></i><i class="ho" style="left:78%;width:22.0%"></i></div>
+          <span style="grid-row:7">W3 softmax</span>
+          <div class="lane" style="grid-row:7"><i class="ho" style="left:0%;width:27.0%"><b>S_READY</b></i><i class="is" style="left:27%;width:11.0%"></i><i class="ho" style="left:38%;width:9.0%"></i><i class="is" style="left:47%;width:9.0%"></i><i class="ho" style="left:56%;width:4.0%"></i><i class="is" style="left:60%;width:4.0%"></i><i class="ho" style="left:64%;width:8.0%"></i><i class="is" style="left:72%;width:6.0%"></i><i class="ho" style="left:78%;width:22.0%"></i></div>
+          <span style="grid-row:8">W4 softmax</span>
+          <div class="lane" style="grid-row:8"><i class="ho" style="left:0%;width:34.0%"><b>S_READY</b></i><i class="is" style="left:34%;width:11.0%"></i><i class="ho" style="left:45%;width:9.0%"></i><i class="is" style="left:54%;width:9.0%"></i><i class="ho" style="left:63%;width:3.0%"></i><i class="is" style="left:66%;width:4.0%"></i><i class="ho" style="left:70%;width:8.0%"></i><i class="is" style="left:78%;width:6.0%"></i><i class="ho" style="left:84%;width:16.0%"></i></div>
+          <span style="grid-row:9">W5 softmax</span>
+          <div class="lane" style="grid-row:9"><i class="ho" style="left:0%;width:34.0%"><b>S_READY</b></i><i class="is" style="left:34%;width:11.0%"></i><i class="ho" style="left:45%;width:9.0%"></i><i class="is" style="left:54%;width:9.0%"></i><i class="ho" style="left:63%;width:3.0%"></i><i class="is" style="left:66%;width:4.0%"></i><i class="ho" style="left:70%;width:8.0%"></i><i class="is" style="left:78%;width:6.0%"></i><i class="ho" style="left:84%;width:16.0%"></i></div>
+          <div class="playwrap" style="grid-row:1 / span 9"><div class="play"></div></div>
+        </div>
+        <div class="legend"><span><i class="is"></i>issue</span><span><i class="ho"></i>barrier wait</span><span><i class="mv"></i>busy</span></div>
+      </div>
+    </div>
+  </div>
+</main>
+</body>
+</html>

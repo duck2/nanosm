@@ -1,0 +1,209 @@
+@font-face { font-family: 'Recursive'; font-weight: 300 800; font-style: normal; font-display: block; src: url(fonts/recursive.woff2) format('woff2'); }
+@font-face { font-family: 'Departure Mono'; font-weight: 400; font-style: normal; font-display: block; src: url(fonts/departure-mono.woff) format('woff'); }
+
+:root {
+  /* paper and line */
+  --paper: #fdf3d7;  --paper2: #eee8d5;  --ink: #000;  --ink2: #4a4638;  --bar: #eee;  --barhover: #ddd;
+  --dim: #777;       --strip: #d8ceb2;   --ok: #1f6f52;
+  /* tetick's pastel pairs: a state is the dark of a pair dithered over its light */
+  --issue: rgb(96,176,183);   --issue-t: rgb(196,213,217);
+  --wait: rgb(184,116,127);   --wait-t: rgb(217,180,180);
+  --bus: rgb(116,141,184);    --bus-t: rgb(195,200,217);
+  --pick: rgb(195,200,217);   /* the selected line's ground */
+  /* code inks */
+  --op: #000;  --reg: #5c4a1f;  --lab: #1f5a52;  --off: #a39a80;  --off-picked: #5f5a4c;
+  /* dither masks, 2px pixels: N of 16 on. Lighter is a sparser mask or a flat ink, never an alpha */
+  --d2: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h2v2h-2zM4 4h2v2h-2z'/%3E%3C/svg%3E");
+  --d8: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h2v2h-2zM4 0h2v2h-2zM2 2h2v2h-2zM6 2h2v2h-2zM0 4h2v2h-2zM4 4h2v2h-2zM2 6h2v2h-2zM6 6h2v2h-2z'/%3E%3C/svg%3E");
+  --d11: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='8' height='8' shape-rendering='crispEdges'%3E%3Cpath d='M0 0h2v2h-2zM2 0h2v2h-2zM4 0h2v2h-2zM6 0h2v2h-2zM2 2h2v2h-2zM6 2h2v2h-2zM0 4h2v2h-2zM4 4h2v2h-2zM6 4h2v2h-2zM2 6h2v2h-2zM6 6h2v2h-2z'/%3E%3C/svg%3E");
+  /* the faces: one family on two settings of its own dials. Change a name or a dial to try another
+     (the axes lines only matter to Recursive: MONO 0 proportional, 1 fixed; CASL 0 straight, 1 casual) */
+  --ui: "Recursive", "Segoe UI", sans-serif;              /* everything that is not code */
+  --ui-axes: "MONO" 0, "CASL" 0;
+  --mono: "Recursive", "Cascadia Mono", monospace;       /* code, numbers, names in blocks */
+  --casual: 1;
+  --mono-axes: "MONO" 1, "CASL" var(--casual);
+  --mark: "Departure Mono", var(--mono);                  /* the name in the top bar */
+  /* the sizes and the two weights. Every label of one kind takes the same one */
+  --s-tiny: 10px;    /* names in blocks, the cost figures */
+  --s-fig: 11px;     /* numbers on an axis */
+  --s-label: 12px;   /* tabs, keys, links, row labels, everything in the dock */
+  --s-body: 13px;    /* prose, lists, tables, code */
+  --s-head: 15px;    /* the problem's name, the count */
+  --strong: 700;     /* the one heavy weight; everything else is 400 */
+}
+/* dark: the same language on dark paper */
+html[data-theme="dark"], html:has(#theme:checked) {
+  --paper: #1c1a15;  --paper2: #2b2820;  --ink: #e6dcc0;  --ink2: #b9b09a;  --bar: #26231c;  --barhover: #37332a;
+  --dim: #9a917b;    --strip: #3a362c;   --ok: #8fcfc4;
+  --issue: rgb(96,176,183);   --issue-t: #24393b;
+  --wait: rgb(184,116,127);   --wait-t: #4a3237;
+  --bus: rgb(116,141,184);    --bus-t: #2c3445;
+  --pick: #2c3445;
+  --op: #f1e8cf;  --reg: #d6bf86;  --lab: #8fcfc4;  --off: #6f6857;  --off-picked: #a39a84;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--paper); color: var(--ink); font: var(--s-body)/1.55 var(--ui);
+       font-variation-settings: var(--ui-axes); }
+a { color: inherit; }
+p { margin: 0; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+svg.ic { width: 12px; height: 12px; flex: none; fill: currentColor; }
+.m, .lane i b, .box b, .tabs .tab.m { font-family: var(--mono); font-variation-settings: var(--mono-axes); }
+body > input { position: absolute; opacity: 0; pointer-events: none; }
+
+/* top bar: the playground's */
+.top { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 14px; height: 42px; padding: 0 14px;
+       background: var(--bar); border-bottom: 1px solid var(--ink); }
+.brand { display: inline-flex; align-items: center; gap: 9px; flex: none; }
+.die { width: 16px; height: 16px; display: block; }
+.top h1 { margin: 0; font: 400 16px/1 var(--mark); letter-spacing: .04em; }
+.top nav { display: flex; align-items: center; gap: 16px; flex: none; margin-left: auto; }
+.top nav a { font-size: var(--s-label); color: var(--ink2); text-decoration: none; }
+.top nav a:hover { color: var(--ink); }
+.theme { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; margin-left: 2px;
+         border: 1px solid var(--ink); border-width: 1px 2px 2px 1px; background: var(--paper); cursor: pointer; }
+.theme .sun, html[data-theme="dark"] .theme .moon, html:has(#theme:checked) .theme .moon { display: none; }
+html[data-theme="dark"] .theme .sun, html:has(#theme:checked) .theme .sun { display: block; }
+
+/* keys */
+.key { display: inline-flex; align-items: center; justify-content: center; height: 32px; padding: 0 18px; background: var(--paper);
+       border: 1px solid var(--ink); border-width: 1px 2px 2px 1px; cursor: pointer; white-space: nowrap; font-size: var(--s-body);
+       text-decoration: none; }
+.key:hover { background: var(--paper2); }
+.key:active { background: var(--paper2); border-width: 2px 1px 1px 2px; }
+.key.go { background: var(--ink); color: var(--paper); font-weight: var(--strong); }
+.key.go:hover, .key.go:active { background: var(--ink); }
+
+/* the page is the hero: the explanation with the figure on its right, and always under them the machine running */
+main { max-width: 880px; margin: 0 auto; padding: 0 20px 72px; }
+.blurb { display: grid; grid-template-columns: minmax(0, 1fr) 164px; column-gap: 40px; align-items: center; margin: 44px 0 32px; }
+.blurb > .words { grid-column: 1; grid-row: 1; }
+.blurb > .mascot { grid-column: 2; grid-row: 1; }
+.blurb h2 { margin: 0 0 16px; font: 400 33px/1.2 var(--mark); letter-spacing: .01em; text-wrap: balance; }
+.blurb .lede { margin: 0 0 12px; font-size: var(--s-head); line-height: 1.5; }
+.blurb .sub { margin: 0 0 22px; color: var(--ink2); }
+
+.cta { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.fine { margin-top: 14px; color: var(--dim); font-size: var(--s-label); }
+
+/* the figure is the author's picture, cut out and scaled down (1x and 2x files, by scripts/rescale_mascot.py),
+   with its light tone moved onto --paper exactly, so in the light theme he is ink on this paper.
+   On dark paper it gets the ink's light as a one-pixel outline, so the black hair does not sink */
+.mascot { margin: 0; }
+.mascot img { display: block; width: 164px; height: auto; }
+html[data-theme="dark"] .mascot img, html:has(#theme:checked) .mascot img {
+  filter: drop-shadow(1px 0 0 var(--ink)) drop-shadow(-1px 0 0 var(--ink)) drop-shadow(0 1px 0 var(--ink)) drop-shadow(0 -1px 0 var(--ink)); }
+
+.panel { border: 1px solid var(--ink); background: var(--paper); }
+.panel > .inner { padding: 16px; }
+.tabs { display: flex; align-items: flex-end; gap: 6px; height: 34px; padding: 0 10px; flex: none;
+        border-bottom: 1px solid var(--ink); background-color: var(--paper2); position: relative; }
+.tabs::before { content: ""; position: absolute; inset: 0; background: var(--strip);
+                -webkit-mask: var(--d2); mask: var(--d2); pointer-events: none; image-rendering: pixelated; }
+.tab { position: relative; z-index: 0; height: 25px; line-height: 25px; padding: 0 16px 0 11px; border-left: 1px solid var(--ink);
+       transform: translateY(1px); overflow: hidden; white-space: nowrap; font-size: var(--s-label); font-weight: var(--strong); }
+.tab::before, .tab::after { content: ""; position: absolute; left: 0; width: calc(100% - 2px); z-index: -1; background: var(--paper); }
+.tab::before { left: 1px; top: 0; height: 10px; border: 1px solid var(--ink); border-width: 1px 1px 0 0;
+               transform: skew(45deg); transform-origin: right bottom; }
+.tab::after { bottom: 0; height: 16px; border-right: 1px solid var(--ink); transform: translateX(1px); }
+.tabs .aside { position: relative; align-self: center; margin-left: auto; padding: 0 6px; background: var(--paper2);
+               font-size: var(--s-label); color: var(--ink2); white-space: nowrap; }
+
+/* the machine: one block for each part. A block is lit while its lane below is */
+.machine { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 8px; margin-bottom: 16px; }
+.box { position: relative; height: 32px; display: flex; align-items: center; justify-content: center; overflow: hidden;
+       border: 1px solid var(--ink); border-width: 1px 2px 2px 1px; background-color: var(--paper); }
+.box b { position: relative; z-index: 1; padding: 0 4px; background: var(--paper); font-weight: normal;
+         font-size: var(--s-tiny); line-height: 13px; white-space: nowrap; }
+.box::after { content: ""; position: absolute; inset: 0; visibility: hidden; image-rendering: pixelated;
+              -webkit-mask: var(--d8); mask: var(--d8); }
+.box.warp { grid-column: span 2; }
+.box.warp::after { background: var(--wait); }
+.box.still { grid-column: span 4; height: 24px; border-style: dashed; border-width: 1px; border-color: var(--ink2); }
+.box.still b { color: var(--ink2); }
+.box.unit { grid-column: span 4; }
+.box.unit::after { background: var(--bus); -webkit-mask: var(--d11); mask: var(--d11); }
+
+/* the timeline: the playground's lanes and states */
+.time { display: grid; grid-template-columns: 88px minmax(0, 1fr); row-gap: 5px; position: relative; }
+.time > span { grid-column: 1; color: var(--dim); white-space: nowrap; font-size: var(--s-label); line-height: 10px; align-self: center; }
+.time > .lane { grid-column: 2; }
+.lane { position: relative; height: 18px; border: 1px solid var(--ink); background: var(--paper); }
+.lane i { position: absolute; top: 0; bottom: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; font-style: normal; }
+.is, .ho, .mv { background: var(--t); }
+.is::after, .ho::after, .mv::after { content: ""; position: absolute; inset: 0; background: var(--d); image-rendering: pixelated;
+               -webkit-mask: var(--m, var(--d8)); mask: var(--m, var(--d8)); }
+.is { --t: var(--issue); --d: var(--issue); min-width: 2px; }
+.ho { --t: var(--wait-t); --d: var(--wait); }
+.mv { --t: var(--bus-t); --d: var(--bus); --m: var(--d11); }
+.lane i b { position: relative; z-index: 1; padding: 0 3px; background: var(--paper); font-weight: normal;
+            font-size: var(--s-tiny); line-height: 12px; white-space: nowrap; }
+.playwrap { grid-column: 2; position: relative; pointer-events: none; z-index: 3; }
+.play { position: absolute; top: -4px; bottom: -4px; left: 0; width: 2px; margin-left: -1px; background: var(--ink);
+        animation: sweep var(--loop) linear infinite; }
+@keyframes sweep { from { left: 0; } to { left: 100%; } }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; align-items: center; margin-top: 14px; font-size: var(--s-label); color: var(--ink2); }
+.legend i { display: inline-block; position: relative; width: 14px; height: 10px; margin-right: 6px; vertical-align: -1px; border: 1px solid var(--ink); }
+
+/* generated: one pair of keyframes for each block */
+:root { --loop: 12s; }
+@keyframes u-tma-bg { 0% { background-color: var(--paper); } 2% { background-color: var(--bus-t); } 8% { background-color: var(--bus-t); } 20% { background-color: var(--bus-t); } 26% { background-color: var(--bus-t); } 38% { background-color: var(--bus-t); } 51% { background-color: var(--bus-t); } 64% { background-color: var(--paper); } 78% { background-color: var(--bus-t); } 88% { background-color: var(--bus-t); } 98% { background-color: var(--paper); } 100% { background-color: var(--paper); } }
+@keyframes u-tma-d { 0% { visibility: hidden; } 2% { visibility: visible; } 8% { visibility: visible; } 20% { visibility: visible; } 26% { visibility: visible; } 38% { visibility: visible; } 51% { visibility: visible; } 64% { visibility: hidden; } 78% { visibility: visible; } 88% { visibility: visible; } 98% { visibility: hidden; } 100% { visibility: hidden; } }
+.u-tma { animation: u-tma-bg var(--loop) step-end infinite; }
+.u-tma::after { animation: u-tma-d var(--loop) step-end infinite; }
+@keyframes u-bus-bg { 0% { background-color: var(--paper); } 2% { background-color: var(--bus-t); } 64% { background-color: var(--paper); } 78% { background-color: var(--bus-t); } 98% { background-color: var(--paper); } 100% { background-color: var(--paper); } }
+@keyframes u-bus-d { 0% { visibility: hidden; } 2% { visibility: visible; } 64% { visibility: hidden; } 78% { visibility: visible; } 98% { visibility: hidden; } 100% { visibility: hidden; } }
+.u-bus { animation: u-bus-bg var(--loop) step-end infinite; }
+.u-bus::after { animation: u-bus-d var(--loop) step-end infinite; }
+@keyframes u-tc-bg { 0% { background-color: var(--paper); } 20% { background-color: var(--bus-t); } 27% { background-color: var(--bus-t); } 34% { background-color: var(--paper); } 40% { background-color: var(--bus-t); } 47% { background-color: var(--bus-t); } 54% { background-color: var(--bus-t); } 60% { background-color: var(--bus-t); } 66% { background-color: var(--bus-t); } 72% { background-color: var(--bus-t); } 78% { background-color: var(--paper); } 100% { background-color: var(--paper); } }
+@keyframes u-tc-d { 0% { visibility: hidden; } 20% { visibility: visible; } 27% { visibility: visible; } 34% { visibility: hidden; } 40% { visibility: visible; } 47% { visibility: visible; } 54% { visibility: visible; } 60% { visibility: visible; } 66% { visibility: visible; } 72% { visibility: visible; } 78% { visibility: hidden; } 100% { visibility: hidden; } }
+.u-tc { animation: u-tc-bg var(--loop) step-end infinite; }
+.u-tc::after { animation: u-tc-d var(--loop) step-end infinite; }
+@keyframes w0-bg { 0% { background-color: var(--issue); } 3% { background-color: var(--wait-t); } 20% { background-color: var(--issue); } 21% { background-color: var(--wait-t); } 26% { background-color: var(--issue); } 27% { background-color: var(--wait-t); } 78% { background-color: var(--issue); } 80% { background-color: var(--wait-t); } 100% { background-color: var(--issue); } }
+@keyframes w0-d { 0% { visibility: hidden; } 3% { visibility: visible; } 20% { visibility: hidden; } 21% { visibility: visible; } 26% { visibility: hidden; } 27% { visibility: visible; } 78% { visibility: hidden; } 80% { visibility: visible; } 100% { visibility: hidden; } }
+.w0 { animation: w0-bg var(--loop) step-end infinite; }
+.w0::after { animation: w0-d var(--loop) step-end infinite; }
+@keyframes w1-bg { 0% { background-color: var(--wait-t); } 20% { background-color: var(--issue); } 22% { background-color: var(--wait-t); } 27% { background-color: var(--issue); } 29% { background-color: var(--wait-t); } 40% { background-color: var(--issue); } 42% { background-color: var(--wait-t); } 47% { background-color: var(--issue); } 49% { background-color: var(--wait-t); } 54% { background-color: var(--issue); } 56% { background-color: var(--wait-t); } 60% { background-color: var(--issue); } 62% { background-color: var(--wait-t); } 66% { background-color: var(--issue); } 68% { background-color: var(--wait-t); } 72% { background-color: var(--issue); } 74% { background-color: var(--wait-t); } 100% { background-color: var(--wait-t); } }
+@keyframes w1-d { 0% { visibility: visible; } 20% { visibility: hidden; } 22% { visibility: visible; } 27% { visibility: hidden; } 29% { visibility: visible; } 40% { visibility: hidden; } 42% { visibility: visible; } 47% { visibility: hidden; } 49% { visibility: visible; } 54% { visibility: hidden; } 56% { visibility: visible; } 60% { visibility: hidden; } 62% { visibility: visible; } 66% { visibility: hidden; } 68% { visibility: visible; } 72% { visibility: hidden; } 74% { visibility: visible; } 100% { visibility: visible; } }
+.w1 { animation: w1-bg var(--loop) step-end infinite; }
+.w1::after { animation: w1-d var(--loop) step-end infinite; }
+@keyframes w2-bg { 0% { background-color: var(--wait-t); } 27% { background-color: var(--issue); } 38% { background-color: var(--wait-t); } 47% { background-color: var(--issue); } 56% { background-color: var(--wait-t); } 60% { background-color: var(--issue); } 64% { background-color: var(--wait-t); } 72% { background-color: var(--issue); } 78% { background-color: var(--wait-t); } 100% { background-color: var(--wait-t); } }
+@keyframes w2-d { 0% { visibility: visible; } 27% { visibility: hidden; } 38% { visibility: visible; } 47% { visibility: hidden; } 56% { visibility: visible; } 60% { visibility: hidden; } 64% { visibility: visible; } 72% { visibility: hidden; } 78% { visibility: visible; } 100% { visibility: visible; } }
+.w2 { animation: w2-bg var(--loop) step-end infinite; }
+.w2::after { animation: w2-d var(--loop) step-end infinite; }
+@keyframes w3-bg { 0% { background-color: var(--wait-t); } 27% { background-color: var(--issue); } 38% { background-color: var(--wait-t); } 47% { background-color: var(--issue); } 56% { background-color: var(--wait-t); } 60% { background-color: var(--issue); } 64% { background-color: var(--wait-t); } 72% { background-color: var(--issue); } 78% { background-color: var(--wait-t); } 100% { background-color: var(--wait-t); } }
+@keyframes w3-d { 0% { visibility: visible; } 27% { visibility: hidden; } 38% { visibility: visible; } 47% { visibility: hidden; } 56% { visibility: visible; } 60% { visibility: hidden; } 64% { visibility: visible; } 72% { visibility: hidden; } 78% { visibility: visible; } 100% { visibility: visible; } }
+.w3 { animation: w3-bg var(--loop) step-end infinite; }
+.w3::after { animation: w3-d var(--loop) step-end infinite; }
+@keyframes w4-bg { 0% { background-color: var(--wait-t); } 34% { background-color: var(--issue); } 45% { background-color: var(--wait-t); } 54% { background-color: var(--issue); } 63% { background-color: var(--wait-t); } 66% { background-color: var(--issue); } 70% { background-color: var(--wait-t); } 78% { background-color: var(--issue); } 84% { background-color: var(--wait-t); } 100% { background-color: var(--wait-t); } }
+@keyframes w4-d { 0% { visibility: visible; } 34% { visibility: hidden; } 45% { visibility: visible; } 54% { visibility: hidden; } 63% { visibility: visible; } 66% { visibility: hidden; } 70% { visibility: visible; } 78% { visibility: hidden; } 84% { visibility: visible; } 100% { visibility: visible; } }
+.w4 { animation: w4-bg var(--loop) step-end infinite; }
+.w4::after { animation: w4-d var(--loop) step-end infinite; }
+@keyframes w5-bg { 0% { background-color: var(--wait-t); } 34% { background-color: var(--issue); } 45% { background-color: var(--wait-t); } 54% { background-color: var(--issue); } 63% { background-color: var(--wait-t); } 66% { background-color: var(--issue); } 70% { background-color: var(--wait-t); } 78% { background-color: var(--issue); } 84% { background-color: var(--wait-t); } 100% { background-color: var(--wait-t); } }
+@keyframes w5-d { 0% { visibility: visible; } 34% { visibility: hidden; } 45% { visibility: visible; } 54% { visibility: hidden; } 63% { visibility: visible; } 66% { visibility: hidden; } 70% { visibility: visible; } 78% { visibility: hidden; } 84% { visibility: visible; } 100% { visibility: visible; } }
+.w5 { animation: w5-bg var(--loop) step-end infinite; }
+.w5::after { animation: w5-d var(--loop) step-end infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .play, .box, .box::after { animation: none !important; }
+  .play { left: 31%; }
+}
+
+@media (max-width: 700px) {
+  main { padding: 0 12px 56px; }
+  /* the figure floats at the right of the blurb, and the words run round it */
+  .blurb { display: flow-root; margin: 22px 0; }
+  .blurb > .words { display: contents; }
+  .blurb > .mascot { float: right; margin: 0 0 12px 12px; }
+  .mascot img { width: 104px; }
+  .blurb h2 { font-size: 22px; line-height: 1.35; }
+  .top { height: 40px; padding: 0 10px; gap: 6px; }
+  .top h1 { font-size: 14px; }
+  .top nav { gap: 10px; }
+  .panel > .inner { padding: 12px; }
+  .machine { gap: 5px; }
+  .box.still b { font-size: 9px; }
+  .time { grid-template-columns: 82px minmax(0, 1fr); }
+  .lane i b { display: none; }
+}

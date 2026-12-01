@@ -73,3 +73,17 @@ files themselves. First call `await load(url)` with the URL of `nanosm_wasm.mjs`
 
 Every error throws an `Error` carrying the C API's message, which is the same text Python
 raises.
+
+## The site
+
+`web/site/` is the landing page as plain files: `index.html`, `style.css`, the two faces
+in `fonts/` (each with its licence beside it) and the figure's four pictures in `img/`.
+There is no build step and no script. Every address in it is relative, so it works at a
+server's root and under a sub-path alike. To look at it, from the repository root:
+
+    python -m http.server --directory web/site --bind 127.0.0.1 8000
+
+and open http://127.0.0.1:8000/.
+
+It is not published yet. When it is, it will be a GitHub Pages project page at
+https://duck2.github.io/nanosm/, deployed by a job of the workflow on a push to master.
