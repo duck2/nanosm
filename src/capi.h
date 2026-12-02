@@ -104,6 +104,18 @@ NANOSM_CAPI uint64_t nanosm_qtx_kernel_info(
     char* output,
     uint64_t capacity);
 
+// The scheduled assembly qtxc makes of a qtx kernel (src/qtxc/qtxc.hpp
+// emit_asm): what the qtxc tool writes, and what a session assembles. A
+// compile error is reported as nanosm_qtx_kernel_info reports one. Follows the
+// string getters' size convention below.
+NANOSM_CAPI uint64_t nanosm_qtx_asm(
+    const char* profile_json,
+    uint64_t profile_size,
+    const char* qtx_source,
+    uint64_t qtx_size,
+    char* output,
+    uint64_t capacity);
+
 // Test seam: if the environment variable NANOSM_DRIVER_SHUFFLE_SEED is set
 // when a session is created, the machine runs its register drivers in a
 // random order every cycle (seeded). Results must be byte-identical; the

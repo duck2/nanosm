@@ -80,15 +80,17 @@ lib.nanosm_session_create_qtx.argtypes = [
     ctypes.c_uint64,
 ]
 lib.nanosm_session_create_qtx.restype = ctypes.c_uint32
-lib.nanosm_qtx_kernel_info.argtypes = [
-    ctypes.c_char_p,
-    ctypes.c_uint64,
-    ctypes.c_char_p,
-    ctypes.c_uint64,
-    ctypes.c_char_p,
-    ctypes.c_uint64,
-]
-lib.nanosm_qtx_kernel_info.restype = ctypes.c_uint64
+for name in ["nanosm_qtx_kernel_info", "nanosm_qtx_asm"]:
+    function = getattr(lib, name)
+    function.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+    ]
+    function.restype = ctypes.c_uint64
 lib.nanosm_session_create_image.argtypes = [
     ctypes.c_char_p,
     ctypes.c_uint64,
@@ -174,16 +176,25 @@ def encode_tma_descriptor(
     return bytes(output)
 
 
-def kernel_info(profile_json: bytes, qtx_source: bytes) -> str:
-    """What a qtx kernel declares, as JSON text (src/image.hpp emit_kernel_info)."""
+def _qtx_string(function, profile_json: bytes, qtx_source: bytes) -> str:
     arguments = (profile_json, len(profile_json), qtx_source, len(qtx_source))
-    size = int(lib.nanosm_qtx_kernel_info(*arguments, None, 0))
+    size = int(function(*arguments, None, 0))
     if size == SIZE_ERROR:
         raise RuntimeError(last_error())
     buffer = ctypes.create_string_buffer(size + 1)
-    if int(lib.nanosm_qtx_kernel_info(*arguments, buffer, len(buffer))) != size:
-        raise RuntimeError(last_error() or "nanosm kernel info changed between size query and copy")
+    if int(function(*arguments, buffer, len(buffer))) != size:
+        raise RuntimeError(last_error() or "nanosm string result changed between size query and copy")
     return buffer.value.decode("utf-8")
+
+
+def kernel_info(profile_json: bytes, qtx_source: bytes) -> str:
+    """What a qtx kernel declares, as JSON text (src/image.hpp emit_kernel_info)."""
+    return _qtx_string(lib.nanosm_qtx_kernel_info, profile_json, qtx_source)
+
+
+def qtx_asm(profile_json: bytes, qtx_source: bytes) -> str:
+    """The scheduled assembly qtxc makes of a qtx kernel (src/qtxc/qtxc.hpp emit_asm)."""
+    return _qtx_string(lib.nanosm_qtx_asm, profile_json, qtx_source)
 
 
 def _string(function, handle: int) -> str:

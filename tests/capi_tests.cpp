@@ -122,6 +122,29 @@ int main() {
         require(handle == NANOSM_INVALID_HANDLE && last_error().find("'OUT' (ptr) is missing") != std::string::npos,
             "C API did not refuse a missing argument by name");
 
+        // The scheduled assembly: its labels and control fields come back;
+        // a buffer one byte short gets the size and is left alone; a compile
+        // error names its line.
+        const std::string looped_qtx = "mov %x, 1\nloop:\nadd %x, %x, %x\nsetp.lt.u32 p0, %x, 8\n@p0 bra.uni loop\nhalt\n";
+        const auto asm_size = nanosm_qtx_asm(
+            profile.data(), profile.size(), looped_qtx.data(), looped_qtx.size(), nullptr, 0);
+        require(asm_size != NANOSM_SIZE_ERROR, "C API could not give a kernel's assembly");
+        std::vector<char> assembly(asm_size + 1, '#');
+        require(nanosm_qtx_asm(profile.data(), profile.size(), looped_qtx.data(), looped_qtx.size(),
+                    assembly.data(), asm_size) == asm_size && assembly[0] == '#',
+            "C API wrote assembly into a buffer without room for its NUL");
+        require(nanosm_qtx_asm(profile.data(), profile.size(), looped_qtx.data(), looped_qtx.size(),
+                    assembly.data(), assembly.size()) == asm_size,
+            "C API assembly copy failed");
+        const std::string asm_text = assembly.data();
+        for (const std::string needle : {"\nloop:\n", "bra.uni loop {pred=p0, stall=", "halt {pred=PT, stall="}) {
+            require(asm_text.find(needle) != std::string::npos, "C API assembly lacks " + needle);
+        }
+        const std::string broken_qtx = "mov %x, 1\nnot_an_opcode %x\nhalt\n";
+        require(nanosm_qtx_asm(profile.data(), profile.size(), broken_qtx.data(), broken_qtx.size(), nullptr, 0) ==
+                    NANOSM_SIZE_ERROR && last_error().find("line 2") != std::string::npos,
+            "C API did not report a compile error with its line");
+
         handle = create("not_an_opcode\n", state, 0, 0);
         require(handle == NANOSM_INVALID_HANDLE, "C API accepted an invalid qtx program");
         require(!last_error().empty(), "C API did not preserve its error message");
