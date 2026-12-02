@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>$pagetitle$ · nanosm</title>
+$-- the pandoc template of the doc pages (docs/web.md, "The docs"); pandoc drops this line
+<link rel="preload" href="../fonts/recursive.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../fonts/departure-mono.woff" as="font" type="font/woff" crossorigin>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="../docs.css">
+</head>
+<body>
+<input type="checkbox" id="theme">
+<input type="checkbox" id="contents">
+
+<header class="top">
+  <a class="brand" href="../">
+    <svg class="die" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
+      <rect x="1" y="1" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"/>
+      <rect x="4" y="4" width="3" height="3" fill="currentColor"/>
+      <rect x="9" y="4" width="3" height="3" fill="currentColor" opacity="0.45"/>
+      <rect x="4" y="9" width="3" height="3" fill="currentColor" opacity="0.45"/>
+      <rect x="9" y="9" width="3" height="3" fill="currentColor"/>
+    </svg>
+    <h1>nanosm</h1>
+  </a>
+  <nav>
+    <a href="../nanosm-playground.html">Playground</a>
+    <a href="design.html">Docs</a>
+    <a href="https://github.com/duck2/nanosm">GitHub</a>
+    <label class="theme" for="theme" title="Theme">
+      <svg class="ic moon" viewBox="0 0 12 12"><path d="M10.6 7.6A5 5 0 0 1 4.4 1.4a5 5 0 1 0 6.2 6.2z"/></svg>
+      <svg class="ic sun" viewBox="0 0 12 12" shape-rendering="crispEdges"><path d="M4 4h4v4h-4zM5 0h2v2h-2zM5 10h2v2h-2zM0 5h2v2h-2zM10 5h2v2h-2zM1 1h2v2h-2zM9 1h2v2h-2zM1 9h2v2h-2zM9 9h2v2h-2z"/></svg>
+    </label>
+  </nav>
+</header>
+
+<div class="read">
+  <aside class="side">
+    <div class="tabs"><span class="tab">Docs</span></div>
+    <nav class="pages">
+      <a href="design.html"$if(here-design)$ aria-current="page"$endif$>Design</a>
+      <a href="qtx.html"$if(here-qtx)$ aria-current="page"$endif$>QTX</a>
+      <a href="machine.html"$if(here-machine)$ aria-current="page"$endif$>Machine</a>
+      <a href="isa.html"$if(here-isa)$ aria-current="page"$endif$>ISA</a>
+      <a href="tensor-core.html"$if(here-tensor-core)$ aria-current="page"$endif$>Tensor core</a>
+      <a href="profile.html"$if(here-profile)$ aria-current="page"$endif$>Profile</a>
+      <a href="web.html"$if(here-web)$ aria-current="page"$endif$>WebAssembly</a>
+    </nav>
+$if(toc)$
+    <div class="tabs"><label class="tab" for="contents">Contents<svg class="ic line" viewBox="0 0 12 12" aria-hidden="true"><path d="M2 4l4 4 4-4"/></svg></label></div>
+    <nav class="toc">
+$table-of-contents$
+    </nav>
+$endif$
+  </aside>
+  <main class="doc">
+$if(heading)$
+    <h1>$heading$</h1>
+$endif$
+$body$
+  </main>
+</div>
+</body>
+</html>
