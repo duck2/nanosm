@@ -297,7 +297,7 @@ function union(blocks, state = () => "on") {
 
 // ---- the boxes' lighting, compressed in loop time so that no box blinks ----
 //
-// The lanes keep their blocks; a box's lit spans are slowed down, in seconds of the 12 s loop:
+// The lanes keep their blocks; a box's lit spans are slowed down, in seconds of the loop (LOOP_S):
 // (1) paper shorter than BRIDGE_S between two spans of the same ink is bridged; (2) a lit span
 // shorter than HOLD_S is stretched to HOLD_S over the paper after it, then the paper before it,
 // then (where two inks meet) into the next span of the other ink, then the previous one, as
@@ -307,7 +307,7 @@ function union(blocks, state = () => "on") {
 // last state runs on into the first. The generator fails if a box changes state more than
 // MAX_CHANGES times in any second.
 
-const LOOP_S = 12, BRIDGE_S = 0.4, HOLD_S = 0.2, MAX_CHANGES = 3;
+const LOOP_S = 18, BRIDGE_S = 0.6, HOLD_S = 0.3, MAX_CHANGES = 3;
 
 // A box's states as a circle of segments [start, end, state] covering [0, cycles], state null
 // for paper. Adjacent equal states merged; first and last are one state when equal.
@@ -504,7 +504,7 @@ Object.assign(rec, lanes(rec));
 rec.boxes = boxes(rec);
 const stale = [
     between(HTML, LANES, laneMarkup(rec.lanes, rec.cycles)),
-    between(CSS, LIGHTING, `:root { --loop: 12s; }\n${figureCss(rec)}\n`),
+    between(CSS, LIGHTING, `:root { --loop: ${LOOP_S}s; }\n${figureCss(rec)}\n`),
 ].filter(Boolean);
 for (const file of stale) console.error(`${relative(ROOT, file).replaceAll("\\", "/")}: the figure differs from a fresh run, rerun node web/record-figure.mjs`);
 if (stale.length) process.exit(1);

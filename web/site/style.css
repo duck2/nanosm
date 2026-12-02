@@ -148,7 +148,7 @@ html[data-theme="dark"] .mascot img, html:has(#theme:checked) .mascot img {
 .legend i { display: inline-block; position: relative; width: 14px; height: 10px; margin-right: 6px; vertical-align: -1px; border: 1px solid var(--ink); }
 
 /* the boxes' lighting: written by web/record-figure.mjs, one pair of keyframes for each box */
-:root { --loop: 12s; }
+:root { --loop: 18s; }
 @keyframes u-tma-bg { 0% { background-color: var(--bus-t); } 62.48% { background-color: var(--paper); } 74.89% { background-color: var(--bus-t); } 100% { background-color: var(--bus-t); } }
 @keyframes u-tma-d { 0% { visibility: visible; } 62.48% { visibility: hidden; } 74.89% { visibility: visible; } 100% { visibility: visible; } }
 .u-tma { animation: u-tma-bg var(--loop) step-end infinite; }
