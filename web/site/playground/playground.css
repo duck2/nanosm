@@ -1,0 +1,277 @@
+/* the playground: the owner's mock 9c (trash/web-claude-30-11/nanosm-playground.html) on top of
+   style.css, which carries its faces, paper, inks, sizes, top bar, keys' look, tabs and lanes.
+   What is here is the mock's own, except where a comment says otherwise */
+
+:root { --err: #b3261e; }   /* a compile error's line, and nothing else */
+html[data-theme="dark"], html:has(#theme:checked) { --err: #e0675d; }
+/* comments, in the editors and kernel.asm: the off ink's hue, stronger, still behind the code */
+:root { --comment: #7a7259; }
+html[data-theme="dark"], html:has(#theme:checked) { --comment: #9a917b; }
+
+html, body { height: 100%; }
+body { line-height: 1.4; }
+button { font: inherit; color: inherit; }
+svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
+/* what is set in the code cut */
+.code, .score, .delta, .axis, .hair b { font-family: var(--mono); font-variation-settings: var(--mono-axes); }
+
+/* the switches (radios and checkboxes) sit first in .app and are driven by labels */
+.app > input { position: absolute; opacity: 0; pointer-events: none; }
+
+/* the dock's height is a share of the window, and the editor and kernel.asm share what the
+   left pane leaves: all three until the visitor drags a divider (main.mjs sets the variables) */
+.app { display: grid; height: 100vh; grid-template-rows: 42px minmax(0, 1fr) var(--dock, 30vh);
+       grid-template-columns: auto minmax(0, var(--centre, 1fr)) minmax(0, var(--right, 1fr)); }
+
+/* top bar: site chrome only. The name at one end, the links and the theme key at the other */
+.top { position: static; grid-column: 1 / -1; height: auto; }
+.top nav a:not([href]) { cursor: default; }
+
+/* keys */
+.key { height: 24px; padding: 0 14px; font-size: var(--s-label); }
+.key.small { height: 20px; padding: 0 7px; }
+.key.go { height: 26px; padding: 0 18px; gap: 7px; }   /* Run's icon (main.mjs) before its word */
+
+/* panes and tetick's cut-corner tabs: open at the bottom, the active one joins its panel
+   (style.css draws every tab as the active one; here only the chosen one is) */
+.pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--paper); }
+.pane + .pane { border-left: 1px solid var(--ink); }
+.tab { cursor: pointer; user-select: none; font-weight: 400; }
+.tab::before, .tab::after { background: none; }
+.tab.on::before, .tab.on::after { background: var(--paper); }
+.tab.on { font-weight: var(--strong); }
+
+/* left window. Its right edge is a handle: the divider itself, pressed to fold the pane and
+   dragged to size it */
+.left { width: var(--left, 314px); flex-direction: row; }
+.leftcol { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.handle { flex: none; width: 13px; display: flex; align-items: center; justify-content: center; cursor: col-resize;
+          border-left: 1px solid var(--ink); background: var(--bar); touch-action: none; }
+/* the two other dividers, the line between the editor and kernel.asm and the dock's top
+   line, are dragged by an unseen strip over the line */
+.right, .dock { position: relative; }
+.split { position: absolute; z-index: 5; touch-action: none; }
+.split.col { top: 0; bottom: 0; left: -4px; width: 7px; cursor: col-resize; }
+.split.row { left: 0; right: 0; top: -4px; height: 7px; cursor: row-resize; }
+.handle:hover { background: var(--barhover); }
+.handle svg { width: 9px; height: 9px; }
+.handle .open { display: none; }
+.left .tabs { padding: 0 6px 0 8px; gap: 4px; }
+.left .tab { padding: 0 13px 0 8px; }
+.left .body { flex: 1; min-height: 0; overflow: auto; padding: 16px 16px 14px 17px; }
+.left .body > div { display: none; }
+.left h2 { margin: 0 0 10px; font-size: var(--s-head); line-height: 1.3; font-weight: var(--strong); }
+.left p { margin: 0 0 12px; line-height: 1.55; }
+/* a problem not chosen is the second ink on a dashed line: flat, not faded */
+.plist { margin: 0; padding: 0; list-style: none; }
+.plist li { padding: 5px 8px; border: 1px dashed var(--ink2); color: var(--ink2); margin-bottom: 6px; }
+.plist li.on { border: 1px solid var(--ink); color: var(--ink); background: var(--paper2); font-weight: var(--strong); }
+.plist li[data-problem]:not(.on) { cursor: pointer; }   /* a live problem (main.mjs); an inert one keeps the arrow */
+.left table { width: 100%; border-collapse: collapse; }
+.left th { text-align: left; font-weight: normal; color: var(--dim); }
+.left th, .left td { padding: 6px 0; border-bottom: 1px solid var(--ink); }
+.left td + td, .left th + th { text-align: right; }
+.rail { display: none; flex: 1; flex-direction: column; align-items: center; padding-top: 10px; background: var(--paper2); cursor: pointer; }
+.rail span { writing-mode: vertical-rl; font-weight: var(--strong); font-size: var(--s-label); background: var(--paper); border: 1px solid var(--ink); padding: 8px 3px; }
+
+/* code: plain paper, no texture */
+.code { flex: 1; margin: 0; padding: 4px 0; list-style: none; overflow: auto; font-size: var(--s-body); line-height: 20px; tab-size: 8;
+        background: var(--paper); scrollbar-width: thin; scrollbar-color: var(--dim) var(--paper); }
+.asm { tab-size: 4; }
+.asm .d { display: none; }   /* default fields are not shown */
+.code li { display: grid; white-space: pre; min-width: max-content; }
+.asm li { grid-template-columns: 12px auto; }
+.code code { padding: 0 12px 0 10px; font: inherit; }
+.op { color: var(--op); font-weight: var(--strong); } .reg { color: var(--reg); } .lab { color: var(--lab); }
+.ctl { color: var(--off); } .ctl b { color: var(--ink); font-weight: var(--strong); }
+.cmt { color: var(--comment); }
+.srcbody { flex: 1; min-height: 0; display: flex; }
+/* the two editors (CodeMirror; editor.mjs gives them the code's face and inks) */
+.srcbody > .ed { display: none; flex: 1; min-width: 0; min-height: 0; }
+.ed .cm-editor { flex: 1; min-width: 0; height: 100%; }
+
+/* a bar: solid, with an ink edge, over a baseline. --v is the value, 0..100 */
+.barx { display: block; width: 60px; height: 9px; border-bottom: 1px solid var(--dim); --fill: var(--wait); }
+.barx i { display: block; height: 8px; width: max(calc(var(--v) * 1%), 2px); background: var(--fill);
+          border: 1px solid var(--ink); border-bottom: 0; }
+.barx i:not([style]) { display: none; }   /* no value yet: no bar */
+.barx.wide { width: 80px; }
+
+/* Run, centred on the strip of the two files it runs. Its count is the dock's Cycles meter.
+   (On a phone Run and the count live in the bottom bar instead: see the last media block.) */
+.run { position: relative; align-self: center; margin-left: auto; display: flex; }
+.score[hidden], .delta[hidden], .cut[hidden] { display: none; }
+
+/* dock: plain paper. Its head only reads: the two tabs, then the count and the ceilings.
+   It keeps its height whichever tab is open: what does not fit scrolls inside it */
+.dock { grid-column: 1 / -1; display: flex; flex-direction: column; border-top: 1px solid var(--ink); min-height: 0; background: var(--paper); }
+.dock > .time, .dock > .result { flex: 1; min-height: 0; overflow: auto; align-content: start;
+                                scrollbar-width: thin; scrollbar-color: var(--dim) var(--paper); }
+.dock .tabs { height: 40px; padding: 0 14px; background-color: var(--paper); }
+.dock .tabs::before { display: none; }
+.dock .tab::before, .dock .tab::after { background: var(--paper2); }
+.runbox { align-self: center; display: none; align-items: center; gap: 12px; margin-left: 14px; white-space: nowrap; }
+.ok { color: var(--ok); }
+.score { font-size: var(--s-label); font-weight: var(--strong); }
+.delta { padding: 0 6px; border: 1px solid var(--ink); background: var(--issue-t); font-size: var(--s-label); line-height: 18px; }
+.meters { align-self: center; margin-left: auto; padding-left: 20px; display: flex; align-items: center; gap: 22px;
+          font-size: var(--s-label); line-height: 18px; color: var(--dim); min-width: 0; white-space: nowrap; }
+.meter { display: flex; align-items: center; gap: 7px; }
+.meter b { color: var(--ink); font-weight: normal; font-family: var(--mono); font-variation-settings: var(--mono-axes); }
+/* the count of a run that passed (there is no tick), and its change from the last one that passed */
+.meter.cycles .delta { color: var(--ink); }
+.meter.cycles b { font-weight: var(--strong); }
+.meter .barx { --fill: var(--bus); }
+.perfetto { display: inline-flex; align-items: center; gap: 4px; font-size: var(--s-label); color: var(--ink2); text-decoration: none; }
+.perfetto:hover { color: var(--ink); }
+.perfetto svg { width: 11px; height: 11px; }
+
+/* timeline: blocks with names. Every row's label is one size and one ink, centred on its lane */
+.time { display: grid; grid-template-columns: 104px minmax(0, 1fr); row-gap: 6px; padding: 8px 14px 6px 0; position: relative; min-width: 0; }
+.time > span { grid-column: 1; padding-left: 14px; color: var(--dim); white-space: nowrap; font-size: var(--s-label);
+               line-height: 10px; align-self: center; }
+.time > div { grid-column: 2; }
+.legend { display: flex; gap: 16px; align-items: center; margin-top: 0; font-size: var(--s-label); color: var(--dim); }
+.legend i { display: inline-block; position: relative; width: 14px; height: 10px; margin-right: 5px; vertical-align: -1px; border: 1px solid var(--ink); }
+.legend .perfetto { display: none; }
+.legend .cut { margin-left: auto; color: var(--ink); }   /* the trace stopped at its event limit */
+/* every lane one height, the pane's room shared between them (timeline.mjs sets --lane) */
+.lane { position: relative; height: var(--lane, 20px); border: 1px solid var(--ink); background: var(--paper); overflow: hidden; }
+.lane .is { min-width: 1px; }   /* an issue narrower than a pixel is a pixel (style.css's lanes take 2) */
+.lane i b { display: inline; }
+/* drawn from the run's trace by timeline.mjs; pressed and drawn across, a span opens; twice, the whole run */
+.time { user-select: none; }
+.time .lanes { cursor: crosshair; }
+.axis { position: relative; height: 16px; font-size: var(--s-fig); color: var(--dim); }
+.axis b { position: absolute; top: 1px; transform: translateX(-50%); font-weight: normal; white-space: nowrap; }
+.hair { position: relative; pointer-events: none; z-index: 3; }
+.hair i { position: absolute; top: 0; bottom: 16px; width: 1px; background: var(--ink); }
+.hair b { font-size: var(--s-fig); font-weight: var(--strong); background: var(--paper); white-space: nowrap; position: absolute; bottom: 0; padding: 0 4px; }
+/* the span a drag is drawing, while the pointer is down: the hair's ink through the sparsest
+   dither (style.css's --d2), between the two hairs */
+.hair .band { position: absolute; top: 0; bottom: 16px; background: var(--ink); image-rendering: pixelated;
+              -webkit-mask: var(--d2); mask: var(--d2); }
+
+/* result: the checks and what the kernel takes. Both tables are one kind of row: a dim label, an ink value */
+.result { display: none; grid-template-columns: auto auto minmax(0, 1fr); gap: 0 40px; padding: 14px 28px 12px 14px; align-items: start;
+          font-size: var(--s-label); }
+.result table { border-collapse: collapse; }
+.result td { padding: 4px 18px 4px 0; white-space: nowrap; }
+.result td:first-child { color: var(--dim); }
+.result td .ic { vertical-align: -1px; margin-right: 5px; }
+.result .takes td + td { text-align: right; padding-right: 0; }
+/* what a run that stopped, or did not compile, said: where it came from in the dim label
+   ink, then the words as they are in a code block drawn as the docs draw one (docs.css) */
+.result .msg { grid-column: 1 / -1; min-width: 0; padding-top: 4px; }
+.result .msg .from { color: var(--dim); padding-bottom: 6px; }
+.result .msg pre { margin: 0; max-width: 100%; overflow-x: auto; padding: 10px 14px; border: 1px solid var(--ink); background: var(--paper);
+                   font-family: var(--mono); font-variation-settings: var(--mono-axes); font-size: var(--s-body); line-height: 20px;
+                   tab-size: 8; scrollbar-width: thin; scrollbar-color: var(--dim) var(--paper); }
+
+/* which tab is open (desktop) */
+#l-prob:checked ~ .left .t-prob, #l-desc:checked ~ .left .t-desc, #l-sol:checked ~ .left .t-sol,
+#c-kern:checked ~ .centre .t-kern, #c-launch:checked ~ .centre .t-launch,
+#d-time:checked ~ .dock .t-time, #d-res:checked ~ .dock .t-res { font-weight: var(--strong); }
+#l-prob:checked ~ .left .t-prob::before, #l-prob:checked ~ .left .t-prob::after,
+#l-desc:checked ~ .left .t-desc::before, #l-desc:checked ~ .left .t-desc::after,
+#l-sol:checked ~ .left .t-sol::before, #l-sol:checked ~ .left .t-sol::after,
+#c-kern:checked ~ .centre .t-kern::before, #c-kern:checked ~ .centre .t-kern::after,
+#c-launch:checked ~ .centre .t-launch::before, #c-launch:checked ~ .centre .t-launch::after,
+#d-time:checked ~ .dock .t-time::before, #d-time:checked ~ .dock .t-time::after,
+#d-res:checked ~ .dock .t-res::before, #d-res:checked ~ .dock .t-res::after { background: var(--paper); }
+#l-prob:checked ~ .left .b-prob, #l-desc:checked ~ .left .b-desc, #l-sol:checked ~ .left .b-sol { display: block; }
+#c-kern:checked ~ .centre .src, #c-launch:checked ~ .centre .js { display: flex; }
+#d-res:checked ~ .dock .time { display: none; }
+#d-res:checked ~ .dock .result { display: grid; }
+
+.ptabs { display: none; }
+
+/* the left pane: open on a wide screen, folded in between, until its handle is pressed */
+@media (min-width: 1101px) {
+  #lc:checked ~ .left { width: 41px; }
+  #lc:checked ~ .left > .leftcol { display: none; }
+  #lc:checked ~ .left > .rail { display: flex; }
+  #lc:checked ~ .left .handle .shut { display: none; }
+  #lc:checked ~ .left .handle .open { display: block; }
+  #lc:checked ~ .left .handle { cursor: pointer; }
+}
+@media (min-width: 701px) and (max-width: 1100px) {
+  #lc:not(:checked) ~ .left { width: 41px; }
+  #lc:not(:checked) ~ .left > .leftcol { display: none; }
+  #lc:not(:checked) ~ .left > .rail { display: flex; }
+  #lc:not(:checked) ~ .left .handle .shut { display: none; }
+  #lc:not(:checked) ~ .left .handle .open { display: block; }
+  #lc:not(:checked) ~ .left .handle { cursor: pointer; }
+  .centre .tabs { padding: 0 6px 0 8px; gap: 3px; }
+  .centre .tab { padding: 0 13px 0 8px; }
+  .code { tab-size: 2; font-size: var(--s-label); }
+  .code code { padding: 0 6px 0 8px; }
+  .meters { gap: 16px; }
+  .result { gap: 0 24px; }
+}
+@media (max-width: 1340px) { .meters .more { display: none; } }
+@media (max-width: 960px) { .meters .mid { display: none; } }
+/* the narrowest dock head before the phone's: a shorter bar, a shorter link, closer set */
+@media (min-width: 701px) and (max-width: 840px) {
+  .dock .tab { padding: 0 13px 0 8px; }
+  .meter.cycles .delta { display: none; }
+  .run .key.go { padding: 0 12px; }
+  .meters { gap: 12px; padding-left: 12px; }
+  .meters .barx.wide { width: 48px; }
+  .perfetto .long { display: none; }
+}
+@media (min-width: 1440px) { .left { width: var(--left, 338px); } }
+
+@media (max-width: 700px) {
+  .app { display: flex; flex-direction: column; }
+  /* the top bar: name, the three links, the theme key */
+  .top { flex: none; height: 40px; padding: 0 10px; gap: 6px; }
+  .brand { gap: 6px; }
+  .die { width: 14px; height: 14px; }
+  .top h1 { font-size: 14px; }
+  .top nav { gap: 9px; }
+  .theme { width: 24px; height: 24px; margin-left: 1px; }
+
+  .ptabs { display: flex; gap: 2px; padding: 0 6px; }
+  .ptabs .tab { padding: 0 12px 0 7px; }
+  .pane { display: none; border: 0; flex: 1; min-height: 0; width: auto; }
+  .pane + .pane { border-left: 0; }
+  .handle, .split { display: none; }
+  .code { tab-size: 2; }
+  .tabs, .left .tabs { padding: 0 8px 0 6px; }
+  .left .body { padding-left: 15px; }
+
+  /* the dock's head is the bottom bar on every tab: Run and the count under the thumb */
+  .dock { display: flex; flex: none; border-top: 0; min-height: 0; }
+  .dock .tabs { order: 2; height: 46px; padding: 0 10px; border-bottom: 0; border-top: 1px solid var(--ink); background-color: var(--bar); align-items: center; }
+  .dock .tabs .tab, .dock .tabs .meters { display: none; }
+  .run { display: none; }
+  .runbox { display: flex; flex: 1; margin-left: 0; }
+  .runbox .delta { margin-left: auto; }
+
+  #p-prob:checked ~ .left, #p-kern:checked ~ .centre, #p-asm:checked ~ .right { display: flex; }
+  #p-time:checked ~ .dock, #p-res:checked ~ .dock { flex: 1; }
+  #p-prob:checked ~ .ptabs .t-pprob, #p-kern:checked ~ .ptabs .t-pkern, #p-asm:checked ~ .ptabs .t-pasm,
+  #p-time:checked ~ .ptabs .t-ptime, #p-res:checked ~ .ptabs .t-pres { font-weight: var(--strong); }
+  #p-prob:checked ~ .ptabs .t-pprob::before, #p-prob:checked ~ .ptabs .t-pprob::after,
+  #p-kern:checked ~ .ptabs .t-pkern::before, #p-kern:checked ~ .ptabs .t-pkern::after,
+  #p-asm:checked ~ .ptabs .t-pasm::before, #p-asm:checked ~ .ptabs .t-pasm::after,
+  #p-time:checked ~ .ptabs .t-ptime::before, #p-time:checked ~ .ptabs .t-ptime::after,
+  #p-res:checked ~ .ptabs .t-pres::before, #p-res:checked ~ .ptabs .t-pres::after { background: var(--paper); }
+
+  /* timeline tab: the horizontal one, scrolling sideways in a box of its own (the mock's
+     vertical one is not built) */
+  .dock .time, .dock .result, #d-res:checked ~ .dock .result { display: none; }
+  #p-time:checked ~ .dock .time { display: grid; flex: 1; min-height: 0; overflow: auto; align-content: start;
+                                  padding: 10px 10px 12px 0; scrollbar-width: thin; scrollbar-color: var(--dim) var(--paper); }
+  .time > span { padding-left: 10px; }
+  .time { grid-template-columns: 88px minmax(0, 1fr); }
+  .time > div:not(.legend) { min-width: 640px; }
+  .legend { gap: 10px; flex-wrap: wrap; }
+  .legend .perfetto { display: inline-flex; margin-left: auto; }
+  #p-res:checked ~ .dock .result { display: block; padding: 14px 16px 24px; overflow: auto; flex: 1; }
+  .result table + table, .result table + .msg { margin-top: 12px; }
+  .result .msg pre { padding: 8px 10px; font-size: var(--s-label); tab-size: 4; }
+  .result td:first-child { width: 88px; }
+  .result .takes td + td { text-align: left; }
+}

@@ -1,0 +1,124 @@
+// The machine, in a module worker so that a kernel that never stops cannot hold the page
+// (Stop ends this worker; the page starts another). One message in: { kernel, launch }, the
+// texts of kernel.qtx and launch.js. One message out: what main.mjs draws. Its kind is
+// "done", or for an error where the error came from: "compile" (qtxc), "machine" (the run
+// threw: a PANIC, the cycle cap), "launch" (launch.js) or "page" (this worker itself).
+//
+// The launch script's contract (web/launch/vadd.mjs is one): its default export is called
+// with this module's nanosm API, the kernel's text and { profile, trace: true }; it sets up
+// memory, runs, checks the answer and returns { passed, checks }, each check
+// { name, ok, value, detail }. The cycles, counters, trace and register count shown are read
+// here from the run itself, not from what the script returns, and the bus ceiling from the
+// profile the script gave that run's Launch.
+
+import * as nanosm from "./nanosm.mjs";
+import { timelineRows } from "./trace.mjs";
+
+const ready = (async () => {
+    await nanosm.load(new URL("nanosm_wasm.mjs", import.meta.url));
+    const response = await fetch(new URL("nanosm-v0.json", import.meta.url));
+    if (!response.ok) throw new Error(`nanosm-v0.json: ${response.status}`);
+    return response.text();
+})();
+
+// The bus's bytes per core cycle that a profile declares (its JSON, as text or bytes).
+function declaredBus(profile) {
+    const data = JSON.parse(typeof profile === "string" ? profile : new TextDecoder().decode(profile));
+    return data.gmem.bus_bytes_per_dram_tick * data.gmem.dram_clock_hz / data.core.clock_hz;
+}
+
+// Every run the script makes, recorded as it returns (trace on, whatever the script asked),
+// with the bus of the profile that Launch was given. Every Result is kept in `results` so
+// that handle() closes it, whatever the script does after the run.
+function recordingApi(runs, results) {
+    class Launch extends nanosm.Launch {
+        run(options = {}) {
+            let result;
+            try {
+                result = super.run({ ...options, trace: true });
+            } catch (error) {
+                error.machine = true;
+                throw error;
+            }
+            results.push(result);
+            runs.push({
+                warps: this.warps,
+                cycles: result.cycle,
+                summary: result.summary,
+                traceJson: result.traceJson,
+                registers: JSON.parse(result.session.launchImage).kernel.register_count,
+                busDeclared: declaredBus(this.profile),
+                // the kernel's barriers (name, address, bytes, count), to name the one a wait is on
+                barriers: (this.info.sections ?? []).filter((section) => section.kind === "mbar"),
+            });
+            return result;
+        }
+    }
+    return { ...nanosm, Launch };
+}
+
+// "name   value" and "name: k=v k=v" lines of the run's summary (src/machine/trace.cpp).
+function summaryValue(summary, pattern) {
+    const found = pattern.exec(summary);
+    return found === null ? null : Number(found[1]);
+}
+
+async function handle({ kernel, launch }) {
+    const profile = await ready;
+    let asm;
+    try {
+        asm = nanosm.qtxAsm(profile, kernel);
+    } catch (error) {
+        const line = /\bline (\d+)/.exec(error.message);
+        return { kind: "compile", message: error.message, line: line ? Number(line[1]) : null };
+    }
+
+    const url = URL.createObjectURL(new Blob([launch], { type: "text/javascript" }));
+    const runs = [];
+    const results = [];
+    let answer;
+    const started = performance.now();
+    try {
+        const script = await import(url);
+        answer = await script.default(recordingApi(runs, results), kernel, { profile, trace: true });
+    } catch (error) {
+        return { kind: error.machine ? "machine" : "launch", message: String(error.message ?? error), asm };
+    } finally {
+        URL.revokeObjectURL(url);
+        // every Result the script made is closed here, returned or not, the script
+        // finished or threw (closing one twice does nothing)
+        for (const result of results) {
+            try { result.close(); } catch { /* the module could not close it: nothing more to do */ }
+        }
+    }
+    const milliseconds = performance.now() - started;
+    const run = runs.at(-1);
+    if (run === undefined) return { kind: "launch", message: "launch.js did not run the kernel", asm };
+
+    return {
+        kind: "done",
+        asm,
+        passed: Boolean(answer?.passed),
+        checks: (answer?.checks ?? []).map(({ name, ok, value, detail }) =>
+            ({ name: String(name), ok: Boolean(ok), value: String(value ?? ""), detail: detail ? String(detail) : null })),
+        cycles: run.cycles,
+        warps: run.warps,
+        registers: run.registers,
+        busBytes: summaryValue(run.summary, /^gmem: .*\bbytes=(\d+)/m),
+        busDeclared: run.busDeclared,
+        issue: summaryValue(run.summary, /^issue utilization\s+([\d.]+)%/m),
+        timeline: timelineRows(run.traceJson, run.warps, run.barriers),
+        traceJson: run.traceJson,
+        milliseconds,
+    };
+}
+
+self.onmessage = async ({ data }) => {
+    let reply;
+    try {
+        reply = await handle(data);
+    } catch (error) {
+        reply = { kind: "page", message: String(error.message ?? error) };
+    }
+    self.postMessage(reply);
+};

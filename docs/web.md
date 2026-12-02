@@ -68,7 +68,8 @@ files themselves. First call `await load(url)` with the URL of `nanosm_wasm.mjs`
   struct format `e` does (round to nearest even; it refuses a number too large for fp16).
 - The C API underneath: `Session` (`fromQtx`, `fromImage`, `run`, `cycle`, `summary`,
   `traceJson`, `launchImage`, `readGmem`, `readShmem`, `close`), `kernelInfo`,
-  `encodeTmaDescriptor` and `lastError`, plus the constants `OK`, `INVALID_HANDLE`,
+  `qtxAsm(profile, kernel)` (the scheduled assembly qtxc writes), `encodeTmaDescriptor`
+  and `lastError`, plus the constants `OK`, `INVALID_HANDLE`,
   `SIZE_ERROR`, `TRACE_TIMELINE` and `TRACE_DEBUG`.
 
 Every error throws an `Error` carrying the C API's message, which is the same text Python
@@ -77,9 +78,9 @@ raises.
 ## The site
 
 `web/site/` is the landing page as plain files: `index.html`, `style.css`, the two faces
-in `fonts/` (each with its licence beside it) and the figure's four pictures in `img/`.
-There is no build step and no script. Every address in it is relative, so it works at a
-server's root and under a sub-path alike. To look at it, from the repository root:
+in `fonts/` (each with its licence beside it) and the figure's four pictures in `img/`,
+and the playground in `playground/` (below). The landing page has no script. Every address
+in the site is relative, so it works at a server's root and under a sub-path alike. To look at it, from the repository root:
 
     python -m http.server --directory web/site --bind 127.0.0.1 8000
 
@@ -87,3 +88,95 @@ and open http://127.0.0.1:8000/.
 
 It is not published yet. When it is, it will be a GitHub Pages project page at
 https://duck2.github.io/nanosm/, deployed by a job of the workflow on a push to master.
+
+### The docs
+
+`design.md` and the six files in `docs/` are pages of the site too, built by pandoc
+(3.1.3, the version Ubuntu 24.04 installs from apt) from three files:
+
+- `web/docs-template.html`: the page. The landing page's top bar, then a pane with the
+  list of the pages and the page's contents, and the text. The list is written by hand.
+- `web/site/docs.css`: what reading needs on top of `style.css` (the measure, headings,
+  code, tables, footnotes, the pane and the phone's layout).
+- `web/docs-filter.lua`: the list of the pages with their titles; links between them
+  are pointed at the built pages, a link to `README.md` at the repository's front page
+  on GitHub, and a link to any other file of the repository at that file on GitHub; a
+  page or `README.md` named as code in the text (`` `docs/qtx.md` ``) becomes a link
+  too; HTML comments are dropped; `design.md` stops at its heading "ignore below
+  this!!! old content".
+
+A page is named after its source: `docs/qtx.md` is `docs/qtx.html`, `design.md` is
+`docs/design.html` (the filter takes `design.md` from the root or from `docs/`; if it
+moves into `docs/`, drop the word `design.md` from the loop below). The markdown is read as GitHub reads it (`-f gfm`), so an anchor
+that works on GitHub works on the site. The output goes to `_site/`, which is not
+committed: `web/site` copied, and the pages in `_site/docs/`. From the repository root,
+in a POSIX shell (WSL on Windows):
+
+    mkdir -p _site/docs
+    cp -r web/site/. _site/
+    cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
+      build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
+      kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx _site/playground/
+    for src in design.md docs/*.md; do
+      pandoc "$src" -f gfm --toc --no-highlight --template web/docs-template.html \
+        --lua-filter web/docs-filter.lua -o "_site/docs/$(basename "$src" .md).html"
+    done
+    python -m http.server --directory _site --bind 127.0.0.1 8000
+
+and open http://127.0.0.1:8000/docs/design.html. The publish job runs the same lines. The
+`cp` line needs the Release build of `build_wasm` (above). Serve it from WSL, not from
+Windows' Python: that one takes `.mjs` to be `text/plain` (from the registry), and a
+browser does not run a module sent as that, so the playground stays empty.
+
+To add a page: put the markdown in `docs/`, add a row with its title to the list at
+the top of `web/docs-filter.lua` (the build stops with an error naming any `docs/*.md`
+that is not in it), and add its entry to the list in `web/docs-template.html`.
+
+### The playground
+
+`web/site/playground/` is a page where a visitor edits a kernel and its launch, runs them
+and sees the cycles, the scheduled assembly and a timeline from the run's trace. Three
+problems so far, the three kernels with a JavaScript launch: vector add, the TMA pipeline
+and the tensor core matmul. Picking one loads its kernel, launch and description and
+clears the last run; a visitor's edits to each are kept while the page stays open. Plain ES
+modules, no framework and no build step:
+
+- `index.html` and `playground.css` (on top of `../style.css`).
+- `main.mjs`: the page; `editor.mjs`: the two editors; `asm.mjs`: kernel.asm;
+  `timeline.mjs`: the timeline; `trace.mjs`: the trace cut down to the timeline's rows;
+  `panes.mjs`: the dividers a visitor drags (the sizes are kept in the browser's
+  localStorage, and the page works without it).
+- `worker.mjs`: the machine, in a module worker (Stop ends it and starts another).
+- `vendor/codemirror.mjs`: CodeMirror 6 as one file, with `codemirror-LICENSE.txt`.
+
+The `cp` line above puts beside them what the page loads at run time: `nanosm.mjs`, the
+WebAssembly module, the profile, and each problem's kernel and launch module
+(`kernels/vadd.qtx` and `web/launch/vadd.mjs`, `kernels/pipeline_tma.qtx` and
+`web/launch/pipeline_tma.mjs`, `docs/examples/tensor-core/matmul.qtx` and
+`web/launch/matmul.mjs`). The page loads nothing from another origin; "View in Perfetto"
+opens https://ui.perfetto.dev and hands it the trace.
+
+A launch script is a module whose default export gets the nanosm module, the kernel's
+text and options (`profile`, `trace`, ...); it sets up memory, runs, checks the answer
+and returns `{passed, checks, launch, result}`. Each problem has one, shared by the page
+and Node: the playground shows it as launch.js and runs it in the worker, and the Node
+launch runs it (`web/launch/vadd.mjs` under `vadd.launch.mjs`, `pipeline_tma.mjs` under
+`pipeline_tma.launch.mjs`, `matmul.mjs` under `matmul.launch.mjs`). The vector add launch
+names no warp count unless its caller does: `kernels/vadd.qtx` has no `.warps` line, so
+the page puts `.warps 1` at the top of the kernel it starts from, and `vadd.launch.mjs`
+passes four (`--warps`). The other two kernels declare their own (`.warps 2`, `.warps 1`).
+The worker reads the cycles, counters, trace and register count from the run itself, not
+from what the script returns, and the bus ceiling and the kernel's barriers (to name the
+barrier a wait is on) from that run's `Launch`. It closes every `Result` the script made,
+whether the script returned or threw.
+
+`vendor/codemirror.mjs` was bundled from `web/codemirror-entry.mjs` with esbuild 0.28.2,
+from @codemirror/state 6.7.6, view 6.44.2, language 6.13.1, commands 6.11.2 and
+legacy-modes 6.5.5, and @lezer/highlight 1.2.5 (with what they pull in: the licence
+file lists each package and version). From the repository root, in a POSIX shell:
+
+    npm install --no-save --prefix /tmp/cm @codemirror/state@6.7.6 @codemirror/view@6.44.2 \
+      @codemirror/language@6.13.1 @codemirror/commands@6.11.2 @codemirror/legacy-modes@6.5.5 \
+      @lezer/highlight@1.2.5 esbuild@0.28.2
+    NODE_PATH=/tmp/cm/node_modules /tmp/cm/node_modules/.bin/esbuild web/codemirror-entry.mjs \
+      --bundle --format=esm --minify --legal-comments=none --outfile=web/site/playground/vendor/codemirror.mjs

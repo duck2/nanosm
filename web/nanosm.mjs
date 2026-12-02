@@ -108,6 +108,14 @@ export function kernelInfo(profileJson, qtxSource) {
         stringResult((output, capacity) => module._nanosm_qtx_kernel_info(...inputs, output, capacity)));
 }
 
+// The scheduled assembly qtxc makes of a qtx kernel, as text (src/qtxc/qtxc.hpp
+// emit_asm).
+export function qtxAsm(profileJson, qtxSource) {
+    const module = api();
+    return withInputs([profileJson, qtxSource], (inputs) =>
+        stringResult((output, capacity) => module._nanosm_qtx_asm(...inputs, output, capacity)));
+}
+
 export class Session {
     constructor(handle) {
         if (handle === INVALID_HANDLE) throw new Error(lastError());

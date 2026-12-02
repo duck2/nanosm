@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en" data-theme="paper">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>nanosm playground</title>
+<!--
+  The playground (docs/web.md, "The playground"). The look is the owner's static page,
+  trash/web-claude-30-11/nanosm-playground.html (mock 9c, Claude Fable 5.2, 2026-11-30);
+  the tabs, the left pane's fold and the theme are still its CSS switches. main.mjs fills
+  it from real runs: the machine runs in worker.mjs.
+-->
+<link rel="preload" href="../fonts/recursive.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../fonts/departure-mono.woff" as="font" type="font/woff" crossorigin>
+<link rel="stylesheet" href="../style.css">
+<link rel="stylesheet" href="playground.css">
+<script type="module" src="main.mjs"></script>
+</head>
+<body>
+<div class="app">
+
+  <!-- switches: left tab, centre tab, dock tab, the left pane's fold, theme, phone tab -->
+  <input type="radio" name="l" id="l-prob"><input type="radio" name="l" id="l-desc" checked><input type="radio" name="l" id="l-sol">
+  <input type="radio" name="c" id="c-kern" checked><input type="radio" name="c" id="c-launch">
+  <input type="radio" name="d" id="d-time" checked><input type="radio" name="d" id="d-res">
+  <input type="checkbox" id="lc">
+  <input type="checkbox" id="theme">
+  <input type="radio" name="p" id="p-prob"><input type="radio" name="p" id="p-kern" checked><input type="radio" name="p" id="p-asm">
+  <input type="radio" name="p" id="p-time"><input type="radio" name="p" id="p-res">
+
+  <header class="top">
+    <div class="brand">
+      <svg class="die" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
+        <rect x="1" y="1" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"/>
+        <rect x="4" y="4" width="3" height="3" fill="currentColor"/>
+        <rect x="9" y="4" width="3" height="3" fill="currentColor" opacity="0.45"/>
+        <rect x="4" y="9" width="3" height="3" fill="currentColor" opacity="0.45"/>
+        <rect x="9" y="9" width="3" height="3" fill="currentColor"/>
+      </svg>
+      <h1>nanosm</h1>
+    </div>
+    <nav>
+      <a href="../">About</a>
+      <a href="https://github.com/duck2/nanosm">GitHub</a>
+      <a class="at m">@b2_4814b920</a>
+      <label class="theme" for="theme" title="Theme">
+        <svg class="ic moon" viewBox="0 0 12 12"><path d="M10.6 7.6A5 5 0 0 1 4.4 1.4a5 5 0 1 0 6.2 6.2z"/></svg>
+        <svg class="ic sun" viewBox="0 0 12 12" shape-rendering="crispEdges"><path d="M4 4h4v4h-4zM5 0h2v2h-2zM5 10h2v2h-2zM0 5h2v2h-2zM10 5h2v2h-2zM1 1h2v2h-2zM9 1h2v2h-2zM1 9h2v2h-2zM9 9h2v2h-2z"/></svg>
+      </label>
+    </nav>
+  </header>
+
+  <div class="tabs ptabs">
+    <label class="tab t-pprob" for="p-prob">Problem</label><label class="tab t-pkern" for="p-kern">Kernel</label><label class="tab t-pasm" for="p-asm">Assembly</label><label class="tab t-ptime" for="p-time">Timeline</label><label class="tab t-pres" for="p-res">Result</label>
+  </div>
+
+  <aside class="pane left">
+    <label class="rail" for="lc" title="Expand"><span>Problem</span></label>
+    <div class="leftcol">
+    <div class="tabs">
+      <label class="tab t-prob" for="l-prob">Problems</label><label class="tab t-desc" for="l-desc">Description</label><label class="tab t-sol" for="l-sol">Solutions</label>
+    </div>
+    <div class="body">
+      <div class="b-prob">
+        <!-- a problem with data-problem is live (main.mjs loads it), one without is inert -->
+        <ul class="plist">
+          <li class="on" data-problem="vadd">Vector add</li>
+          <li data-problem="pipeline_tma">TMA pipeline</li>
+          <li data-problem="matmul">Small matmul</li>
+          <li>Flash attention</li>
+        </ul>
+      </div>
+      <div class="b-desc">
+        <div data-problem="vadd">
+          <h2>Vector add</h2>
+          <p>Add two vectors of 8,192 floats and store the sum.</p>
+          <p>Does loading B need to wait for A?</p>
+        </div>
+        <div data-problem="pipeline_tma" hidden>
+          <h2>TMA pipeline</h2>
+          <p>A double-buffered vector add, C = A + B, with a TMA producer warp and a SIMT consumer warp.</p>
+        </div>
+        <div data-problem="matmul" hidden>
+          <h2>Small matmul</h2>
+          <p>C = A x B on the tensor core: A is 32 x 16 fp16, B is 16 x 64 fp16 and C is 32 x 64 fp32.</p>
+        </div>
+      </div>
+      <div class="b-sol">
+        <table>
+          <tr><th>Kernel</th><th>cy</th><th>Passed</th></tr>
+        </table>
+      </div>
+    </div>
+    </div>
+    <label class="handle" for="lc" title="Fold"><svg class="ic line shut" viewBox="0 0 12 12"><path d="M8 1.5 3.5 6 8 10.5"/></svg><svg class="ic line open" viewBox="0 0 12 12"><path d="M4 1.5 8.5 6 4 10.5"/></svg></label>
+  </aside>
+
+  <section class="pane centre">
+    <div class="tabs">
+      <label class="tab m t-kern" for="c-kern">kernel.qtx</label><label class="tab m t-launch" for="c-launch">launch.js</label>
+      <div class="run"><button class="key go"><svg class="ic" viewBox="0 0 12 12" shape-rendering="crispEdges" aria-hidden="true"><path d="M2 1v10l9-5z"/></svg>Run</button></div>
+    </div>
+    <div class="srcbody">
+      <div class="ed src"></div>
+      <div class="ed js"></div>
+    </div>
+  </section>
+
+  <section class="pane right">
+    <div class="split col"></div>
+    <div class="tabs">
+      <span class="tab m on">kernel.asm</span>
+    </div>
+    <ol class="code asm"></ol>
+  </section>
+
+  <section class="dock">
+    <div class="split row"></div>
+    <div class="tabs">
+      <label class="tab t-time" for="d-time">Timeline</label><label class="tab t-res" for="d-res">Result</label>
+      <div class="runbox"><button class="key go"><svg class="ic" viewBox="0 0 12 12" shape-rendering="crispEdges" aria-hidden="true"><path d="M2 1v10l9-5z"/></svg>Run</button><span class="score" hidden></span><span class="delta" hidden></span></div>
+      <div class="meters">
+        <span class="meter cycles">Cycles <b>-</b><span class="delta" hidden></span></span>
+        <span class="meter bus">Bus <span class="barx wide"><i></i></span><b>-</b></span>
+        <span class="meter mid issue">Issue <span class="barx wide"><i></i></span><b>-</b></span>
+        <span class="meter more">Tensor core <span class="barx wide"></span><b>-</b></span>
+        <span class="meter more">Shmem <span class="barx wide"></span><b>-</b></span>
+        <a href="#" class="perfetto"><span class="long">View in </span>Perfetto<svg class="ic line" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5h5v5M9.2 2.8 3 9"/></svg></a>
+      </div>
+    </div>
+
+    <div class="time">
+      <span style="grid-row:1"></span>
+      <div class="legend" style="grid-row:1"><span><i class="is"></i>Issue</span><span hidden><i class="ho"></i>Barrier wait</span><span><i class="mv"></i>Bus</span><span class="cut" hidden>Trace truncated</span><a href="#" class="perfetto">Perfetto<svg class="ic line" viewBox="0 0 12 12" aria-hidden="true"><path d="M4.5 2.5h5v5M9.2 2.8 3 9"/></svg></a></div>
+    </div>
+
+    <div class="result">
+      <table class="checks"></table>
+      <table class="takes"></table>
+    </div>
+  </section>
+
+</div>
+</body>
+</html>
