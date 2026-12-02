@@ -85,6 +85,15 @@ jobs:
             cycles="$cycles $name=$(awk '$1 == "cycles" { print $2; exit }' launch.txt)"
           done
           echo "wasm=${cycles# }" >> "$GITHUB_OUTPUT"
+      - name: Keep the module for the pages job
+        uses: actions/upload-artifact@v7
+        with:
+          name: nanosm-wasm
+          path: |
+            build_wasm/nanosm_wasm.mjs
+            build_wasm/nanosm_wasm.wasm
+          if-no-files-found: error
+          retention-days: 7
 
   cycles:
     name: Same cycles, native and WebAssembly
@@ -99,8 +108,8 @@ jobs:
           printf 'gcc   %s\nwasm  %s\n' "$NATIVE" "$WASM"
           test -n "$NATIVE" && test "$NATIVE" = "$WASM"
 
-  # The site (docs/web.md): web/site, the doc pages beside it and the playground, which
-  # needs the WebAssembly module, so this job builds that target again.
+  # The site (docs/web.md): web/site, the doc pages beside it and the playground, with
+  # the WebAssembly module the wasm job built.
   pages:
     name: Publish the site to GitHub Pages
     needs: [native, wasm, cycles]
@@ -118,23 +127,17 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
-      - name: Install pandoc and Ninja
+      - name: Install pandoc
         run: |
           sudo apt-get update
-          sudo apt-get install -y pandoc ninja-build
+          sudo apt-get install -y pandoc
           pandoc --version | head -n 1
-      - name: Install Emscripten
-        run: |
-          version="$(tr -d '[:space:]' < web/emsdk-version)"
-          git clone --depth 1 --branch "$version" https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
-          "$RUNNER_TEMP/emsdk/emsdk" install "$version"
-          "$RUNNER_TEMP/emsdk/emsdk" activate "$version"
-      - name: Build the WebAssembly module
-        run: |
-          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
-          emcmake cmake -S . -B build_wasm -G Ninja -DCMAKE_BUILD_TYPE=Release -DNANOSM_WERROR=ON
-          cmake --build build_wasm --target nanosm_wasm
-          ls -l build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm
+      - name: Fetch the module
+        uses: actions/download-artifact@v8
+        with:
+          name: nanosm-wasm
+          path: build_wasm
+      - run: ls -l build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm
       - name: Build the site
         run: |
           mkdir -p _site/docs _site/playground/licenses
