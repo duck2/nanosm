@@ -1,0 +1,721 @@
+; FlashAttention on 32-row query tiles for an arbitrary number of 64-key blocks
+; (BLOCKS >= 2): Q[64,64], K/V[64*BLOCKS,64], fp16 inputs, fp32 output and
+; accumulators, six warps. Reuses double-buffered K/V tiles (KBUF[2], VBUF[2])
+; and single-buffered per-tile P tiles (PBUF[2]) in a steady-state ping-pong
+; loop so the tensor core, TMA loads, and softmax warps overlap across blocks.
+;
+; Warps:
+;   0     TMA producer: loads Q0, K(0), Q1, then loops V(b), K(b+1) for
+;         b = 0..BLOCKS-2 and V(BLOCKS-1), then stores O0 and O1
+;   1     MMA issuer: prologue S(0,0), S(1,0); steady-state loop of
+;         O(0,b), S(0,b+1), O(1,b), S(1,b+1) for b = 0..BLOCKS-2; epilogue
+;         O(0,BLOCKS-1), O(1,BLOCKS-1)
+;   2, 3  softmax + online O rescale for query tile 0 (rows 0..15, 16..31)
+;   4, 5  softmax + online O rescale for query tile 1 (rows 32..47, 48..63)
+;
+; Why this ping-pong order:
+; - After S(0,b+1) commits S_READY[0], the tensor core runs O(1,b) and S(1,b+1)
+;   (2,176 cycles) before O(0,b+1) needs P_READY[0] from tile 0's workers.
+; - O(0,b) ran BEFORE S(0,b+1) in the single in-order MMA queue, so when tile 0's
+;   workers wake on S_READY[0] for block b+1, O(0,b) has already finished reading
+;   PBUF[0] and writing O[0]: PBUF needs only one tile per query tile (PBUF[2]),
+;   and the workers' O_DONE probe before CORRECT_O succeeds immediately.
+; - Dedicated two-barrier handshakes (K_LANDED[2]/K_FREE[2], V_LANDED[2]/V_FREE[2])
+;   reuse KBUF[2] and VBUF[2] across all BLOCKS without ABA races.
+; - OSTAGE[2] lies over QBUF and KBUF[0]: tile t's workers write it only after
+;   O_DONE[t] of block BLOCKS-1, which retires after every score matmul S(*,*).
+
+.tmem  S[2],      rows=32, cols=64   ; scores, query tile t
+.tmem  O[2],      rows=32, cols=64   ; output numerator, query tile t
+
+.shmem QBUF[2],   rows=32, cols=64, elem=2   ; Q, query tile t (resident)
+.shmem KBUF[2],   rows=64, cols=64, elem=2   ; K, double-buffered (slot b & 1)
+.shmem VBUF[2],   rows=64, cols=64, elem=2   ; V, double-buffered, transposed (slot b & 1)
+; P for query tile t: one buffer per query tile (PBUF[0], PBUF[1]), aligned to
+; 16 rows so each worker's swizzle64 row constant matches the address.
+.shmem PBUF[2],   rows=32, cols=64, elem=2, align=16 * PBUF.row_bytes
+.shmem OSTAGE[2], rows=32, cols=64, elem=4, align=16 * OSTAGE.row_bytes, over=QBUF, KBUF[0]
+; Final per-row statistics (row max, denominator) for diagnostics.
+.shmem STATS,     bytes=512, align=4
+.equ   STAT_FIELD, 64 * 4
+
+.warps  6
+.param  desc QDESC
+.param  desc KDESC
+.mbar Q_LANDED[2], expect 1  ; TMA load of Q(t), phase 0 only
+.mbar K_LANDED[2], expect 1  ; TMA load of K(b) into slot b & 1, phase (b >> 1) & 1
+.mbar K_FREE[2],   expect 1  ; commit after S(1,b) frees KBUF[b & 1], opposite initial parity
+.mbar V_LANDED[2], expect 1  ; TMA load of V(b) into slot b & 1, phase (b >> 1) & 1
+.mbar V_FREE[2],   expect 1  ; commit after O(1,b) frees VBUF[b & 1], opposite initial parity
+.mbar S_READY[2],  expect 1  ; commit after S(t,b), phase b & 1
+.mbar P_READY[2],  expect 2  ; tile t's workers wrote P(t,b) and corrected O(t), phase b & 1
+.mbar O_DONE[2],   expect 1  ; commit after O(t,b), phase b & 1
+.mbar O_STAGED[2], expect 2  ; tile t's workers staged normalized output in OSTAGE[t]
+.mbar O_STORED,    expect 1  ; both output TMA stores count down one phase
+.param  u32  BLOCKS          ; number of 64-key blocks (>= 2)
+.param  desc VDESC
+.param  desc ODESC
+.reg   %col<8>
+.ureg  %coord<2>
+
+        usread %warp, WARP_ID
+        usetp.eq.u32 p0, %warp, 0
+@p0     bra.uni PRODUCER
+        usetp.eq.u32 p0, %warp, 1
+@p0     bra.uni ISSUER
+
+; ---- softmax workers: warp 2 + w, w = 0..3, query tile t = w / 2 ----
+        ld.param.u32 %blocks_v, [BLOCKS]
+        r2ur  %blocks, %blocks_v
+        uaddi %w, %warp, -2
+        ushri %tile, %w, 1         ; t = 0 or 1
+        ushli %tile8, %tile, 3     ; 8 * t: barrier stride
+        ushli %first_row, %w, 4    ; 16 * w: this warp's first query row
+        sread %lane, LANE_ID
+        ur2r  %row, %first_row
+        add   %row, %lane, %row    ; query row 0..63
+        ushli %rows_at, %first_row, log2(S.row_words)
+        uaddi %s_rows, %rows_at, S
+        shli  %stats, %row, 2
+        addi  %stats, %stats, STATS
+        umov  %scale_bits, 0.180336878 ; log2(e) / sqrt(64)
+        umov  %neg_inf_bits, -inf
+        ur2r  %scale, %scale_bits
+        ur2r  %max, %neg_inf_bits
+        ur2r  %neg_inf, %neg_inf_bits
+        mov   %denom, 0
+        umov  %block, 0
+        uaddi %s_ready, %tile8, S_READY
+        uaddi %p_ready, %tile8, P_READY
+        uaddi %o_done, %tile8, O_DONE
+        uaddi %o_staged, %tile8, O_STAGED
+        uaddi %s_end, %s_rows, S.row_words
+        uaddi %o_rows, %rows_at, O
+        uaddi %o_end, %o_rows, O.row_words
+; PBUF[0] holds rows 0..31, PBUF[1] holds rows 32..63 (contiguous array of 32-row tiles).
+        shli  %p_row, %row, log2(PBUF.row_bytes)
+        addi  %p_row, %p_row, PBUF
+        andi  %shuffle, %row, 3
+        shli  %shuffle, %shuffle, 4
+        andi  %tmp, %row, 12
+        or    %shuffle, %shuffle, %tmp
+
+WORK_BLOCK:
+        uandi %par, %block, 1
+S_WAIT:
+        mbar.try_wait p1, [%s_ready], %par
+@!p1    bra.uni S_WAIT
+
+; Pass 1: row max across 64 keys in eight running chains.
+        addi  %m0, %neg_inf, 0
+        addi  %m1, %neg_inf, 0
+        addi  %m2, %neg_inf, 0
+        addi  %m3, %neg_inf, 0
+        addi  %m4, %neg_inf, 0
+        addi  %m5, %neg_inf, 0
+        addi  %m6, %neg_inf, 0
+        addi  %m7, %neg_inf, 0
+        umov  %walk, %s_rows
+ROW_MAX:
+        acc.ld.v8 %col0, [%walk, S.row_words]
+        uaddi %walk, %walk, 8
+        usetp.lt.u32 p2, %walk, %s_end
+        fmax  %m0, %m0, %col0
+        fmax  %m1, %m1, %col1
+        fmax  %m2, %m2, %col2
+        fmax  %m3, %m3, %col3
+        fmax  %m4, %m4, %col4
+        fmax  %m5, %m5, %col5
+        fmax  %m6, %m6, %col6
+        fmax  %m7, %m7, %col7
+@p2     bra.uni ROW_MAX
+        fmax  %t0, %m0, %m1
+        fmax  %t1, %m2, %m3
+        fmax  %t2, %m4, %m5
+        fmax  %t3, %m6, %m7
+        fmax  %t4, %t0, %t1
+        fmax  %t5, %t2, %t3
+        fmax  %new_max, %t4, %t5
+
+        fmul  %new_max, %new_max, %scale
+        fmax  %new_max, %new_max, %max
+        fsub  %alpha, %max, %new_max
+        ex2   %alpha, %alpha
+        addi  %max, %new_max, 0
+        mov   %block_sum, 0
+        umov  %walk, %s_rows
+        addi  %chunk, %p_row, 0
+        addi  %scale_a, %scale, 0
+        addi  %scale_b, %scale, 0
+        addi  %max_a, %new_max, 0
+        addi  %max_b, %new_max, 0
+
+; Pass 2: 2^(score - max), fp32 row sum, and packed fp16 P in swizzle64.
+MAKE_P:
+        acc.ld.v8 %col0, [%walk, S.row_words]
+        uaddi %walk, %walk, 8
+        usetp.lt.u32 p2, %walk, %s_end
+        xor   %pa0, %chunk, %shuffle
+        xori  %pa1, %pa0, 4
+        xori  %pa2, %pa0, 8
+        xori  %pa3, %pa0, 12
+        addi  %chunk, %chunk, 16
+        fmul  %col0, %col0, %scale_a
+        fmul  %col1, %col1, %scale_a
+        fmul  %col2, %col2, %scale_b
+        fmul  %col3, %col3, %scale_a
+        fmul  %col4, %col4, %scale_a
+        fmul  %col5, %col5, %scale_b
+        fmul  %col6, %col6, %scale_a
+        fmul  %col7, %col7, %scale_a
+        fsub  %col0, %col0, %max_a
+        fsub  %col1, %col1, %max_a
+        fsub  %col2, %col2, %max_b
+        fsub  %col3, %col3, %max_a
+        fsub  %col4, %col4, %max_a
+        fsub  %col5, %col5, %max_b
+        fsub  %col6, %col6, %max_a
+        fsub  %col7, %col7, %max_a
+        ex2   %col0, %col0
+        ex2   %col1, %col1
+        ex2   %col2, %col2
+        ex2   %col3, %col3
+        ex2   %col4, %col4
+        ex2   %col5, %col5
+        ex2   %col6, %col6
+        ex2   %col7, %col7
+        fadd  %sum0, %col0, %col1
+        cvt.pack.f16x2 %pk0, %col0, %col1
+        fadd  %sum1, %col2, %col3
+        cvt.pack.f16x2 %pk1, %col2, %col3
+        fadd  %sum2, %col4, %col5
+        cvt.pack.f16x2 %pk2, %col4, %col5
+        fadd  %sum3, %col6, %col7
+        cvt.pack.f16x2 %pk3, %col6, %col7
+        sts   [%pa0], %pk0
+        fadd  %sum4, %sum0, %sum1
+        sts   [%pa1], %pk1
+        fadd  %sum5, %sum2, %sum3
+        sts   [%pa2], %pk2
+        sts   [%pa3], %pk3
+        fadd  %sum4, %sum4, %sum5
+        fadd  %block_sum, %block_sum, %sum4
+@p2     bra.uni MAKE_P
+
+        fmul  %denom, %denom, %alpha
+        fadd  %denom, %denom, %block_sum
+        usetp.eq.u32 p2, %block, 0
+@p2     bra.uni P_DONE
+
+; Rescale old O numerator by alpha before O(t, block) accumulates into it.
+; O(t, block - 1) retired before S(t, block), so O_DONE is already flipped.
+        uxori %prev_par, %par, 1
+O_PREVIOUS_WAIT:
+        mbar.try_wait p1, [%o_done], %prev_par
+@!p1    bra.uni O_PREVIOUS_WAIT
+        umov  %walk, %o_rows
+        addi  %alpha_a, %alpha, 0
+        addi  %alpha_b, %alpha, 0
+CORRECT_O:
+        acc.ld.v8 %col0, [%walk, O.row_words]
+        fmul  %col0, %col0, %alpha_a
+        fmul  %col1, %col1, %alpha_a
+        fmul  %col2, %col2, %alpha_b
+        fmul  %col3, %col3, %alpha_a
+        fmul  %col4, %col4, %alpha_a
+        fmul  %col5, %col5, %alpha_b
+        fmul  %col6, %col6, %alpha_a
+        fmul  %col7, %col7, %alpha_a
+        acc.st.v8 [%walk, O.row_words], %col0
+        uaddi %walk, %walk, 8
+        usetp.lt.u32 p2, %walk, %o_end
+@p2     bra.uni CORRECT_O
+
+P_DONE:
+        mbar.arrive [%p_ready]
+        uaddi %block, %block, 1
+        usetp.lt.u32 p2, %block, %blocks
+@p2     bra.uni WORK_BLOCK
+
+; Final normalization after O(t, BLOCKS - 1) commits O_DONE[t].
+        uaddi %last_b, %blocks, -1
+        uandi %last_par, %last_b, 1
+OUTPUT_WAIT:
+        mbar.try_wait p1, [%o_done], %last_par
+@!p1    bra.uni OUTPUT_WAIT
+        sts   [%stats], %max
+        sts   [%stats + STAT_FIELD], %denom
+        rcp   %inv, %denom
+        addi  %inv_a, %inv, 0
+        addi  %inv_b, %inv, 0
+        umov  %walk, %o_rows
+        shli  %out_chunk, %row, log2(OSTAGE.row_bytes)
+        addi  %out_chunk, %out_chunk, OSTAGE
+NORMALIZE:
+        acc.ld.v8 %col0, [%walk, O.row_words]
+        uaddi %walk, %walk, 8
+        usetp.lt.u32 p2, %walk, %o_end
+        xor   %oa0, %out_chunk, %shuffle
+        xori  %oa1, %oa0, 4
+        xori  %oa2, %oa0, 8
+        xori  %oa3, %oa0, 12
+        xori  %oa4, %oa0, 16
+        xori  %oa5, %oa0, 20
+        xori  %oa6, %oa0, 24
+        xori  %oa7, %oa0, 28
+        addi  %out_chunk, %out_chunk, 32
+        fmul  %col0, %col0, %inv_a
+        fmul  %col1, %col1, %inv_a
+        fmul  %col2, %col2, %inv_b
+        fmul  %col3, %col3, %inv_a
+        fmul  %col4, %col4, %inv_a
+        fmul  %col5, %col5, %inv_b
+        fmul  %col6, %col6, %inv_a
+        fmul  %col7, %col7, %inv_a
+        sts   [%oa0], %col0
+        sts   [%oa1], %col1
+        sts   [%oa2], %col2
+        sts   [%oa3], %col3
+        sts   [%oa4], %col4
+        sts   [%oa5], %col5
+        sts   [%oa6], %col6
+        sts   [%oa7], %col7
+@p2     bra.uni NORMALIZE
+
+        mbar.arrive [%o_staged]
+        halt
+
+; ---- warp 1: the matmul issuer ----
+; Prologue: S(0,0), S(1,0) (frees KBUF[0]).
+; Main loop (b = 0..BLOCKS-2): O(0,b), S(0,b+1), O(1,b) (frees VBUF[b&1]),
+;                              S(1,b+1) (frees KBUF[(b+1)&1]).
+; Epilogue: O(0,BLOCKS-1), O(1,BLOCKS-1).
+ISSUER:
+        ld.param.u32 %blocks_v, [BLOCKS]
+        r2ur  %blocks, %blocks_v
+        uaddi %last_b, %blocks, -1
+        umov  %acc_s0, S[0]
+        umov  %acc_s1, S[1]
+        umov  %acc_o0, O[0]
+        umov  %acc_o1, O[1]
+        umov  %s0_ready, S_READY
+        umov  %s1_ready, S_READY[1]
+        umov  %p0_ready, P_READY
+        umov  %p1_ready, P_READY[1]
+        umov  %o0_done, O_DONE
+        umov  %o1_done, O_DONE[1]
+
+; Prologue: S(0,0) = Q0 K(0)^T.
+        umov  %q_bar, Q_LANDED
+Q0_WAIT:
+        mbar.try_wait p1, [%q_bar], 0
+@!p1    bra.uni Q0_WAIT
+        umov  %k_landed, K_LANDED
+K0_WAIT:
+        mbar.try_wait p1, [%k_landed], 0
+@!p1    bra.uni K0_WAIT
+        umov  %a_op, QBUF[0]
+        umov  %b_op, KBUF[0]
+        mma.async.init.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        mma.commit [%s0_ready]
+
+; Prologue: S(1,0) = Q1 K(0)^T, then free KBUF[0].
+        umov  %q_bar, Q_LANDED[1]
+Q1_WAIT:
+        mbar.try_wait p1, [%q_bar], 0
+@!p1    bra.uni Q1_WAIT
+        umov  %a_op, QBUF[1]
+        umov  %b_op, KBUF[0]
+        mma.async.init.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        mma.commit [%s1_ready]
+        umov  %k_free, K_FREE
+        mma.commit [%k_free]
+
+; Precompute block 0 addresses and wait for V(0) + P(0,0) before entering MAIN_LOOP.
+        umov  %block, 0
+        umov  %par, 0
+        umov  %v_par, 0
+        umov  %vbuf, VBUF[0]
+        umov  %v_landed, V_LANDED
+        umov  %v_free, V_FREE
+        umov  %nb, 1
+        umov  %npar, 1
+        umov  %k_par, 0
+        umov  %kbuf, KBUF[1]
+        umov  %k_landed, K_LANDED[1]
+        umov  %k_free, K_FREE[1]
+V0_WAIT:
+        mbar.try_wait p1, [%v_landed], %v_par
+@!p1    bra.uni V0_WAIT
+P0_0_WAIT:
+        mbar.try_wait p1, [%p0_ready], %par
+@!p1    bra.uni P0_0_WAIT
+
+; Steady-state ping-pong loop: b = 0 .. BLOCKS - 2.
+; At MAIN_LOOP entry, V(b) and P(0, b) are already ready and all block-b / block-(b+1)
+; pointers are live in uniform registers (prepared in the shadow of S(1, b)'s last MMA).
+MAIN_LOOP:
+; 1. O(0, b) (+)= P(0, b) V(b).
+        umov  %a_op, PBUF[0]
+        umov  %b_op, %vbuf
+        usetp.eq.u32 p2, %block, 0
+@p2     bra.uni O0_INIT
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        bra.uni O0_REST
+O0_INIT:
+        mma.async.init.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+O0_REST:
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        mma.commit [%o0_done]
+
+; 2. S(0, b+1) = Q0 K(b+1)^T. S0 is free because P_READY[0] for block b passed above.
+K_NEXT_WAIT:
+        mbar.try_wait p1, [%k_landed], %k_par
+@!p1    bra.uni K_NEXT_WAIT
+        umov  %a_op, QBUF[0]
+        umov  %b_op, %kbuf
+        mma.async.init.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s0], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        mma.commit [%s0_ready]
+
+; 3. O(1, b) (+)= P(1, b) V(b), then free VBUF[b & 1].
+P1_WAIT:
+        mbar.try_wait p1, [%p1_ready], %par
+@!p1    bra.uni P1_WAIT
+        umov  %a_op, PBUF[1]
+        umov  %b_op, %vbuf
+        usetp.eq.u32 p2, %block, 0
+@p2     bra.uni O1_INIT
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        bra.uni O1_REST
+O1_INIT:
+        mma.async.init.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+O1_REST:
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        mma.commit [%o1_done]
+        umov  %a_op, QBUF[1]
+        umov  %b_op, %kbuf
+        mma.commit [%v_free]
+
+; 4. S(1, b+1) = Q1 K(b+1)^T, then free KBUF[(b+1) & 1].
+; Between the two commits (while k=7 of S(1, b+1) is still running), advance the
+; loop pointers for block b+1 and wait on V(b+1) + P(0, b+1) so O(0, b+1) launches
+; immediately after K_FREE commits without an idle scalar-setup bubble.
+        mma.async.init.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_s1], [%a_op, QBUF.row_bytes], [%b_op, KBUF.row_bytes]
+        mma.commit [%s1_ready]
+
+        umov  %k_free_prev, %k_free
+        uaddi %block, %block, 1
+        uandi %par, %block, 1
+        ushri %v_par, %block, 1
+        uandi %v_par, %v_par, 1
+        ushli %v_off, %par, log2(VBUF.stride)
+        uaddi %vbuf, %v_off, VBUF
+        ushli %v_bar_off, %par, 3
+        uaddi %v_landed, %v_bar_off, V_LANDED
+        uaddi %v_free, %v_bar_off, V_FREE
+
+        uaddi %nb, %block, 1
+        uandi %npar, %nb, 1
+        ushri %k_par, %nb, 1
+        uandi %k_par, %k_par, 1
+        ushli %k_off, %npar, log2(KBUF.stride)
+        uaddi %kbuf, %k_off, KBUF
+        ushli %k_bar_off, %npar, 3
+        uaddi %k_landed, %k_bar_off, K_LANDED
+        uaddi %k_free, %k_bar_off, K_FREE
+
+V_WAIT:
+        mbar.try_wait p1, [%v_landed], %v_par
+@!p1    bra.uni V_WAIT
+P0_WAIT:
+        mbar.try_wait p1, [%p0_ready], %par
+@!p1    bra.uni P0_WAIT
+
+        mma.commit [%k_free_prev]
+        usetp.lt.u32 p2, %block, %last_b
+@p2     bra.uni MAIN_LOOP
+
+; Epilogue: O(0, BLOCKS-1) and O(1, BLOCKS-1). V and P(0) are already ready above.
+        umov  %a_op, PBUF[0]
+        umov  %b_op, %vbuf
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o0], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        mma.commit [%o0_done]
+
+P1_LAST_WAIT:
+        mbar.try_wait p1, [%p1_ready], %par
+@!p1    bra.uni P1_LAST_WAIT
+        umov  %a_op, PBUF[1]
+        umov  %b_op, %vbuf
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        uaddi %a_op, %a_op, 16
+        uaddi %b_op, %b_op, 16
+        mma.async.m32n64k8 [%acc_o1], [%a_op, PBUF.row_bytes], [%b_op, VBUF.row_bytes]
+        mma.commit [%o1_done]
+        halt
+
+; ---- warp 0: TMA producer and output stores ----
+PRODUCER:
+; Kick off Q0, K(0), Q1 immediately before reading BLOCKS.
+        umov  %coord0, 0
+        umov  %coord1, 0
+        umov  %buffer, QBUF[0]
+        umov  %barrier, Q_LANDED
+        mbar.arrive.expect_tx [%barrier], QBUF[0].bytes
+        tma.load.2d [%buffer], [QDESC, %coord0], [%barrier]
+        umov  %buffer, KBUF[0]
+        umov  %barrier, K_LANDED
+        mbar.arrive.expect_tx [%barrier], KBUF[0].bytes
+        tma.load.2d [%buffer], [KDESC, %coord0], [%barrier]
+        umov  %coord1, 32
+        umov  %buffer, QBUF[1]
+        umov  %barrier, Q_LANDED[1]
+        mbar.arrive.expect_tx [%barrier], QBUF[1].bytes
+        tma.load.2d [%buffer], [QDESC, %coord0], [%barrier]
+
+        ld.param.u32 %blocks_v, [BLOCKS]
+        r2ur  %blocks, %blocks_v
+        uaddi %last_b, %blocks, -1
+        umov  %block, 0
+
+LOAD_LOOP:
+; Load V(b) into VBUF[b & 1] once V_FREE[b & 1] allows reuse.
+        uandi %slot, %block, 1
+        ushri %free_par, %block, 1
+        uxori %free_par, %free_par, 1
+        uandi %free_par, %free_par, 1
+        ushli %bar_off, %slot, 3
+        uaddi %free_bar, %bar_off, V_FREE
+V_FREE_WAIT:
+        mbar.try_wait p1, [%free_bar], %free_par
+@!p1    bra.uni V_FREE_WAIT
+        ushli %buf_off, %slot, log2(VBUF.stride)
+        uaddi %buffer, %buf_off, VBUF
+        uaddi %barrier, %bar_off, V_LANDED
+        ushli %coord1, %block, 6
+        mbar.arrive.expect_tx [%barrier], VBUF[0].bytes
+        tma.load.2d [%buffer], [VDESC, %coord0], [%barrier]
+
+; Load K(b + 1) into KBUF[(b + 1) & 1] once K_FREE[(b + 1) & 1] allows reuse.
+        uaddi %nb, %block, 1
+        uandi %slot, %nb, 1
+        ushri %free_par, %nb, 1
+        uxori %free_par, %free_par, 1
+        uandi %free_par, %free_par, 1
+        ushli %bar_off, %slot, 3
+        uaddi %free_bar, %bar_off, K_FREE
+K_FREE_WAIT:
+        mbar.try_wait p1, [%free_bar], %free_par
+@!p1    bra.uni K_FREE_WAIT
+        ushli %buf_off, %slot, log2(KBUF.stride)
+        uaddi %buffer, %buf_off, KBUF
+        uaddi %barrier, %bar_off, K_LANDED
+        ushli %coord1, %nb, 6
+        mbar.arrive.expect_tx [%barrier], KBUF[0].bytes
+        tma.load.2d [%buffer], [KDESC, %coord0], [%barrier]
+
+        uaddi %block, %block, 1
+        usetp.lt.u32 p2, %block, %last_b
+@p2     bra.uni LOAD_LOOP
+
+; Final V(BLOCKS - 1).
+        uandi %slot, %last_b, 1
+        ushri %free_par, %last_b, 1
+        uxori %free_par, %free_par, 1
+        uandi %free_par, %free_par, 1
+        ushli %bar_off, %slot, 3
+        uaddi %free_bar, %bar_off, V_FREE
+V_LAST_FREE_WAIT:
+        mbar.try_wait p1, [%free_bar], %free_par
+@!p1    bra.uni V_LAST_FREE_WAIT
+        ushli %buf_off, %slot, log2(VBUF.stride)
+        uaddi %buffer, %buf_off, VBUF
+        uaddi %barrier, %bar_off, V_LANDED
+        ushli %coord1, %last_b, 6
+        mbar.arrive.expect_tx [%barrier], VBUF[0].bytes
+        tma.load.2d [%buffer], [VDESC, %coord0], [%barrier]
+
+; Store both 32-row output tiles as soon as each tile's workers stage it.
+        umov  %coord1, 0
+        umov  %buffer, OSTAGE
+        umov  %barrier, O_STORED
+        umov  %staged, O_STAGED
+        umov  %tile, 0
+        mbar.arrive.expect_tx [%barrier], OSTAGE.bytes
+STORE_TILE:
+STAGED_WAIT:
+        mbar.try_wait p1, [%staged], 0
+@!p1    bra.uni STAGED_WAIT
+        tma.store.2d [ODESC, %coord0], [%buffer], [%barrier]
+        uaddi %coord1, %coord1, 32
+        uaddi %buffer, %buffer, OSTAGE.stride
+        uaddi %staged, %staged, 8
+        uaddi %tile, %tile, 1
+        usetp.lt.u32 p2, %tile, 2
+@p2     bra.uni STORE_TILE
+STORED_WAIT:
+        mbar.try_wait p1, [%barrier], 0
+@!p1    bra.uni STORED_WAIT
+        halt

@@ -224,7 +224,7 @@ set_tests_properties(nanosm_capi_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_SOUR
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND AND NOT EMSCRIPTEN)
     # One launch script per kernel, each checking its own answer.
-    foreach(kernel pipeline pipeline_tma pipeline_tma_wide fa fa32 vadd diverge diverge_masked)
+    foreach(kernel pipeline pipeline_tma pipeline_tma_wide fa fa32 fa32_loop vadd diverge diverge_masked)
         add_test(
             NAME nanosm_python_${kernel}
             COMMAND ${CMAKE_COMMAND} -E env
@@ -233,7 +233,7 @@ if(Python3_Interpreter_FOUND AND NOT EMSCRIPTEN)
         )
         set_tests_properties(nanosm_python_${kernel} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
     endforeach()
-    set_tests_properties(nanosm_python_fa nanosm_python_fa32 PROPERTIES LABELS slow)
+    set_tests_properties(nanosm_python_fa nanosm_python_fa32 nanosm_python_fa32_loop PROPERTIES LABELS slow)
     # The stepping discipline's regression check: register drivers run in a
     # random order every cycle (NANOSM_DRIVER_SHUFFLE_SEED); every launch's
     # stdout and Perfetto trace must be byte-identical to the unshuffled run.
