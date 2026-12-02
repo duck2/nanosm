@@ -485,12 +485,17 @@ function figureCss(rec) {
 
 // The text between a file's two markers, replaced (or, with --check, compared).
 function between(file, [open, close], body) {
-    const text = readFileSync(file, "utf8");
+    // a Windows checkout may hold the file with CRLF line ends: it is read as LF and
+    // written back with the line ends it had
+    const raw = readFileSync(file, "utf8");
+    const crlf = raw.includes("\r\n");
+    const text = raw.replaceAll("\r\n", "\n");
     const start = text.indexOf(open), end = text.indexOf(close);
     if (start < 0 || end < start) throw new Error(`${file}: the markers are missing`);
     const from = start + open.length;
     if (check) return text.slice(from, end) === body ? null : file;
-    writeFileSync(file, text.slice(0, from) + body + text.slice(end));
+    const written = text.slice(0, from) + body + text.slice(end);
+    writeFileSync(file, crlf ? written.replaceAll("\n", "\r\n") : written);
     return null;
 }
 
