@@ -39,7 +39,7 @@ IssueSite Machine::site(const LsuCommand& command) const {
 
 // A register as a sample now reads it, every lane, through no port: a write
 // lands at its RAM cycle's edge, so the array holds what is visible now.
-Machine::LaneWords Machine::rf_peek(uint32_t warp, uint8_t reg) const {
+LaneWords Machine::rf_peek(uint32_t warp, uint8_t reg) const {
     const auto address = rf_address(warp, reg);
     const auto word = rf_.peek(address.bank, address.row);
     LaneWords lanes;

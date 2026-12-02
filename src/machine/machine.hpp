@@ -36,6 +36,9 @@
 //   - test seams and hooks (ControllerTestOrder, LsuEdge)
 //   - admission: IssuePlan, Credit, Refusal (what issue asks of
 //     an instruction, and why it refuses)
+//   - the structs and templates of Machine's state that are not nested in it
+//     (the items of a Bounded<>, the templates with default member
+//     initializers: the comment there says why)
 //   - class Machine, public: construction, tick / run, the host's and the
 //     tests' read accessors
 //   - "Machine structures": what each unit's state is made of (wait slots,
@@ -201,8 +204,100 @@ RoundRobinGrant round_robin_grant(const std::vector<uint8_t>& ready, uint32_t cu
 uint32_t mma_operand_address(const Config& config, const MmaShape& shape, uint32_t base, uint32_t spacing,
     bool a_operand, uint32_t outer, uint32_t k);
 
-// Outside Machine so their default member initializers exist while Machine is
-// still being defined (Clang needs that for a Bounded<> of them in a member).
+// Defined here, outside class Machine: every class template with default
+// member initializers, and every struct that a Bounded<> holds (as its items,
+// or as the elements of an std::array item). A template's default member
+// initializers are instantiated as soon as something asks whether it can be
+// default-constructed -- a std::optional of it, or of a struct holding it, as
+// a Reg's next value and a Pipe's stages are -- which can be before Machine's
+// closing brace, and a Bounded<T>'s value-initialize its T's (fixed.hpp). The
+// default member initializers of anything nested in Machine exist only at that
+// brace. Clang 18 rejects a Bounded<> of a nested struct there, and it drops a
+// nested template's initializer and every statement that uses it without a
+// word.
+
+// One register's words, a word per lane (core.lanes of them).
+using LaneWords = Bounded<uint32_t, limits::lanes>;
+
+// An instruction as the buffer holds it: decoded. The word's fields (as
+// every later stage carries them) and what issue asks of it (IssuePlan).
+// The decoder sits between the instruction memory's output and the
+// buffer: both are written at the edge the packet lands at
+// (Machine::predecode), so no raw word is kept and issue decodes nothing.
+struct BufferedInstruction {
+    DecodedInstruction instruction;
+    IssuePlan plan;
+    bool operator==(const BufferedInstruction&) const = default;
+};
+
+// One write in an RF write port's pipeline (one pipeline per write port:
+// rf.banks x rf.write_ports_per_bank of them, rf.write_depth_cycles
+// stages). It enters when it is PRESENTED at the port -- a fixed result
+// at the cycle it booked, an async writer's at its grant -- and is at the
+// RAM in the last stage, where it lands at the clock edge (src/timing.hpp).
+// A load's last write counts its depbar down there (the waiting warp sees
+// it from the next cycle, the write's visibility); an async result's
+// registers become visible to the sanitizer then too (a fixed result's
+// visibility is known at its issue).
+struct RfWrite {
+    uint32_t warp = 0;
+    uint8_t reg = 0;
+    LaneWords values;
+    uint64_t lane_enables = 0;
+    std::optional<uint8_t> clear_depbar;
+    Bounded<uint8_t, limits::v8_registers> visible_regs; // (S)
+};
+
+// A predicate at the predicate file's input now (a setp at its port
+// cycle, a usetp at the URF write port's, a probe's or a try-wait's
+// result): the file is flip-flops and has it from the next cycle, in its
+// enabled lanes.
+struct PredicateWrite {
+    uint32_t warp = 0;
+    uint8_t predicate = 0;
+    uint64_t bits = 0;
+    uint64_t lane_enables = 0;
+};
+
+// A queued instruction in a memory queue (Machine::MemoryQueue), narrow: its
+// warp, the instruction, its lanes and its uniform operands. It enters its
+// queue at its issue's edge with the issue cycle's active mask; in the next
+// cycle (its issue + 1, `sampled` still false) it samples its predicate --
+// lanes = the active mask AND the write mask -- and its uniform registers,
+// which are at the URF output Lu cycles after that sample. `wait`: cycles
+// until it may leave the queue (its uniform operands at the URF output by the
+// time they are used: as it leaves for a try_wait's wait slot and an
+// ldg.uni's plan, else when its collect stage starts, the cycle after).
+// Widths: valid, warp (4 bits at 16 warps), the instruction word's fields, 16
+// lanes, two 32-bit operands at the most (an ldg.uni's base is its one), a
+// small count.
+struct QueuedEntry {
+    uint32_t warp = 0;
+    uint32_t pc = 0;                  // (S) PANIC text
+    uint64_t lanes = 0;
+    DecodedInstruction instruction;
+    Bounded<uint8_t, limits::round_uniform_reads> uniform_reads;
+    Bounded<uint32_t, limits::round_uniform_reads> uniform_operands; // by uniform read, from the sample
+    uint8_t wait = 0;
+    bool sampled = false;
+};
+
+// A command in the MMA's queue (Machine::MmaPipeline).
+struct MmaCommand {
+    uint64_t id = 0;         // the command's number (mma_command_number_): its steps' tags name it
+    bool commit = false;
+    bool init = false;
+    MmaShape shape;          // from the opcode (m 32 or 64, n 64, k 8)
+    uint32_t c_pointer = 0;  // urC as read: the result's logical tmem word, rows of n words
+    uint32_t a_base = 0;    // the operand's first 16-byte piece in its row 0
+    uint32_t b_base = 0;
+    uint32_t a_spacing = 0;  // bytes from one operand row to the next (the instruction's)
+    uint32_t b_spacing = 0;
+    uint32_t mbar_address = 0;
+    uint32_t next_step = 0;
+    uint32_t outstanding_results = 0;
+    bool operands_consumed = false;
+};
 
 // One controller request an LSU command will emit (scalar/uniform plan;
 // vector requests are computed from the block base).
@@ -219,6 +314,153 @@ struct LsuSector {
 struct ShmemWrite {
     uint32_t address = 0;
     Bounded<uint8_t, 8> bytes;
+};
+
+// One dispatch entry's uniform operands latched in the RF read stage now
+// (Machine::Wires::dispatch_samples).
+struct DispatchSample {
+    std::size_t stage = 0;
+    std::size_t uniform_first = 0;
+    uint32_t warp = 0;
+    Bounded<uint32_t, limits::round_uniform_reads> uniform_operands;
+};
+
+// A unit's command slots (the LSU's and the TMA's): N slots, each holding
+// one command from the cycle it takes one until it leaves, and the
+// occupied slots' age order. A command takes the lowest free slot of the
+// profile's capacity and leaves from any slot. A command (C) carries its
+// number (id) and its slot; C::unit and C::capacity name the unit and its
+// profile knob in internal errors. A plain-data payload of fixed size.
+template <typename C, std::size_t N>
+struct CommandSlots {
+    std::array<std::optional<C>, N> slots{};
+    Bounded<uint8_t, N> by_age; // occupied slots, oldest first
+    [[nodiscard]] std::size_t size() const { return by_age.size(); }
+    [[nodiscard]] bool empty() const { return by_age.empty(); }
+    // The command in slot `slot`; it must be there.
+    [[nodiscard]] const C& in_slot(uint8_t slot) const {
+        if (slot >= slots.size() || !slots[slot].has_value()) {
+            throw SimError(std::string("internal reference to the empty ") + C::unit + " command slot " +
+                std::to_string(slot));
+        }
+        return *slots[slot];
+    }
+    // The command in slot `slot`; `id` is the number the referring state
+    // carries beside the slot (a check that the slot was not reused).
+    [[nodiscard]] const C& in_slot(uint8_t slot, uint64_t id) const {
+        if (slot >= slots.size() || !slots[slot].has_value() || slots[slot]->id != id) {
+            throw SimError(std::string("internal: ") + C::unit + " command #" + std::to_string(id) +
+                " is not in slot " + std::to_string(slot));
+        }
+        return *slots[slot];
+    }
+    [[nodiscard]] C& in_slot(uint8_t slot, uint64_t id) {
+        return const_cast<C&>(std::as_const(*this).in_slot(slot, id));
+    }
+    [[nodiscard]] const C* find_in_slot(uint8_t slot, uint64_t id) const {
+        if (slot >= slots.size() || !slots[slot].has_value() || slots[slot]->id != id) return nullptr;
+        return &*slots[slot];
+    }
+    [[nodiscard]] C* find_in_slot(uint8_t slot, uint64_t id) {
+        return const_cast<C*>(std::as_const(*this).find_in_slot(slot, id));
+    }
+    [[nodiscard]] const C* find(uint64_t id) const {
+        for (const auto slot : by_age) {
+            if (slots[slot]->id == id) return &*slots[slot];
+        }
+        return nullptr;
+    }
+    [[nodiscard]] C* find(uint64_t id) { return const_cast<C*>(std::as_const(*this).find(id)); }
+    [[nodiscard]] const C& at(uint64_t id) const {
+        const auto* command = find(id);
+        if (command == nullptr) {
+            throw SimError(std::string("internal: ") + C::unit + " command #" + std::to_string(id) + " is in no slot");
+        }
+        return *command;
+    }
+    [[nodiscard]] C& at(uint64_t id) { return const_cast<C&>(std::as_const(*this).at(id)); }
+    // The commands, oldest first.
+    [[nodiscard]] Bounded<const C*, N> oldest_first() const {
+        Bounded<const C*, N> commands;
+        for (const auto slot : by_age) commands.push_back(&*slots[slot]);
+        return commands;
+    }
+    // The lowest slot of the profile's `capacity` free once the commands
+    // `leaving` (by number) have left.
+    [[nodiscard]] std::optional<uint8_t> lowest_free(
+        std::size_t capacity, const Bounded<uint64_t, N>& leaving = {}) const {
+        for (std::size_t slot = 0; slot < capacity && slot < slots.size(); ++slot) {
+            if (!slots[slot].has_value() ||
+                std::find(leaving.begin(), leaving.end(), slots[slot]->id) != leaving.end()) {
+                return static_cast<uint8_t>(slot);
+            }
+        }
+        return std::nullopt;
+    }
+    // A new command takes the lowest free slot of the profile's
+    // `capacity`; the slot it took.
+    uint8_t take(C command, std::size_t capacity) {
+        const auto slot = lowest_free(capacity);
+        if (!slot.has_value()) {
+            throw SimError(std::string("internal: the ") + C::unit + " holds more than " + C::capacity + " commands");
+        }
+        command.slot = *slot;
+        slots[*slot] = std::move(command);
+        by_age.push_back(*slot);
+        return *slot;
+    }
+    void release(uint64_t id) {
+        for (std::size_t index = 0; index < by_age.size(); ++index) {
+            const auto slot = by_age[index];
+            if (slots[slot]->id != id) continue;
+            slots[slot].reset();
+            by_age.erase_at(index);
+            return;
+        }
+        throw SimError(std::string("internal: ") + C::unit + " command #" + std::to_string(id) +
+            " left a slot it is not in");
+    }
+};
+
+// The register file's async writers' lines (Machine::RfWriteRequests), one per
+// writer in the write decision's round-robin order: the write-back buffer's
+// entries (shmem.writeback_entries of them, a count with no architectural
+// maximum), the atomic's old-word register, the load / store unit's load
+// buffer, the acc.ld pipeline's output.
+template <typename T>
+struct RfWriterLines {
+    std::vector<T> writeback;
+    T atomic_return{};
+    T load_buffer{};
+    T acc_ld{};
+    [[nodiscard]] std::size_t size() const { return writeback.size() + 3; }
+    [[nodiscard]] T& operator[](std::size_t line) {
+        return const_cast<T&>(std::as_const(*this)[line]);
+    }
+    [[nodiscard]] const T& operator[](std::size_t line) const {
+        const auto entries = writeback.size();
+        if (line < entries) return writeback[line];
+        if (line == entries) return atomic_return;
+        if (line == entries + 1) return load_buffer;
+        return acc_ld;
+    }
+};
+
+// The register file's async readers, each wanting a read port of one bank in
+// the CURRENT cycle, where the issue register's instruction owns the ports it
+// samples. Round-robin order: the acc.st engine's next beat, the load / store
+// unit's store-data beat (stg.v8), the read side's collect stage, the write
+// side's, the load / store unit's command slots.
+enum class RfReader : uint8_t { acc_st, lsu_store, read_collect, write_collect, lsu_collect };
+inline constexpr std::size_t rf_readers = 5;
+// One line per reader, in RfReader order.
+template <typename T>
+struct RfReaderLines {
+    std::array<T, rf_readers> lines{};
+    [[nodiscard]] T& operator[](RfReader reader) { return lines[static_cast<std::size_t>(reader)]; }
+    [[nodiscard]] const T& operator[](RfReader reader) const { return lines[static_cast<std::size_t>(reader)]; }
+    [[nodiscard]] T& operator[](std::size_t line) { return lines[line]; }
+    [[nodiscard]] const T& operator[](std::size_t line) const { return lines[line]; }
 };
 
 class Machine {
@@ -313,9 +555,6 @@ private:
     // Machine structures: what each unit's state is made of
     // =======================================================================
 
-    // One register's words, a word per lane (core.lanes of them).
-    using LaneWords = Bounded<uint32_t, limits::lanes>;
-
     // A try_wait's wait slot: slot w is warp w's (mbar_wait_slots_).
     struct MbarWaitSlot {
         uint32_t byte_address = 0;
@@ -334,17 +573,6 @@ private:
     // RAW/WAW/WAR horizons (no scoreboard exists) live in the Sanitizer.
     struct Warp {
         uint32_t id = 0;
-    };
-
-    // An instruction as the buffer holds it: decoded. The word's fields (as
-    // every later stage carries them) and what issue asks of it (IssuePlan).
-    // The decoder sits between the instruction memory's output and the
-    // buffer: both are written at the edge the packet lands at
-    // (Machine::predecode), so no raw word is kept and issue decodes nothing.
-    struct BufferedInstruction {
-        DecodedInstruction instruction;
-        IssuePlan plan;
-        bool operator==(const BufferedInstruction&) const = default;
     };
 
     // One warp slot's front end, one
@@ -470,36 +698,9 @@ private:
         uint64_t lane_enables = 0; // the issue cycle's active mask AND the write mask
     };
 
-    // One write in an RF write port's pipeline (one pipeline per write port:
-    // rf.banks x rf.write_ports_per_bank of them, rf.write_depth_cycles
-    // stages). It enters when it is PRESENTED at the port -- a fixed result
-    // at the cycle it booked, an async writer's at its grant -- and is at the
-    // RAM in the last stage, where it lands at the clock edge (src/timing.hpp).
-    // A load's last write counts its depbar down there (the waiting warp sees
-    // it from the next cycle, the write's visibility); an async result's
-    // registers become visible to the sanitizer then too (a fixed result's
-    // visibility is known at its issue).
-    struct RfWrite {
-        uint32_t warp = 0;
-        uint8_t reg = 0;
-        LaneWords values;
-        uint64_t lane_enables = 0;
-        std::optional<uint8_t> clear_depbar;
-        Bounded<uint8_t, limits::v8_registers> visible_regs; // (S)
-    };
-    // The fixed results at the write port now: one per arithmetic unit at most.
+    // The fixed results at the write port now (RfWrite): one per arithmetic
+    // unit at most.
     using FixedRfWrites = Bounded<RfWrite, arithmetic_units>;
-
-    // A predicate at the predicate file's input now (a setp at its port
-    // cycle, a usetp at the URF write port's, a probe's or a try-wait's
-    // result): the file is flip-flops and has it from the next cycle, in its
-    // enabled lanes.
-    struct PredicateWrite {
-        uint32_t warp = 0;
-        uint8_t predicate = 0;
-        uint64_t bits = 0;
-        uint64_t lane_enables = 0;
-    };
 
     // ArithmeticRead: a fixed-latency instruction in the arithmetic pipeline,
     // from accepted issue until its operands are all at the RF output (issue
@@ -608,31 +809,9 @@ private:
     static constexpr std::size_t queue_index(MemoryQueue queue) { return static_cast<std::size_t>(queue); }
     static constexpr std::array<MemoryQueue, shmem_sides> shmem_side_queues{MemoryQueue::shmem_read, MemoryQueue::shmem_write};
 
-    // A queued instruction, narrow: its warp, the instruction, its lanes and
-    // its uniform operands. It enters its queue at its issue's edge with the
-    // issue cycle's active mask; in the next cycle (its issue + 1, `sampled`
-    // still false) it samples its predicate -- lanes = the active mask AND
-    // the write mask -- and its uniform registers, which are at the URF
-    // output Lu cycles after that sample. `wait`: cycles until it may leave
-    // the queue (its uniform operands at the URF output by the time they are
-    // used: as it leaves for a try_wait's wait slot and an ldg.uni's plan,
-    // else when its collect stage starts, the cycle after). Widths: valid,
-    // warp (4 bits at 16 warps), the instruction word's fields, 16 lanes, two
-    // 32-bit operands at the most (an ldg.uni's base is its one), a small
-    // count.
-    struct QueuedEntry {
-        uint32_t warp = 0;
-        uint32_t pc = 0;                  // (S) PANIC text
-        uint64_t lanes = 0;
-        DecodedInstruction instruction;
-        Bounded<uint8_t, limits::round_uniform_reads> uniform_reads;
-        Bounded<uint32_t, limits::round_uniform_reads> uniform_operands; // by uniform read, from the sample
-        uint8_t wait = 0;
-        bool sampled = false;
-    };
-    // A queue: its entries in issue order, head first (a few registers in a
-    // row; shmem.read_queue_entries, shmem.write_queue_entries or
-    // lsu.queue_entries of them).
+    // A queue: its entries (QueuedEntry) in issue order, head first (a few
+    // registers in a row; shmem.read_queue_entries, shmem.write_queue_entries
+    // or lsu.queue_entries of them).
     using MemoryQueueEntries =
         Bounded<QueuedEntry, std::max(limits::shmem_queue_entries, limits::lsu_queue_entries)>;
 
@@ -737,22 +916,6 @@ private:
         // acc.st: how many of its beats (in flight in acc_st_pipe_) landed.
         // The acc.st engine frees when the last one lands.
         uint32_t landed = 0;
-    };
-
-    struct MmaCommand {
-        uint64_t id = 0;         // the command's number (mma_command_number_): its steps' tags name it
-        bool commit = false;
-        bool init = false;
-        MmaShape shape;          // from the opcode (m 32 or 64, n 64, k 8)
-        uint32_t c_pointer = 0;  // urC as read: the result's logical tmem word, rows of n words
-        uint32_t a_base = 0;    // the operand's first 16-byte piece in its row 0
-        uint32_t b_base = 0;
-        uint32_t a_spacing = 0;  // bytes from one operand row to the next (the instruction's)
-        uint32_t b_spacing = 0;
-        uint32_t mbar_address = 0;
-        uint32_t next_step = 0;
-        uint32_t outstanding_results = 0;
-        bool operands_consumed = false;
     };
 
     // A step from its entry into the core to its result's tmem write. The
@@ -1260,104 +1423,7 @@ private:
         bool operator==(const TmaStoreRecord&) const = default;
     };
 
-    // A unit's command slots (the LSU's and the TMA's): N slots, each holding
-    // one command from the cycle it takes one until it leaves, and the
-    // occupied slots' age order. A command takes the lowest free slot of the
-    // profile's capacity and leaves from any slot. A command (C) carries its
-    // number (id) and its slot; C::unit and C::capacity name the unit and its
-    // profile knob in internal errors. A plain-data payload of fixed size.
-    template <typename C, std::size_t N>
-    struct CommandSlots {
-        std::array<std::optional<C>, N> slots{};
-        Bounded<uint8_t, N> by_age; // occupied slots, oldest first
-        [[nodiscard]] std::size_t size() const { return by_age.size(); }
-        [[nodiscard]] bool empty() const { return by_age.empty(); }
-        // The command in slot `slot`; it must be there.
-        [[nodiscard]] const C& in_slot(uint8_t slot) const {
-            if (slot >= slots.size() || !slots[slot].has_value()) {
-                throw SimError(std::string("internal reference to the empty ") + C::unit + " command slot " +
-                    std::to_string(slot));
-            }
-            return *slots[slot];
-        }
-        // The command in slot `slot`; `id` is the number the referring state
-        // carries beside the slot (a check that the slot was not reused).
-        [[nodiscard]] const C& in_slot(uint8_t slot, uint64_t id) const {
-            if (slot >= slots.size() || !slots[slot].has_value() || slots[slot]->id != id) {
-                throw SimError(std::string("internal: ") + C::unit + " command #" + std::to_string(id) +
-                    " is not in slot " + std::to_string(slot));
-            }
-            return *slots[slot];
-        }
-        [[nodiscard]] C& in_slot(uint8_t slot, uint64_t id) {
-            return const_cast<C&>(std::as_const(*this).in_slot(slot, id));
-        }
-        [[nodiscard]] const C* find_in_slot(uint8_t slot, uint64_t id) const {
-            if (slot >= slots.size() || !slots[slot].has_value() || slots[slot]->id != id) return nullptr;
-            return &*slots[slot];
-        }
-        [[nodiscard]] C* find_in_slot(uint8_t slot, uint64_t id) {
-            return const_cast<C*>(std::as_const(*this).find_in_slot(slot, id));
-        }
-        [[nodiscard]] const C* find(uint64_t id) const {
-            for (const auto slot : by_age) {
-                if (slots[slot]->id == id) return &*slots[slot];
-            }
-            return nullptr;
-        }
-        [[nodiscard]] C* find(uint64_t id) { return const_cast<C*>(std::as_const(*this).find(id)); }
-        [[nodiscard]] const C& at(uint64_t id) const {
-            const auto* command = find(id);
-            if (command == nullptr) {
-                throw SimError(std::string("internal: ") + C::unit + " command #" + std::to_string(id) + " is in no slot");
-            }
-            return *command;
-        }
-        [[nodiscard]] C& at(uint64_t id) { return const_cast<C&>(std::as_const(*this).at(id)); }
-        // The commands, oldest first.
-        [[nodiscard]] Bounded<const C*, N> oldest_first() const {
-            Bounded<const C*, N> commands;
-            for (const auto slot : by_age) commands.push_back(&*slots[slot]);
-            return commands;
-        }
-        // The lowest slot of the profile's `capacity` free once the commands
-        // `leaving` (by number) have left.
-        [[nodiscard]] std::optional<uint8_t> lowest_free(
-            std::size_t capacity, const Bounded<uint64_t, N>& leaving = {}) const {
-            for (std::size_t slot = 0; slot < capacity && slot < slots.size(); ++slot) {
-                if (!slots[slot].has_value() ||
-                    std::find(leaving.begin(), leaving.end(), slots[slot]->id) != leaving.end()) {
-                    return static_cast<uint8_t>(slot);
-                }
-            }
-            return std::nullopt;
-        }
-        // A new command takes the lowest free slot of the profile's
-        // `capacity`; the slot it took.
-        uint8_t take(C command, std::size_t capacity) {
-            const auto slot = lowest_free(capacity);
-            if (!slot.has_value()) {
-                throw SimError(std::string("internal: the ") + C::unit + " holds more than " + C::capacity + " commands");
-            }
-            command.slot = *slot;
-            slots[*slot] = std::move(command);
-            by_age.push_back(*slot);
-            return *slot;
-        }
-        void release(uint64_t id) {
-            for (std::size_t index = 0; index < by_age.size(); ++index) {
-                const auto slot = by_age[index];
-                if (slots[slot]->id != id) continue;
-                slots[slot].reset();
-                by_age.erase_at(index);
-                return;
-            }
-            throw SimError(std::string("internal: ") + C::unit + " command #" + std::to_string(id) +
-                " left a slot it is not in");
-        }
-    };
-
-    // The load / store unit's command slots: lsu.active_commands slots (2),
+    // The load / store unit's command slots (CommandSlots): lsu.active_commands slots (2),
     // each holding one command from the cycle it leaves the queue until its
     // last register write (a load) or its last sector request (a store), and
     // which is older. A command takes the lowest free slot (as that cycle's
@@ -1894,30 +1960,8 @@ private:
         uint32_t cursor_after = 0;
     };
 
-    // The async writers' lines, one per writer in the write decision's
-    // round-robin order: the write-back buffer's entries (shmem.writeback_entries
-    // of them, a count with no architectural maximum), the atomic's old-word
-    // register, the load / store unit's load buffer, the acc.ld pipeline's
-    // output. A writer's request is the write it would make now (RfWrite), its
-    // grant one bit.
-    template <typename T>
-    struct RfWriterLines {
-        std::vector<T> writeback;
-        T atomic_return{};
-        T load_buffer{};
-        T acc_ld{};
-        [[nodiscard]] std::size_t size() const { return writeback.size() + 3; }
-        [[nodiscard]] T& operator[](std::size_t line) {
-            return const_cast<T&>(std::as_const(*this)[line]);
-        }
-        [[nodiscard]] const T& operator[](std::size_t line) const {
-            const auto entries = writeback.size();
-            if (line < entries) return writeback[line];
-            if (line == entries) return atomic_return;
-            if (line == entries + 1) return load_buffer;
-            return acc_ld;
-        }
-    };
+    // The async writers' lines (RfWriterLines): a writer's request is the
+    // write it would make now (RfWrite), its grant one bit.
     using RfWriteRequests = RfWriterLines<std::optional<RfWrite>>;
 
     // The RF write decision of this cycle, from the requests (Q).
@@ -1926,25 +1970,10 @@ private:
         std::array<RfBankDecision, limits::rf_banks> banks{};
     };
 
-    // The async readers, each wanting a read port of one bank in the CURRENT
-    // cycle, where the issue register's instruction owns the ports it
-    // samples. Round-robin order: the acc.st engine's next beat, the load /
-    // store unit's store-data beat (stg.v8), the read side's collect stage,
-    // the write side's, the load / store unit's command slots.
-    enum class RfReader : uint8_t { acc_st, lsu_store, read_collect, write_collect, lsu_collect };
-    static constexpr std::size_t rf_readers = 5;
+    // The async readers (RfReader) and their lines (RfReaderLines).
     static constexpr RfReader collect_reader(MemoryQueue side) {
         return side == MemoryQueue::shmem_read ? RfReader::read_collect : RfReader::write_collect;
     }
-    // One line per reader, in RfReader order.
-    template <typename T>
-    struct RfReaderLines {
-        std::array<T, rf_readers> lines{};
-        [[nodiscard]] T& operator[](RfReader reader) { return lines[static_cast<std::size_t>(reader)]; }
-        [[nodiscard]] const T& operator[](RfReader reader) const { return lines[static_cast<std::size_t>(reader)]; }
-        [[nodiscard]] T& operator[](std::size_t line) { return lines[line]; }
-        [[nodiscard]] const T& operator[](std::size_t line) const { return lines[line]; }
-    };
     // A read request: the register, and the second register of a pair wanted
     // with it in this cycle (an sts's data, a one-word stg's), which takes a
     // port of its bank only if one is left after the round-robin.
@@ -2409,12 +2438,6 @@ private:
         // (the entry's stage and warp, uniform operands by uniform read from
         // position uniform_first): stage 0's issue round, or a later round of
         // an mma.async (the round counter's).
-        struct DispatchSample {
-            std::size_t stage = 0;
-            std::size_t uniform_first = 0;
-            uint32_t warp = 0;
-            Bounded<uint32_t, limits::round_uniform_reads> uniform_operands;
-        };
         Bounded<DispatchSample, 2> dispatch_samples;
         // The read stage's port uses, counted for its checks (not hardware):
         // the round's RF samples by bank, the URF samples.

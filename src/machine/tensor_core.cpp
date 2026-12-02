@@ -505,7 +505,7 @@ void Machine::step_acc_ld(std::optional<AccTransfer>& engine, Wires& w) {
 // last beat clears its depbar then. (Its tmem read-ownership ended at the
 // transfer's last tmem sample, sample_acc_ld_beat; the destination stays
 // not-ready until this write lands.)
-std::optional<Machine::RfWrite> Machine::acc_ld_rf_write() const {
+std::optional<RfWrite> Machine::acc_ld_rf_write() const {
     const auto& output = acc_ld_pipe_.last();
     if (!output.has_value()) return std::nullopt;
     return RfWrite{output->warp, output->reg, output->values, full_mask(),

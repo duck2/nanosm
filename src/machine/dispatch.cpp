@@ -119,7 +119,7 @@ uint32_t Machine::uniform_operand(const DispatchEntry& op, uint8_t ureg) const {
 // wait. Its uniform operands must be at the URF output where they are used:
 // as it leaves the queue for a try_wait's wait slot and an ldg.uni's plan,
 // else when its collect stage starts, the cycle after.
-Machine::QueuedEntry Machine::queued_entry(const Warp& warp, const Instruction& inst, const IssuePlan& plan) const {
+QueuedEntry Machine::queued_entry(const Warp& warp, const Instruction& inst, const IssuePlan& plan) const {
     QueuedEntry entry;
     entry.warp = warp.id;
     entry.pc = head_pc(warp.id);
@@ -160,7 +160,7 @@ uint64_t Machine::sampled_lanes(const QueuedEntry& entry) const {
 }
 
 // An entry with its sample taken.
-Machine::QueuedEntry Machine::with_sample(QueuedEntry entry, const Wires::QueueSample& sample) {
+QueuedEntry Machine::with_sample(QueuedEntry entry, const Wires::QueueSample& sample) {
     entry.lanes = sample.lanes;
     entry.uniform_operands = sample.uniform_operands;
     entry.sampled = true;
@@ -229,7 +229,7 @@ bool Machine::head_may_leave(MemoryQueue queue) const {
 
 // The head as it leaves its queue now: with its issue + 1 sample if it takes
 // it now (it is then the newest entry too).
-Machine::QueuedEntry Machine::leaving_head(MemoryQueue queue, const Wires& w) const {
+QueuedEntry Machine::leaving_head(MemoryQueue queue, const Wires& w) const {
     const auto& head = queues_[queue_index(queue)].cur().front();
     if (head.sampled) return head;
     const auto& sample = w.queue_sample;

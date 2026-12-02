@@ -142,6 +142,9 @@ private:
         }
     }
 
+    // T{} in every place: T's default member initializers must be complete
+    // wherever a Bounded<T> is default-constructed, so the structs a Bounded<>
+    // holds are not nested in class Machine (machine.hpp says why).
     std::array<T, N> items_{};
     uint32_t count_ = 0;
 };

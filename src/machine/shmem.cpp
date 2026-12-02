@@ -710,7 +710,7 @@ void Machine::take_collect_reads(Wires& w) {
 
 // The write-back entries' RF write requests, one per entry: a complete
 // entry's load result, its lanes enabled, its depbar cleared as it lands.
-std::vector<std::optional<Machine::RfWrite>> Machine::writeback_rf_writes() const {
+std::vector<std::optional<RfWrite>> Machine::writeback_rf_writes() const {
     std::vector<std::optional<RfWrite>> writes(writeback_.count());
     for (uint32_t index = 0; index < writeback_.count(); ++index) {
         const auto& entry = writeback_[index].cur();
@@ -722,7 +722,7 @@ std::vector<std::optional<Machine::RfWrite>> Machine::writeback_rf_writes() cons
 
 // The old-word register's RF write request, once its word is in: the word to
 // every lane of the atomic's lanes, its depbar cleared as it lands.
-std::optional<Machine::RfWrite> Machine::atomic_return_rf_write() const {
+std::optional<RfWrite> Machine::atomic_return_rf_write() const {
     const auto& old = atomic_return_.cur();
     if (!old.has_value() || !old->word.has_value()) return std::nullopt;
     return RfWrite{old->warp, old->dst, LaneWords(config_.lanes, *old->word), old->mask, old->depbar, {old->dst}};

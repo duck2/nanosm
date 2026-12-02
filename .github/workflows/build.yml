@@ -1,6 +1,8 @@
-# Builds and tests nanosm on Linux: natively with GCC and with Clang (warnings as
-# errors, every ctest), and as WebAssembly with the Emscripten version named in
-# web/emsdk-version, whose JavaScript launches must give the native cycles.
+# Builds and tests nanosm on Linux: natively with GCC (warnings as errors, every
+# ctest), and as WebAssembly with the Emscripten version named in web/emsdk-version,
+# whose JavaScript launches must give the native cycles. Emscripten is a current
+# Clang; the runner's own clang++-18 is not used: it compiles this code wrongly
+# without a message (AGENTS.md).
 name: build
 
 on:
@@ -16,26 +18,17 @@ defaults:
 
 jobs:
   native:
-    name: Linux ${{ matrix.compiler }}
+    name: Linux GCC
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - compiler: gcc
-            cxx: g++-14
-          - compiler: clang
-            cxx: clang++-18
-    # Each compiler's launch cycles, for the comparison job below.
+    # Its launch cycles, for the comparison job below.
     outputs:
-      gcc: ${{ steps.cycles.outputs.gcc }}
-      clang: ${{ steps.cycles.outputs.clang }}
+      cycles: ${{ steps.cycles.outputs.native }}
     steps:
       - uses: actions/checkout@v5
       - name: Install Ninja
         run: sudo apt-get update -q && sudo apt-get install -y -q ninja-build
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=${{ matrix.cxx }} -DNANOSM_WERROR=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=g++-14 -DNANOSM_WERROR=ON
       - name: Build
         run: cmake --build build
       - name: Test
@@ -50,7 +43,7 @@ jobs:
             cat launch.txt
             cycles="$cycles $(basename "$launch" .launch.py)=$(awk '$1 == "cycles" { print $2; exit }' launch.txt)"
           done
-          echo "${{ matrix.compiler }}=${cycles# }" >> "$GITHUB_OUTPUT"
+          echo "native=${cycles# }" >> "$GITHUB_OUTPUT"
 
   wasm:
     name: Linux WebAssembly
@@ -99,9 +92,8 @@ jobs:
     steps:
       - name: Compare
         env:
-          GCC: ${{ needs.native.outputs.gcc }}
-          CLANG: ${{ needs.native.outputs.clang }}
+          NATIVE: ${{ needs.native.outputs.cycles }}
           WASM: ${{ needs.wasm.outputs.cycles }}
         run: |
-          printf 'gcc   %s\nclang %s\nwasm  %s\n' "$GCC" "$CLANG" "$WASM"
-          test -n "$GCC" && test "$GCC" = "$CLANG" && test "$GCC" = "$WASM"
+          printf 'gcc   %s\nwasm  %s\n' "$NATIVE" "$WASM"
+          test -n "$NATIVE" && test "$NATIVE" = "$WASM"

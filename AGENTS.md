@@ -23,6 +23,14 @@ and test both before a change to `src/` is done. A change to a kernel needs only
 script to pass. It builds with GCC and with Clang (`-B build_clang
 -DCMAKE_CXX_COMPILER=clang++`), and the two must give the same cycles.
 
+Not Clang 18: it compiles this code wrongly without a message. A struct or class template
+with default member initializers that is nested in `Machine` and used by one of
+`Machine`'s own members can be marked invalid silently, and every statement that touches
+the member is dropped, with no error under `-Wall -Wextra -Werror`. GCC 13 to 16 and
+Clang 23 are fine. The structs concerned are defined outside `Machine` (the comment above
+the class), but that is not a guarantee; the workflow builds with GCC and with Emscripten
+only.
+
 The WebAssembly build and its JavaScript launches: `docs/web.md`.
 
 On Windows the compiler's own directory (MSYS2's `mingw64\bin`) has to come before any other

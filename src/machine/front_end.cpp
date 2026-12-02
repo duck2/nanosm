@@ -76,7 +76,7 @@ std::optional<Machine::FetchedPacket> Machine::instruction_memory_output() {
 // coordinates at issue (its data beat by beat), and the shared and global
 // memory forms no vector register (their collect stage or command slot reads
 // them, later).
-Machine::BufferedInstruction Machine::predecode(uint64_t word) const {
+BufferedInstruction Machine::predecode(uint64_t word) const {
     const Instruction inst = decode(word);
     const auto opcode = inst.opcode;
     BufferedInstruction entry;
@@ -206,7 +206,7 @@ void Machine::drive_fetch(const Wires& w) {
 }
 
 // The instruction pc names in the head packet: pc bit 3 selects its half.
-const Machine::BufferedInstruction& Machine::head_entry(const Warp& warp) const {
+const BufferedInstruction& Machine::head_entry(const Warp& warp) const {
     const auto& slot = front_end_.cur().at(warp.id);
     if (slot.pc % 8 != 0) throw SimError("unaligned PC in warp " + std::to_string(warp.id));
     if (slot.pc / 8 >= kernel_.words.size()) {

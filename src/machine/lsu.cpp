@@ -614,7 +614,7 @@ bool Machine::load_buffer_write_ends_command(const LsuCommand& command, const Ls
 // (lane l's word j); a gather group's active lanes; an ldg.uni's one word to
 // every lane. The command's last write clears its depbar as it lands, and
 // rD..rD+7 count as in flight until then.
-std::optional<Machine::RfWrite> Machine::load_buffer_rf_write() const {
+std::optional<RfWrite> Machine::load_buffer_rf_write() const {
     const auto& buffer = lsu_buffers_[load_buffer].cur();
     if (!buffer.owner.has_value() || buffer.valid_count != buffer.expected) return std::nullopt;
     const auto& command = lsu_commands_.cur().in_slot(*buffer.owner);
