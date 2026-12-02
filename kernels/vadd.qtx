@@ -1,16 +1,5 @@
-; Vector add, C = A + B over 8192 fp32 (32 KiB per vector), four warps.
-; Warp w streams its own 512 B blocks w, w+4, w+8, ... (16 blocks each).
-; ldg.v8 / stg.v8 are per lane: each lane gives its own 32-byte-aligned
-; address and moves that sector's eight words to or from eight neighbouring
-; registers at that lane (`.reg %a<8>` declares %a0 .. %a7; the instruction
-; names the first). Lane l takes the block's sector l (base + 32 l), so one
-; ldg.v8 is a whole 512 B block, sixteen sector requests in lane order.
-; Elementwise work does not care which lane holds which element.
-;
-; The launch gives the three vectors' global addresses (32 B aligned) and the
-; warp count. Any number of warps that divides the 64 blocks works: a warp's
-; step from one of its blocks to the next is 512 B x N_WARPS, read at run
-; time, and it stops when its A pointer passes the end of A.
+; Vector add, C = A + B over 8192 fp32, in 64 blocks of 512 B.
+; With N warps, warp w takes the blocks w, w + N, w + 2N, ...
 ; Launch: kernels/vadd.launch.py.
 
 .param ptr A
@@ -19,6 +8,7 @@
 .equ BYTES, 32768             ; per vector: 8192 fp32
 .reg %a<8>, %b<8>
 
+; Prelude, run once: load the parameters, find this warp's and lane's start.
         usread %first, WARP_ID
         ushli  %first, %first, 9      ; 512 * warp: this warp's first block
         usread %stride, N_WARPS
@@ -39,6 +29,7 @@
         add    %a_ptr, %a_ptr, %offset
         add    %b_ptr, %b_ptr, %offset
         add    %c_ptr, %c_ptr, %offset
+; Loop: one of this warp's blocks per pass.
 loop:
         ldg.v8 %a0, [%a_ptr]
         ldg.v8 %b0, [%b_ptr]
