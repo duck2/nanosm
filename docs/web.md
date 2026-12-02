@@ -86,8 +86,8 @@ in the site is relative, so it works at a server's root and under a sub-path ali
 
 and open http://127.0.0.1:8000/.
 
-It is not published yet. When it is, it will be a GitHub Pages project page at
-https://duck2.github.io/nanosm/, deployed by a job of the workflow on a push to master.
+It is a GitHub Pages project page at https://duck2.github.io/nanosm/, deployed by the
+`pages` job of the workflow on a push to master that passes the other jobs.
 
 ### The docs
 
@@ -112,11 +112,14 @@ that works on GitHub works on the site. The output goes to `_site/`, which is no
 committed: `web/site` copied, and the pages in `_site/docs/`. From the repository root,
 in a POSIX shell (WSL on Windows):
 
-    mkdir -p _site/docs
+    mkdir -p _site/docs _site/playground/licenses
     cp -r web/site/. _site/
     cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
       build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
       kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx _site/playground/
+    cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
+    cp third_party/nlohmann/LICENSE.MIT _site/playground/licenses/nlohmann-json-LICENSE.txt
+    cp third_party/tcgen05-LICENSE _site/playground/licenses/tcgen05-LICENSE.txt
     for src in design.md docs/*.md; do
       pandoc "$src" -f gfm --toc --no-highlight --template web/docs-template.html \
         --lua-filter web/docs-filter.lua -o "_site/docs/$(basename "$src" .md).html"

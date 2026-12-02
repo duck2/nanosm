@@ -2,7 +2,8 @@
 # ctest), and as WebAssembly with the Emscripten version named in web/emsdk-version,
 # whose JavaScript launches must give the native cycles. Emscripten is a current
 # Clang; the runner's own clang++-18 is not used: it compiles this code wrongly
-# without a message (AGENTS.md).
+# without a message (AGENTS.md). A push to master that passes also publishes the site
+# to GitHub Pages (the repository's Settings, Pages, Source must be "GitHub Actions").
 name: build
 
 on:
@@ -97,3 +98,60 @@ jobs:
         run: |
           printf 'gcc   %s\nwasm  %s\n' "$NATIVE" "$WASM"
           test -n "$NATIVE" && test "$NATIVE" = "$WASM"
+
+  # The site (docs/web.md): web/site, the doc pages beside it and the playground, which
+  # needs the WebAssembly module, so this job builds that target again.
+  pages:
+    name: Publish the site to GitHub Pages
+    needs: [native, wasm, cycles]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install pandoc and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pandoc ninja-build
+          pandoc --version | head -n 1
+      - name: Install Emscripten
+        run: |
+          version="$(tr -d '[:space:]' < web/emsdk-version)"
+          git clone --depth 1 --branch "$version" https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install "$version"
+          "$RUNNER_TEMP/emsdk/emsdk" activate "$version"
+      - name: Build the WebAssembly module
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          emcmake cmake -S . -B build_wasm -G Ninja -DCMAKE_BUILD_TYPE=Release -DNANOSM_WERROR=ON
+          cmake --build build_wasm --target nanosm_wasm
+          ls -l build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm
+      - name: Build the site
+        run: |
+          mkdir -p _site/docs _site/playground/licenses
+          cp -r web/site/. _site/
+          cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
+            build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
+            kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx _site/playground/
+          cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
+          cp third_party/nlohmann/LICENSE.MIT _site/playground/licenses/nlohmann-json-LICENSE.txt
+          cp third_party/tcgen05-LICENSE _site/playground/licenses/tcgen05-LICENSE.txt
+          for src in design.md docs/*.md; do
+            pandoc "$src" -f gfm --toc --no-highlight --template web/docs-template.html \
+              --lua-filter web/docs-filter.lua -o "_site/docs/$(basename "$src" .md).html"
+          done
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v5
