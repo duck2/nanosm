@@ -77,7 +77,20 @@ export function timelineRows(traceJson, warps, barriers = []) {
         } else if (event.tid === TMA && event.ph === "b") {
             tma.push([start, end, "mv", event.name]);
         } else if (TENSOR.includes(event.tid) && event.ph === "i") {
-            tensor.push([start, start + 1, "mv", event.name]);
+            tensor.push([start, event.name]);
+        }
+    }
+    // The tensor core's instants (an input step, a tmem write, a command: one cycle each,
+    // hundreds of thousands in a long run) as one item a run of busy cycles with no idle
+    // cycle inside, named when every instant in it has the one name.
+    const tensorItems = [];
+    for (const [cycle, name] of tensor.sort((a, b) => a[0] - b[0])) {
+        const last = tensorItems.at(-1);
+        if (last && cycle <= last[1]) {
+            last[1] = Math.max(last[1], cycle + 1);
+            if (last[3] !== name) last[3] = "";
+        } else {
+            tensorItems.push([cycle, cycle + 1, "mv", name]);
         }
     }
 
@@ -88,7 +101,7 @@ export function timelineRows(traceJson, warps, barriers = []) {
     const warpRows = emptyRows(warps).slice(1);
     const rows = [{ label: "Bus", items: bus.sort(byStart) }];
     if (tma.some((item) => item[3] !== "launch copy")) rows.push({ label: "TMA", items: tma.sort(byStart) });
-    if (tensor.length) rows.push({ label: "Tensor core", items: tensor.sort(byStart) });
+    if (tensorItems.length) rows.push({ label: "Tensor core", items: tensorItems });
     rows.push(...warpRows);
     for (let warp = 0; warp < warps; warp++) {
         const { at, name } = issues[warp];

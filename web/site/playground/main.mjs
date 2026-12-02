@@ -40,9 +40,16 @@ const PROBLEMS = {
     "tma-pipeline": { kernel: "pipeline_tma.qtx", launch: "pipeline_tma.mjs", start: (shipped) => shipped },
     "small-matmul": { kernel: "matmul.qtx", launch: "matmul.mjs", start: (shipped) => shipped },
     "flash-attention": { kernel: "fa32.qtx", launch: "fa32.mjs", start: (shipped) => shipped },
+    "flash-attention-1024": { kernel: "fa32_loop.qtx", launch: "fa32_loop.mjs", start: (shipped) => shipped },
 };
-// The steps a visitor has done, kept in the browser's storage (the page works without it).
+// The problem the page opens on when the address names none.
+const OPENING = "small-matmul";
+
+// A tutorial's steps done, and its kernel.qtx as the visitor left it, kept in the browser's
+// storage (the page works without it): the kernel is kept beside the ticks so that the two
+// still agree after a reload.
 const doneKey = (id) => `nanosm-steps-${id}`;
+const kernelKey = (id) => `nanosm-kernel-${id}`;
 function loadDone(id) {
     try {
         const count = Number(localStorage.getItem(doneKey(id)));
@@ -56,12 +63,26 @@ function saveDone(id, count) {
         if (count > 0) localStorage.setItem(doneKey(id), String(count)); else localStorage.removeItem(doneKey(id));
     } catch { /* no storage: the count lasts while the page is open */ }
 }
+function loadKernel(id) {
+    try {
+        return localStorage.getItem(kernelKey(id));
+    } catch {
+        return null;
+    }
+}
+// null, or the text it started from: nothing kept
+function saveKernel(problem, kernelText) {
+    try {
+        if (kernelText === null || kernelText === problem.startText) localStorage.removeItem(kernelKey(problem.id));
+        else localStorage.setItem(kernelKey(problem.id), kernelText);
+    } catch { /* no storage: the kernel lasts while the page is open */ }
+}
 
 await Promise.all(Object.entries(PROBLEMS).map(async ([id, problem]) => {
     const [shipped, launchText] = await Promise.all([text(problem.kernel), text(problem.launch)]);
     problem.id = id;
     problem.startText = problem.start(shipped);
-    problem.kernelState = kernelState(problem.startText);
+    problem.kernelState = kernelState(problem.text === undefined ? problem.startText : loadKernel(id) ?? problem.startText);
     problem.launchState = launchState(launchText);
     problem.lastPassed = null;   // the cycles of the problem's last run that passed
     problem.steps = null;        // a tutorial's: [{title, paragraphs, check}]
@@ -75,13 +96,16 @@ await Promise.all(Object.entries(PROBLEMS).map(async ([id, problem]) => {
     problem.done = Math.min(loadDone(id), problem.steps.length);
 }));
 
-// The problem the address names, or Flash attention.
-const named = () => (Object.hasOwn(PROBLEMS, location.hash.slice(1)) ? location.hash.slice(1) : "flash-attention");
+// The problem the address names, or the opening one.
+const named = () => (Object.hasOwn(PROBLEMS, location.hash.slice(1)) ? location.hash.slice(1) : OPENING);
 
-// The list marks the problem shown, and its description is the one shown.
+// The list marks the problem shown, and its description is the one shown. A tutorial's
+// description (its steps) comes forward in the left pane; for any other problem the pane
+// stays on the tab it was on.
 function showProblem(id) {
     for (const item of $$(".plist li")) item.classList.toggle("on", item.dataset.problem === id);
     for (const block of $$(".b-desc [data-problem]")) block.hidden = block.dataset.problem !== id;
+    if (PROBLEMS[id].steps !== null) $("#l-desc").checked = true;
 }
 
 const OK_ICON = '<svg class="ic line ok" viewBox="0 0 12 12"><path d="M1.5 6.5 4.8 10l5.7-8" stroke-width="2.2"/></svg>';
@@ -112,15 +136,29 @@ for (const tab of $$("#c-kern, #c-launch, #p-kern")) tab.addEventListener("chang
 
 let worker = null;
 let running = false;
-let traceJson = null;
+let hasTrace = false;    // the worker holds the last finished run's trace (worker.mjs)
+let traceWanted = [];    // what to do with the trace, one a request, in the order asked
 let sentKernel = null;   // the kernel.qtx text the last Run sent, for a step's check
 
 function startWorker() {
     worker = new Worker(new URL("worker.mjs", import.meta.url), { type: "module" });
-    worker.onmessage = ({ data }) => finish(data);
+    traceWanted = [];   // the worker that was asked is gone
+    worker.onmessage = ({ data }) => {
+        if (data.kind === "timeline") drawTimeline(data);
+        else if (data.kind === "trace") gotTrace(data.traceJson);
+        else finish(data);
+    };
     worker.onerror = (event) => finish({ kind: "page", message: event.message || "the worker stopped" });
 }
 startWorker();
+
+// A run's timeline, sent as soon as the run returns: drawn while its launch goes on to check
+// the answer (Run still reads Stop).
+function drawTimeline({ timeline: rows, cycles }) {
+    if (!running) return;
+    timeline.show({ rows: rows.rows, cycles });
+    $(".legend .cut").hidden = !rows.truncated;
+}
 
 // Run's key: a solid triangle before the word, a solid square while it reads Stop, drawn as the
 // die in the top bar is (hard edges, one ink).
@@ -140,9 +178,11 @@ function run() {
         return;
     }
     setRunning(true);
+    hasTrace = false;
     markLine(kernel, null);
     showStart();
     sentKernel = kernel.state.doc.toString();
+    if (problem.steps !== null) saveKernel(problem, sentKernel);
     worker.postMessage({ kernel: sentKernel, launch: launch.state.doc.toString() });
 }
 for (const key of $$(".key.go")) key.addEventListener("click", run);
@@ -255,9 +295,7 @@ function finish(reply) {
         const achieved = reply.busBytes / reply.cycles;
         meter(".meter.bus", `${achieved.toFixed(2)} / ${general(reply.busDeclared)} B/cy`, 100 * achieved / reply.busDeclared);
         meter(".meter.issue", `${Math.round(reply.issue)}%`, reply.issue);
-        timeline.show({ rows: reply.timeline.rows, cycles: reply.cycles });
-        $(".legend .cut").hidden = !reply.timeline.truncated;
-        traceJson = reply.traceJson;
+        hasTrace = true;
         console.log(`nanosm: ${reply.cycles} cycles, ${reply.warps} warps, ${reply.milliseconds.toFixed(0)} ms in the worker`);
         if (passed) problem.lastPassed = reply.cycles;
     } else {
@@ -266,7 +304,7 @@ function finish(reply) {
         meter(".meter.issue", "-", null);
         timeline.show(null);
         $(".legend .cut").hidden = true;
-        traceJson = null;
+        hasTrace = false;
         $("#d-res").checked = true;
     }
 }
@@ -291,7 +329,7 @@ function clearRun() {
     meter(".meter.issue", "-", null);
     timeline.show(null);
     $(".legend .cut").hidden = true;
-    traceJson = null;
+    hasTrace = false;
 }
 
 // A problem picked from the list (or named in the address): the problem left keeps its
@@ -300,6 +338,7 @@ function clearRun() {
 // stands, unless it is a tutorial: there the visitor's Run is the one its step checks.
 function pick(id) {
     if (PROBLEMS[id] === problem) return;
+    keepTutorialKernel();
     problem.kernelState = kernel.state;
     problem.launchState = launch.state;
     problem = PROBLEMS[id];
@@ -324,17 +363,25 @@ for (const item of $$(".plist li[data-problem]")) {
 // a name typed into the address (or a link to another problem on this page)
 window.addEventListener("hashchange", () => pick(named()));
 
+// A tutorial's kernel as it stands is kept on every Run, when another problem is picked and
+// when the page goes away (a reload, a closed tab).
+function keepTutorialKernel() {
+    if (problem.steps !== null) saveKernel(problem, kernel.state.doc.toString());
+}
+window.addEventListener("pagehide", keepTutorialKernel);
+
 // The problem the page opens on runs as it stands (the worker answers once its module is
 // ready), unless it is a tutorial.
 if (problem.steps === null) run();
 
-// "Start over": a tutorial's steps undone and its kernel as it started, the last run's
-// panes cleared.
+// "Start over": a tutorial's steps undone and its kernel as it started (neither kept any
+// more), the last run's panes cleared.
 for (const key of $$(".b-desc .over")) {
     key.addEventListener("click", () => {
         const tutorial = PROBLEMS[key.closest("[data-problem]").dataset.problem];
         tutorial.done = 0;
         saveDone(tutorial.id, 0);
+        saveKernel(tutorial, null);
         drawTutorial(tutorial);
         tutorial.kernelState = kernelState(tutorial.startText);
         if (tutorial !== problem) return;
@@ -344,8 +391,9 @@ for (const key of $$(".b-desc .over")) {
     });
 }
 
-// "View in Perfetto": the same trace, handed to ui.perfetto.dev by postMessage (its documented
-// way to open a trace without a server); if no window opens, the file is saved instead.
+// "View in Perfetto": the last run's whole trace, asked of the worker that holds it and handed
+// to ui.perfetto.dev by postMessage (its documented way to open a trace without a server); if
+// no window opens, the file is saved instead. While a run goes, there is no trace to hand.
 const PERFETTO = "https://ui.perfetto.dev";
 function save(json) {
     const link = document.createElement("a");
@@ -354,12 +402,28 @@ function save(json) {
     link.click();
     setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
+function gotTrace(json) {
+    const use = traceWanted.shift();
+    if (use && json !== null) use(json);
+}
 function openPerfetto(event) {
     event.preventDefault();
-    if (traceJson === null) return;
-    const json = traceJson;
+    if (!hasTrace || running) return;
+    // the window opens on the click itself (a browser lets a page open one only then)
     const opened = window.open(PERFETTO);
-    if (!opened) { save(json); return; }
+    let json = null, ponged = false;
+    const hand = () => {
+        if (json === null || !ponged) return;
+        const buffer = new TextEncoder().encode(json).buffer;
+        opened.postMessage({ perfetto: { buffer, title: "nanosm", fileName: "nanosm-trace.json" } }, PERFETTO, [buffer]);
+    };
+    traceWanted.push((trace) => {
+        if (!opened) { save(trace); return; }
+        json = trace;
+        hand();
+    });
+    worker.postMessage({ want: "trace" });
+    if (!opened) return;
     const ping = setInterval(() => {
         // while the new window is still this page's blank one, its origin is ours: wait
         try { if (opened.location.href === "about:blank") return; } catch { /* Perfetto's now */ }
@@ -369,8 +433,8 @@ function openPerfetto(event) {
     const pong = (message) => {
         if (message.source !== opened || message.data !== "PONG") return;
         stop();
-        const buffer = new TextEncoder().encode(json).buffer;
-        opened.postMessage({ perfetto: { buffer, title: "nanosm", fileName: "nanosm-trace.json" } }, PERFETTO, [buffer]);
+        ponged = true;
+        hand();
     };
     window.addEventListener("message", pong);
     setTimeout(stop, 30000);

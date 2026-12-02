@@ -31,7 +31,7 @@
 <div class="app">
 
   <!-- switches: left tab, centre tab, dock tab, the left pane's fold, theme, phone tab -->
-  <input type="radio" name="l" id="l-prob"><input type="radio" name="l" id="l-desc" checked><input type="radio" name="l" id="l-sol">
+  <input type="radio" name="l" id="l-prob" checked><input type="radio" name="l" id="l-desc"><input type="radio" name="l" id="l-sol">
   <input type="radio" name="c" id="c-kern" checked><input type="radio" name="c" id="c-launch">
   <input type="radio" name="d" id="d-time" checked><input type="radio" name="d" id="d-res">
   <input type="checkbox" id="lc">
@@ -86,13 +86,19 @@
     <div class="body">
       <div class="b-prob">
         <!-- a problem with data-problem is live (main.mjs loads it), one without is inert;
-             data-problem is its name in the address (playground/#flash-attention) -->
+             data-problem is its name in the address (playground/#flash-attention). Each
+             group's heading is a label over its list, not a problem -->
+        <h3 class="pgroup">Tutorials</h3>
         <ul class="plist">
           <li data-problem="qtx">1. QTX</li>
+        </ul>
+        <h3 class="pgroup">Sandbox</h3>
+        <ul class="plist">
           <li data-problem="vector-add">Vector add</li>
           <li data-problem="tma-pipeline">TMA pipeline</li>
-          <li data-problem="small-matmul">Small matmul</li>
-          <li class="on" data-problem="flash-attention">Flash attention</li>
+          <li class="on" data-problem="small-matmul">Small matmul</li>
+          <li data-problem="flash-attention">Flash attention</li>
+          <li data-problem="flash-attention-1024">Flash attention, 1,024 keys</li>
         </ul>
       </div>
       <div class="b-desc">
@@ -110,13 +116,17 @@
           <h2>TMA pipeline</h2>
           <p>A double-buffered vector add, C = A + B, with a TMA producer warp and a SIMT consumer warp.</p>
         </div>
-        <div data-problem="small-matmul" hidden>
+        <div data-problem="small-matmul">
           <h2>Small matmul</h2>
           <p>C = A x B on the tensor core: A is 32 x 16 fp16, B is 16 x 64 fp16 and C is 32 x 64 fp32.</p>
         </div>
-        <div data-problem="flash-attention">
+        <div data-problem="flash-attention" hidden>
           <h2>Flash attention</h2>
           <p>FlashAttention on 32-row query tiles: 64 queries, 128 keys, width 64, on six warps.</p>
+        </div>
+        <div data-problem="flash-attention-1024" hidden>
+          <h2>Flash attention, 1,024 keys</h2>
+          <p>FlashAttention on 32-row query tiles over 16 blocks of 64 keys: 64 queries, 1,024 keys, width 64, on six warps, in a loop that keeps the tensor core, the TMA loads and the softmax warps overlapping from block to block.</p>
         </div>
       </div>
       <div class="b-sol">

@@ -43,13 +43,18 @@ From the repository root:
     node web/launch/pipeline_tma.launch.mjs --trace pipeline_tma.json
     node web/launch/matmul.launch.mjs
     node web/launch/fa32.launch.mjs --case rising --trace fa32.perfetto.json
+    node web/launch/fa32_loop.launch.mjs
 
 Each one is the twin of a Python launch (`kernels/vadd.launch.py`,
 `kernels/pipeline_tma.launch.py`, `docs/examples/tensor-core/matmul.launch.py`,
-`kernels/fa32.launch.py`). It checks the same answers and prints what that launch prints;
+`kernels/fa32.launch.py`, `kernels/fa32_loop.launch.py`). It checks the same answers and
+prints what that launch prints;
 `fa32.launch.mjs` runs both of the Python launch's cases unless `--case` names one, and
 computes the same reference in JavaScript, bit for bit (its `exp` is correctly rounded, as
-Python's `math.exp` is on those arguments and `Math.exp` is not). `NANOSM_WASM`
+Python's `math.exp` is on those arguments and `Math.exp` is not). `fa32_loop.launch.mjs`
+takes the Python launch's `--blocks N` (default 16, 1,024 keys), `--case rising|stable|both`
+(default rising) and `--trace PATH`, and imports its reference's pieces from
+`web/launch/fa32.mjs`. `NANOSM_WASM`
 names another `nanosm_wasm.mjs`; the default is the one in `build_wasm/`.
 
 The playground's tutorial (below) has a check of its own, with no Python twin:
@@ -144,8 +149,8 @@ in a POSIX shell (WSL on Windows):
     mkdir -p _site/docs _site/playground/licenses
     cp -r web/site/. _site/
     cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
-      web/launch/fa32.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
-      kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx kernels/fa32.qtx \
+      web/launch/fa32.mjs web/launch/fa32_loop.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
+      kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx kernels/fa32.qtx kernels/fa32_loop.qtx \
       web/tutorial/qtx.qtx web/tutorial/qtx.mjs web/tutorial/qtx.steps.mjs web/tutorial/qtx.txt \
       _site/playground/
     cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
@@ -173,22 +178,28 @@ separated by a line of `---`; in a step the first line is its title and the rest
 paragraphs separated by blank lines; `backticks` mark code. Nothing else is markup.
 
 `web/site/playground/` is a page where a visitor edits a kernel and its launch, runs them
-and sees the cycles, the scheduled assembly and a timeline from the run's trace. Five
-problems so far: one tutorial, "1. QTX", then the four kernels with a JavaScript launch:
-vector add, the TMA pipeline, the tensor core matmul and FlashAttention
-(`kernels/fa32.qtx`). The page runs its problem's kernel as soon as it opens. Picking a
-problem loads its kernel, launch and description and runs them as they stand (a tutorial
-waits for Run); a visitor's edits to each are kept while the page stays open. The address
-names the problem: `playground/#qtx`, `#vector-add`, `#tma-pipeline`, `#small-matmul`,
-`#flash-attention` (no name, or one it does not know: FlashAttention); picking one writes
-its name there without a new history entry.
+and sees the cycles, the scheduled assembly and a timeline from the run's trace. Six
+problems so far, in two groups of the list. Tutorials: "1. QTX". Sandbox: the five kernels
+with a JavaScript launch: vector add, the TMA pipeline, the tensor core matmul (Small
+matmul), FlashAttention (`kernels/fa32.qtx`) and FlashAttention over 16 blocks of 64 keys
+(`kernels/fa32_loop.qtx`). The left pane opens on its Problems tab, and the page runs its
+problem's kernel as soon as it opens. Picking a problem loads its kernel, launch and
+description and runs them as they stand; a tutorial waits for Run instead, and brings its
+Description (its steps) forward in the left pane. A visitor's edits to each problem are kept
+while the page stays open. The address names the problem: `playground/#qtx`,
+`#vector-add`, `#tma-pipeline`, `#small-matmul`, `#flash-attention`,
+`#flash-attention-1024` (no name, or one it does not know: Small matmul); picking one
+writes its name there without a new history entry.
 
 A tutorial has steps. Its Description shows the steps done, each ticked, and the current
 one under them. Every Run that finishes is checked against the current step; the check's
 row joins the Result tab's checks, and when it holds the step is ticked and the next one
 shown, and when it does not the Result tab says why. With every step done the problem's
-name in the list is ticked. The count done is kept in the browser's localStorage (the page
-works without it), and "Start over" sets it to none and puts the kernel back as it started.
+name in the list is ticked. The count done and the tutorial's kernel.qtx as the visitor
+left it (kept on every Run, when another problem is picked and when the page goes away)
+are kept in the browser's localStorage (the page works without it), so that after a reload
+the ticks and the kernel still agree. "Start over" sets the count to none and puts the
+kernel back as it started, and keeps neither.
 Tutorial 1 is in `web/tutorial/`: its kernel `qtx.qtx`, its launch `qtx.mjs` (the contract
 below, and it also returns `outputs`, the sixteen words it read back), its steps' checks
 `qtx.steps.mjs` (each a function of what the run produced; with each, the known good edit
@@ -203,14 +214,18 @@ Plain ES modules, no framework and no build step:
   `timeline.mjs`: the timeline; `trace.mjs`: the trace cut down to the timeline's rows;
   `panes.mjs`: the dividers a visitor drags (the sizes are kept in the browser's
   localStorage, and the page works without it).
-- `worker.mjs`: the machine, in a module worker (Stop ends it and starts another).
+- `worker.mjs`: the machine, in a module worker (Stop ends it and starts another). As soon
+  as a run returns, it cuts the trace to the timeline's rows and sends only those, and the
+  page draws them while the launch goes on to its checks (Run still reads Stop). It keeps
+  the run's whole trace and hands it to the page only for "View in Perfetto".
 - `vendor/codemirror.mjs`: CodeMirror 6 as one file, with `codemirror-LICENSE.txt`.
 
 The `cp` line above puts beside them what the page loads at run time: `nanosm.mjs`, the
 WebAssembly module, the profile, and each problem's kernel and launch module
 (`kernels/vadd.qtx` and `web/launch/vadd.mjs`, `kernels/pipeline_tma.qtx` and
 `web/launch/pipeline_tma.mjs`, `docs/examples/tensor-core/matmul.qtx` and
-`web/launch/matmul.mjs`, `kernels/fa32.qtx` and `web/launch/fa32.mjs`), and the
+`web/launch/matmul.mjs`, `kernels/fa32.qtx` and `web/launch/fa32.mjs`,
+`kernels/fa32_loop.qtx` and `web/launch/fa32_loop.mjs`), and the
 tutorial's four files. The page loads
 nothing from another origin; "View in Perfetto"
 opens https://ui.perfetto.dev and hands it the trace.
@@ -221,13 +236,19 @@ and returns `{passed, checks, launch, result}`. Each problem has one, shared by 
 and Node: the playground shows it as launch.js and runs it in the worker, and the Node
 launch runs it (`web/launch/vadd.mjs` under `vadd.launch.mjs`, `pipeline_tma.mjs` under
 `pipeline_tma.launch.mjs`, `matmul.mjs` under `matmul.launch.mjs`, `fa32.mjs` under
-`fa32.launch.mjs`). The vector add launch names no warp count unless its caller does:
+`fa32.launch.mjs`, `fa32_loop.mjs` under `fa32_loop.launch.mjs`). A launch script may
+import another of the page's modules by a relative name, as `fa32_loop.mjs` imports
+`./fa32.mjs`: the worker reads that name from the playground's directory (so in the page
+it is the shipped `fa32.mjs`, not the visitor's edits to Flash attention's launch.js). The
+vector add launch names no warp count unless its caller does:
 `kernels/vadd.qtx` has no `.warps` line, so the page puts `.warps 1` at the top of the
 kernel it starts from, under a comment line that tells the visitor to change it, and
-`vadd.launch.mjs` passes four (`--warps`). The other three kernels declare their own
-(`.warps 2`, `.warps 1`, `.warps 6`). The FlashAttention launch runs one case per call
+`vadd.launch.mjs` passes four (`--warps`). The other four kernels declare their own
+(`.warps 2`, `.warps 1`, `.warps 6`, `.warps 6`). The FlashAttention launch runs one case per call
 (`testCase`, default `"rising"`): the page runs that one, the case whose second key block
-corrects every row's output; `fa32.launch.mjs` runs both.
+corrects every row's output; `fa32.launch.mjs` runs both. `fa32_loop.mjs` also takes
+`blocks` (default its `BLOCKS`, 16) and runs the reference after the run, so that the
+page's timeline is not held up by it.
 The worker reads the cycles, counters, trace and register count from the run itself, not
 from what the script returns, and the bus ceiling and the kernel's barriers (to name the
 barrier a wait is on) from that run's `Launch`. It closes every `Result` the script made,

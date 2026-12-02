@@ -39,7 +39,8 @@ jobs:
         run: |
           cycles=""
           for launch in kernels/vadd.launch.py kernels/pipeline_tma.launch.py \
-                        docs/examples/tensor-core/matmul.launch.py kernels/fa32.launch.py; do
+                        docs/examples/tensor-core/matmul.launch.py kernels/fa32.launch.py \
+                        kernels/fa32_loop.launch.py; do
             python3 -B -m nanosm "$launch" > launch.txt
             cat launch.txt
             cycles="$cycles $(basename "$launch" .launch.py)=$(awk '$1 == "cycles" { print $2; exit }' launch.txt)"
@@ -79,7 +80,7 @@ jobs:
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           "$EMSDK_NODE" --version
           cycles=""
-          for name in vadd pipeline_tma matmul fa32; do
+          for name in vadd pipeline_tma matmul fa32 fa32_loop; do
             "$EMSDK_NODE" "web/launch/$name.launch.mjs" > launch.txt
             cat launch.txt
             cycles="$cycles $name=$(awk '$1 == "cycles" { print $2; exit }' launch.txt)"
@@ -151,8 +152,9 @@ jobs:
           mkdir -p _site/docs _site/playground/licenses
           cp -r web/site/. _site/
           cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
-            web/launch/fa32.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
-            kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx kernels/fa32.qtx \
+            web/launch/fa32.mjs web/launch/fa32_loop.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm \
+            profiles/nanosm-v0.json kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx \
+            kernels/fa32.qtx kernels/fa32_loop.qtx \
             web/tutorial/qtx.qtx web/tutorial/qtx.mjs web/tutorial/qtx.steps.mjs web/tutorial/qtx.txt \
             _site/playground/
           cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt

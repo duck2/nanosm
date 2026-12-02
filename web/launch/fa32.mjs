@@ -13,16 +13,19 @@
 // and fp16 as Python's struct rounds them, a sum as Python's sum() adds), and the same
 // checks with the same tolerances. Two cases: "rising" (the second key block's maximum is
 // higher, so every row's output is corrected) and "stable" (it is lower).
+//
+// web/launch/fa32_loop.mjs, the same attention over many key blocks, imports the
+// reference's pieces from here (the exported functions below).
 
 export const [ROWS, KEYS, WIDTH, BLOCK, QUERY_TILE] = [64, 128, 64, 64, 32];
 const [Q_GLOBAL, K_GLOBAL, V_GLOBAL, O_GLOBAL] = [0, 8192, 24576, 65536];
-const CORE_K = 8; // the MMA core's K (profile mma.core_k): one fused group per core step
+export const CORE_K = 8; // the MMA core's K (profile mma.core_k): one fused group per core step
 
 const f32 = Math.fround;
 const bits = new DataView(new ArrayBuffer(8));
 
 // The value of fp16 bits.
-function halfValue(half) {
+export function halfValue(half) {
     const sign = half & 0x8000 ? -1 : 1;
     const [exponent, fraction] = [(half >> 10) & 31, half & 1023];
     if (exponent === 31) return fraction ? NaN : sign * Infinity;
@@ -42,14 +45,16 @@ function exponentOf(x) {
     return biased ? biased - 1023 : exponentOf(x * 2 ** 64) - 64;
 }
 
-const SCALE = f32(Math.log2(Math.E) / Math.sqrt(WIDTH));
+export const SCALE = f32(Math.log2(Math.E) / Math.sqrt(WIDTH));
 
 // e^x rounded once to the nearest double, as Python's math.exp gives it here (its libm's
 // exp is correctly rounded on every argument this launch takes; Math.exp is not, and is a
 // last bit off on about one in thirteen). Worked in fixed point with 128 fraction bits:
 // x = n ln 2 + r, e^r by its series, then one rounding (Number of a BigInt rounds to
 // nearest, ties to even) and an exact scaling by 2^n. Outside |x| <= 700, where the result
-// could leave the normal doubles, it is Math.exp's.
+// could leave the normal doubles, it is Math.exp's. A launch asks for the same few
+// arguments many times over (each row's scores repeat with the data's periods), so each
+// answer is kept and given again: the same function of x, worked out once.
 const FRACTION = 128n;
 const ONE = 1n << FRACTION;
 const LN2 = (() => { // 2 atanh(1/3)
@@ -57,7 +62,16 @@ const LN2 = (() => { // 2 atanh(1/3)
     for (; power > 0n; power /= 9n, k++) sum += power / (2n * k + 1n);
     return 2n * sum;
 })();
-function exp(x) {
+const expKnown = new Map();
+export function exp(x) {
+    let value = expKnown.get(x);
+    if (value === undefined) {
+        value = expWorked(x);
+        expKnown.set(x, value);
+    }
+    return value;
+}
+function expWorked(x) {
     if (!(Math.abs(x) <= 700)) return Math.exp(x);
     let [whole, shift] = [x, 0];
     while (!Number.isInteger(whole)) { whole *= 2; shift++; } // x = whole / 2^shift, exactly
@@ -73,7 +87,7 @@ function exp(x) {
 }
 
 // Python's sum() of floats (CPython 3.12 and later): Neumaier's compensated sum.
-function pythonSum(values) {
+export function pythonSum(values) {
     let [sum, compensation] = [0, 0];
     for (const x of values) {
         const t = sum + x;
@@ -132,18 +146,21 @@ export function inputs(testCase) {
 // The inputs are exact fp16 values, so each product is exact in a double; every product
 // and C is cut to whole units of 2^quantum toward zero (exact: a power-of-two scale, and
 // each part is below 2^28) and the units are summed as integers. See
-// third_party/tcgen05-LICENSE and src/machine/mma_numeric.cpp for provenance.
-function mmaGroup(a, b, c) {
-    if (a.length !== CORE_K || b.length !== CORE_K || ![...a, ...b, c].every(Number.isFinite)) {
-        throw new Error("mma_group takes CORE_K finite pairs and a finite C");
-    }
-    const exponents = [];
+// third_party/tcgen05-LICENSE and src/machine/mma_numeric.cpp for provenance. Written
+// without a list made per call, as it is called about a million times a launch.
+export function mmaGroup(a, b, c) {
+    let finite = a.length === CORE_K && b.length === CORE_K && Number.isFinite(c);
+    for (let j = 0; finite && j < CORE_K; j++) finite = Number.isFinite(a[j]) && Number.isFinite(b[j]);
+    if (!finite) throw new Error("mma_group takes CORE_K finite pairs and a finite C");
+    // the largest exponent of a nonzero product (each factor's at least -14) or of C (at
+    // least -126); none: the sum is 0
+    let largest = -Infinity;
     for (let j = 0; j < CORE_K; j++) {
-        if (a[j] !== 0 && b[j] !== 0) exponents.push(Math.max(exponentOf(a[j]), -14) + Math.max(exponentOf(b[j]), -14));
+        if (a[j] !== 0 && b[j] !== 0) largest = Math.max(largest, Math.max(exponentOf(a[j]), -14) + Math.max(exponentOf(b[j]), -14));
     }
-    if (c !== 0) exponents.push(Math.max(exponentOf(c), -126));
-    if (exponents.length === 0) return 0;
-    const quantum = Math.max(...exponents) - 25;
+    if (c !== 0) largest = Math.max(largest, Math.max(exponentOf(c), -126));
+    if (largest === -Infinity) return 0;
+    const quantum = largest - 25;
     const scale = 2 ** -quantum;
     let units = Math.trunc(c * scale);
     for (let j = 0; j < CORE_K; j++) units += Math.trunc(a[j] * b[j] * scale);
@@ -162,7 +179,7 @@ function mmaGroup(a, b, c) {
     return fraction ? floatOfBits(sign | fraction) : 0;
 }
 
-function sumEight(values) {
+export function sumEight(values) {
     const pairs = [0, 2, 4, 6].map((i) => f32(values[i] + values[i + 1]));
     return f32(f32(pairs[0] + pairs[1]) + f32(pairs[2] + pairs[3]));
 }
@@ -224,7 +241,7 @@ export function references(nanosm, q, k, v) {
 }
 
 // The largest difference, or a failure (fa.launch.py check_close): { error, detail }.
-function checkClose(actual, expected, limit, label) {
+export function checkClose(actual, expected, limit, label) {
     if (actual.length !== expected.length || !actual.every(Number.isFinite)) {
         return { error: null, detail: `${label}: incomplete or nonfinite result` };
     }
@@ -249,7 +266,7 @@ function swizzle64(base, spacing, row, byte) {
 
 // Every element of a stored tile against expected(row, column), exactly: null, or what
 // differs. element "e" is fp16, "f" fp32.
-function checkTile(result, base, spacing, rows, columns, element, expected, label) {
+export function checkTile(result, base, spacing, rows, columns, element, expected, label) {
     const size = element === "e" ? 2 : 4;
     const stored = result.shmem(base, rows * spacing);
     const view = new DataView(stored.buffer, stored.byteOffset, stored.byteLength);
@@ -282,7 +299,7 @@ const EXPECTED_COUNTERS = {
     sfu: { ops: 524, busy_cycles: 2096 },
 };
 
-function checkCounters(summary, expectedCounters) {
+export function checkCounters(summary, expectedCounters) {
     for (const [engine, expected] of Object.entries(expectedCounters)) {
         const line = summary.split("\n").find((text) => text.startsWith(engine + ":"));
         const actual = Object.fromEntries(Array.from(line.matchAll(/(\w+)=(\d+)/g), ([, key, value]) => [key, Number(value)]));

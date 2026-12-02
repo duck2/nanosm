@@ -68,6 +68,10 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
 .plist li.on { border: 1px solid var(--ink); color: var(--ink); background: var(--paper2); font-weight: var(--strong); }
 .plist li[data-problem]:not(.on) { cursor: pointer; }   /* a live problem (main.mjs); an inert one keeps the arrow */
 .plist li .ic { vertical-align: -1px; margin-right: 5px; }   /* a tutorial done: the Result tab's tick */
+/* a group's heading over its list (Tutorials, Sandbox): a label, set as a tutorial's step
+   title is (the body's size, the heavy weight), with the list's gap before the next group */
+.left .pgroup { margin: 0 0 6px; font-size: var(--s-body); line-height: 1.55; font-weight: var(--strong); }
+.plist + .pgroup { margin-top: 14px; }
 /* a tutorial's steps (steps.mjs): the name with "Start over" (a small key) beside it, then
    each step under a rule as the tables draw one, its title in the body's size and the heavy
    weight, the Result tab's tick before a step done; code as the docs set it (docs.css) */

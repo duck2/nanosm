@@ -1,8 +1,14 @@
 // The machine, in a module worker so that a kernel that never stops cannot hold the page
-// (Stop ends this worker; the page starts another). One message in: { kernel, launch }, the
-// texts of kernel.qtx and launch.js. One message out: what main.mjs draws. Its kind is
-// "done", or for an error where the error came from: "compile" (qtxc), "machine" (the run
-// threw: a PANIC, the cycle cap), "launch" (launch.js) or "page" (this worker itself).
+// (Stop ends this worker; the page starts another). Messages in: { kernel, launch }, the
+// texts of kernel.qtx and launch.js, to run them; or { want: "trace" }, for the last run's
+// trace. Messages out, each with a kind:
+// - "timeline": as soon as a run of the launch's returns, the timeline's rows cut from its
+//   trace, so the page draws them while the launch goes on to its checks;
+// - "done", or for an error where the error came from: "compile" (qtxc), "machine" (the
+//   run threw: a PANIC, the cycle cap), "launch" (launch.js) or "page" (this worker
+//   itself): what main.mjs draws, once the launch has returned or thrown;
+// - "trace": the last run's whole trace (the Perfetto JSON), only when asked for. The
+//   worker keeps it, and the page asks only when the visitor opens Perfetto.
 //
 // The launch script's contract (web/launch/vadd.mjs is one): its default export is called
 // with this module's nanosm API, the kernel's text and { profile, trace: true }; it sets up
@@ -10,7 +16,8 @@
 // { name, ok, value, detail }, and may return `outputs`, a list of numbers it read back
 // (a tutorial's steps check them: main.mjs). The cycles, counters, trace and register count shown are read
 // here from the run itself, not from what the script returns, and the bus ceiling from the
-// profile the script gave that run's Launch.
+// profile the script gave that run's Launch. launch.js may import the page's own modules by
+// a relative name (`import ... from "./fa32.mjs"`): the name is read from this directory.
 
 import * as nanosm from "./nanosm.mjs";
 import { timelineRows } from "./trace.mjs";
@@ -22,6 +29,9 @@ const ready = (async () => {
     return response.text();
 })();
 
+// The last run's trace, kept for "View in Perfetto".
+let lastTrace = null;
+
 // The bus's bytes per core cycle that a profile declares (its JSON, as text or bytes).
 function declaredBus(profile) {
     const data = JSON.parse(typeof profile === "string" ? profile : new TextDecoder().decode(profile));
@@ -29,8 +39,9 @@ function declaredBus(profile) {
 }
 
 // Every run the script makes, recorded as it returns (trace on, whatever the script asked),
-// with the bus of the profile that Launch was given. Every Result is kept in `results` so
-// that handle() closes it, whatever the script does after the run.
+// with the bus of the profile that Launch was given; its timeline goes to the page at once.
+// Every Result is kept in `results` so that handle() closes it, whatever the script does
+// after the run.
 function recordingApi(runs, results) {
     class Launch extends nanosm.Launch {
         run(options = {}) {
@@ -42,16 +53,23 @@ function recordingApi(runs, results) {
                 throw error;
             }
             results.push(result);
-            runs.push({
+            lastTrace = result.traceJson;
+            const run = {
                 warps: this.warps,
                 cycles: result.cycle,
                 summary: result.summary,
-                traceJson: result.traceJson,
                 registers: JSON.parse(result.session.launchImage).kernel.register_count,
                 busDeclared: declaredBus(this.profile),
-                // the kernel's barriers (name, address, bytes, count), to name the one a wait is on
-                barriers: (this.info.sections ?? []).filter((section) => section.kind === "mbar"),
-            });
+            };
+            // the kernel's barriers (name, address, bytes, count), to name the one a wait is on
+            const barriers = (this.info.sections ?? []).filter((section) => section.kind === "mbar");
+            try {
+                self.postMessage({ kind: "timeline", cycles: run.cycles, timeline: timelineRows(lastTrace, run.warps, barriers) });
+            } catch (error) {
+                error.page = true;
+                throw error;
+            }
+            runs.push(run);
             return result;
         }
     }
@@ -64,8 +82,16 @@ function summaryValue(summary, pattern) {
     return found === null ? null : Number(found[1]);
 }
 
+// launch.js's relative imports, read from this directory (a module made from a Blob has no
+// directory of its own to read them from).
+function placeImports(source) {
+    return source.replace(/(\bfrom\s*|\bimport\s*\(\s*)(["'])(\.\.?\/[^"'\n]*)\2/g,
+        (whole, before, quote, name) => `${before}${quote}${new URL(name, import.meta.url)}${quote}`);
+}
+
 async function handle({ kernel, launch }) {
     const profile = await ready;
+    lastTrace = null;
     let asm;
     try {
         asm = nanosm.qtxAsm(profile, kernel);
@@ -74,7 +100,7 @@ async function handle({ kernel, launch }) {
         return { kind: "compile", message: error.message, line: line ? Number(line[1]) : null };
     }
 
-    const url = URL.createObjectURL(new Blob([launch], { type: "text/javascript" }));
+    const url = URL.createObjectURL(new Blob([placeImports(launch)], { type: "text/javascript" }));
     const runs = [];
     const results = [];
     let answer;
@@ -83,7 +109,8 @@ async function handle({ kernel, launch }) {
         const script = await import(url);
         answer = await script.default(recordingApi(runs, results), kernel, { profile, trace: true });
     } catch (error) {
-        return { kind: error.machine ? "machine" : "launch", message: String(error.message ?? error), asm };
+        const kind = error.machine ? "machine" : (error.page ? "page" : "launch");
+        return { kind, message: String(error.message ?? error), asm };
     } finally {
         URL.revokeObjectURL(url);
         // every Result the script made is closed here, returned or not, the script
@@ -109,18 +136,21 @@ async function handle({ kernel, launch }) {
         busBytes: summaryValue(run.summary, /^gmem: .*\bbytes=(\d+)/m),
         busDeclared: run.busDeclared,
         issue: summaryValue(run.summary, /^issue utilization\s+([\d.]+)%/m),
-        timeline: timelineRows(run.traceJson, run.warps, run.barriers),
-        traceJson: run.traceJson,
         milliseconds,
     };
 }
 
 self.onmessage = async ({ data }) => {
+    if (data.want === "trace") {
+        self.postMessage({ kind: "trace", traceJson: lastTrace });
+        return;
+    }
     let reply;
     try {
         reply = await handle(data);
     } catch (error) {
         reply = { kind: "page", message: String(error.message ?? error) };
     }
+    if (reply.kind !== "done") lastTrace = null;
     self.postMessage(reply);
 };
