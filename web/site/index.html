@@ -4,6 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>nanosm</title>
+<meta name="description" content="a reasonably sized GPU">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://duck2.github.io/nanosm/">
+<meta property="og:title" content="nanosm">
+<meta property="og:description" content="a reasonably sized GPU">
+<meta property="og:image" content="https://duck2.github.io/nanosm/img/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" sizes="16x16" href="img/favicon-16.png">
+<link rel="icon" type="image/png" sizes="32x32" href="img/favicon-32.png">
+<link rel="icon" type="image/png" sizes="64x64" href="img/favicon-64.png">
+<link rel="apple-touch-icon" href="img/favicon-180.png">
 <!--
   Attributions:
   the mascot: a web neon
@@ -16,6 +27,18 @@
 </head>
 <body>
 <input type="checkbox" id="theme">
+<script>
+// the theme key starts on the visitor's last choice, or on the device's theme the first time
+(() => {
+  const box = document.getElementById("theme");
+  let saved = null;
+  try { saved = localStorage.getItem("nanosm-theme"); } catch {}
+  box.checked = saved ? saved === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+  box.addEventListener("change", () => {
+    try { localStorage.setItem("nanosm-theme", box.checked ? "dark" : "light"); } catch {}
+  });
+})();
+</script>
 
 <header class="top">
   <div class="brand">
