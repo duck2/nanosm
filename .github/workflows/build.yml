@@ -160,6 +160,15 @@ jobs:
           cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
           cp third_party/nlohmann/LICENSE.MIT _site/playground/licenses/nlohmann-json-LICENSE.txt
           cp third_party/tcgen05-LICENSE _site/playground/licenses/tcgen05-LICENSE.txt
+          # everything the playground loads goes into a directory named after the commit,
+          # so a browser's cached index.html can never load another deploy's files
+          mkdir "_site/playground/$GITHUB_SHA"
+          find _site/playground -mindepth 1 -maxdepth 1 ! -name index.html ! -name licenses ! -name "$GITHUB_SHA" \
+            -exec mv -t "_site/playground/$GITHUB_SHA" {} +
+          sed -i "s|href=\"playground.css\"|href=\"$GITHUB_SHA/playground.css\"|; s|src=\"main.mjs\"|src=\"$GITHUB_SHA/main.mjs\"|" \
+            _site/playground/index.html
+          grep -q "href=\"$GITHUB_SHA/playground.css\"" _site/playground/index.html
+          grep -q "src=\"$GITHUB_SHA/main.mjs\"" _site/playground/index.html
           for src in design.md docs/*.md; do
             pandoc "$src" -f gfm --toc --no-highlight --template web/docs-template.html \
               --lua-filter web/docs-filter.lua -o "_site/docs/$(basename "$src" .md).html"

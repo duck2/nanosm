@@ -13,9 +13,11 @@ const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const number = (value) => Math.round(value).toLocaleString("en-US");
 
-async function text(url) {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`${url}: ${response.status}`);
+// A file beside this script (not beside the page: the published page keeps its scripts in
+// a directory of their own, docs/web.md).
+async function text(name) {
+    const response = await fetch(new URL(name, import.meta.url));
+    if (!response.ok) throw new Error(`${name}: ${response.status}`);
     return response.text();
 }
 
@@ -111,10 +113,14 @@ function showProblem(id) {
 const OK_ICON = '<svg class="ic line ok" viewBox="0 0 12 12"><path d="M1.5 6.5 4.8 10l5.7-8" stroke-width="2.2"/></svg>';
 const NO_ICON = '<svg class="ic line" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke-width="2.2"/></svg>';
 
-// A tutorial's steps in its description, and the tick by its name in the list once all are done.
+// A tutorial's steps in its description, and the tick by its name in the list once all are done
+// (each only where the page has a place for it: index.html and this script may come from
+// different deploys).
 function drawTutorial(problem) {
-    drawSteps($(`.b-desc [data-problem="${problem.id}"] .steps`), problem.steps, problem.done, OK_ICON);
+    const steps = $(`.b-desc [data-problem="${problem.id}"] .steps`);
+    if (steps) drawSteps(steps, problem.steps, problem.done, OK_ICON);
     const item = $(`.plist li[data-problem="${problem.id}"]`);
+    if (!item) return;
     item.querySelector("svg")?.remove();
     if (problem.done === problem.steps.length) item.insertAdjacentHTML("afterbegin", OK_ICON);
 }
@@ -290,7 +296,7 @@ function finish(reply) {
             drawTutorial(problem);
             $("#l-desc").checked = true;
             $("#p-prob").checked = true;
-            $(`.b-desc [data-problem="${problem.id}"] .steps li:last-child`).scrollIntoView({ block: "nearest" });
+            $(`.b-desc [data-problem="${problem.id}"] .steps li:last-child`)?.scrollIntoView({ block: "nearest" });
         }
         const achieved = reply.busBytes / reply.cycles;
         meter(".meter.bus", `${achieved.toFixed(2)} / ${general(reply.busDeclared)} B/cy`, 100 * achieved / reply.busDeclared);
@@ -335,9 +341,10 @@ function clearRun() {
 // A problem picked from the list (or named in the address): the problem left keeps its
 // editors' states (text, undo, marks); the one picked gets its own back and its description,
 // its name goes into the address (in place, no history entry), and its kernel runs as it
-// stands, unless it is a tutorial: there the visitor's Run is the one its step checks.
+// stands, unless it is a tutorial: there the visitor's Run is the one its step checks. A name
+// this script does not know (an entry of an index.html from another deploy) does nothing.
 function pick(id) {
-    if (PROBLEMS[id] === problem) return;
+    if (!Object.hasOwn(PROBLEMS, id) || PROBLEMS[id] === problem) return;
     keepTutorialKernel();
     problem.kernelState = kernel.state;
     problem.launchState = launch.state;
@@ -378,7 +385,9 @@ if (problem.steps === null) run();
 // more), the last run's panes cleared.
 for (const key of $$(".b-desc .over")) {
     key.addEventListener("click", () => {
-        const tutorial = PROBLEMS[key.closest("[data-problem]").dataset.problem];
+        const name = key.closest("[data-problem]").dataset.problem;
+        if (!Object.hasOwn(PROBLEMS, name) || PROBLEMS[name].steps === null) return;
+        const tutorial = PROBLEMS[name];
         tutorial.done = 0;
         saveDone(tutorial.id, 0);
         saveKernel(tutorial, null);

@@ -73,7 +73,7 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
 .left .pgroup { margin: 0 0 6px; font-size: var(--s-body); line-height: 1.55; font-weight: var(--strong); }
 .plist + .pgroup { margin-top: 14px; }
 /* a tutorial's steps (steps.mjs): the name with "Start over" (a small key) beside it, then
-   each step under a rule as the tables draw one, its title in the body's size and the heavy
+   each step under a 1px ink rule, its title in the body's size and the heavy
    weight, the Result tab's tick before a step done; code as the docs set it (docs.css) */
 .stephead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
 .stephead .key { flex: none; }
@@ -83,10 +83,6 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
 .steps h3 .ic { vertical-align: -1px; margin-right: 5px; }
 .steps code { font-family: var(--mono); font-variation-settings: var(--mono-axes); padding: 0 3px; background: var(--paper2);
               font-size: .87em; white-space: nowrap; }
-.left table { width: 100%; border-collapse: collapse; }
-.left th { text-align: left; font-weight: normal; color: var(--dim); }
-.left th, .left td { padding: 6px 0; border-bottom: 1px solid var(--ink); }
-.left td + td, .left th + th { text-align: right; }
 .rail { display: none; flex: 1; flex-direction: column; align-items: center; padding-top: 10px; background: var(--paper2); cursor: pointer; }
 .rail span { writing-mode: vertical-rl; font-weight: var(--strong); font-size: var(--s-label); background: var(--paper); border: 1px solid var(--ink); padding: 8px 3px; }
 
@@ -185,17 +181,16 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
                    tab-size: 8; scrollbar-width: thin; scrollbar-color: var(--dim) var(--paper); }
 
 /* which tab is open (desktop) */
-#l-prob:checked ~ .left .t-prob, #l-desc:checked ~ .left .t-desc, #l-sol:checked ~ .left .t-sol,
+#l-prob:checked ~ .left .t-prob, #l-desc:checked ~ .left .t-desc,
 #c-kern:checked ~ .centre .t-kern, #c-launch:checked ~ .centre .t-launch,
 #d-time:checked ~ .dock .t-time, #d-res:checked ~ .dock .t-res { font-weight: var(--strong); }
 #l-prob:checked ~ .left .t-prob::before, #l-prob:checked ~ .left .t-prob::after,
 #l-desc:checked ~ .left .t-desc::before, #l-desc:checked ~ .left .t-desc::after,
-#l-sol:checked ~ .left .t-sol::before, #l-sol:checked ~ .left .t-sol::after,
 #c-kern:checked ~ .centre .t-kern::before, #c-kern:checked ~ .centre .t-kern::after,
 #c-launch:checked ~ .centre .t-launch::before, #c-launch:checked ~ .centre .t-launch::after,
 #d-time:checked ~ .dock .t-time::before, #d-time:checked ~ .dock .t-time::after,
 #d-res:checked ~ .dock .t-res::before, #d-res:checked ~ .dock .t-res::after { background: var(--paper); }
-#l-prob:checked ~ .left .b-prob, #l-desc:checked ~ .left .b-desc, #l-sol:checked ~ .left .b-sol { display: block; }
+#l-prob:checked ~ .left .b-prob, #l-desc:checked ~ .left .b-desc { display: block; }
 #c-kern:checked ~ .centre .src, #c-launch:checked ~ .centre .js { display: flex; }
 #d-res:checked ~ .dock .time { display: none; }
 #d-res:checked ~ .dock .result { display: grid; }

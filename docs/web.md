@@ -162,7 +162,12 @@ in a POSIX shell (WSL on Windows):
     done
     python -m http.server --directory _site --bind 127.0.0.1 8000
 
-and open http://127.0.0.1:8000/docs/design.html. The publish job runs the same lines. The
+and open http://127.0.0.1:8000/docs/design.html. The publish job runs the same lines, then
+moves everything in `_site/playground/` but `index.html` and `licenses/` into a directory
+named after the commit and points `index.html`'s `playground.css` and `main.mjs` into it:
+GitHub Pages lets a browser keep a file for ten minutes, so without it a visitor could get a
+new page with an old script, or the other way round. The page's scripts load every file
+relative to themselves, so they work in either layout. The
 `cp` line needs the Release build of `build_wasm` (above). Serve it from WSL, not from
 Windows' Python: that one takes `.mjs` to be `text/plain` (from the registry), and a
 browser does not run a module sent as that, so the playground stays empty.

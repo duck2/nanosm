@@ -31,7 +31,7 @@
 <div class="app">
 
   <!-- switches: left tab, centre tab, dock tab, the left pane's fold, theme, phone tab -->
-  <input type="radio" name="l" id="l-prob" checked><input type="radio" name="l" id="l-desc"><input type="radio" name="l" id="l-sol">
+  <input type="radio" name="l" id="l-prob" checked><input type="radio" name="l" id="l-desc">
   <input type="radio" name="c" id="c-kern" checked><input type="radio" name="c" id="c-launch">
   <input type="radio" name="d" id="d-time" checked><input type="radio" name="d" id="d-res">
   <input type="checkbox" id="lc">
@@ -81,7 +81,7 @@
     <label class="rail" for="lc" title="Expand"><span>Problem</span></label>
     <div class="leftcol">
     <div class="tabs">
-      <label class="tab t-prob" for="l-prob">Problems</label><label class="tab t-desc" for="l-desc">Description</label><label class="tab t-sol" for="l-sol">Solutions</label>
+      <label class="tab t-prob" for="l-prob">Problems</label><label class="tab t-desc" for="l-desc">Description</label>
     </div>
     <div class="body">
       <div class="b-prob">
@@ -128,11 +128,6 @@
           <h2>Flash attention, 1,024 keys</h2>
           <p>FlashAttention on 32-row query tiles over 16 blocks of 64 keys: 64 queries, 1,024 keys, width 64, on six warps, in a loop that keeps the tensor core, the TMA loads and the softmax warps overlapping from block to block.</p>
         </div>
-      </div>
-      <div class="b-sol">
-        <table>
-          <tr><th>Kernel</th><th>cy</th><th>Passed</th></tr>
-        </table>
       </div>
     </div>
     </div>
