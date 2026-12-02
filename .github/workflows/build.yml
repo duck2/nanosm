@@ -85,6 +85,10 @@ jobs:
             cycles="$cycles $name=$(awk '$1 == "cycles" { print $2; exit }' launch.txt)"
           done
           echo "wasm=${cycles# }" >> "$GITHUB_OUTPUT"
+      - name: The landing page's figure is a fresh recording
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          "$EMSDK_NODE" web/record-figure.mjs --check
       - name: Keep the module for the pages job
         uses: actions/upload-artifact@v7
         with:

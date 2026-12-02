@@ -95,6 +95,18 @@ in the site is relative, so it works at a server's root and under a sub-path ali
 
 and open http://127.0.0.1:8000/.
 
+The figure under the blurb, headed `fa32.qtx`, is a recording of the real run of
+`kernels/fa32.qtx` (case rising) at the shipped profile. Its lanes are the run's trace,
+compressed to the figure's width; its boxes light as their lanes do, slowed down so that no
+box changes more than three times a second. `web/record-figure.mjs` writes the lanes into
+`index.html` and the boxes' keyframes into `style.css`, each between two marker comments.
+From the repository root:
+
+    node web/record-figure.mjs           # rewrite the figure
+    node web/record-figure.mjs --check   # fail, naming the file, if it is not a fresh run's
+
+`NANOSM_WASM` names another `nanosm_wasm.mjs`, as for the launches.
+
 It is a GitHub Pages project page at https://duck2.github.io/nanosm/, deployed by the
 `pages` job of the workflow on a push to master that passes the other jobs.
 
