@@ -356,7 +356,8 @@ export function launchCopyCounters(expected, copiedBytes,
 // signature's order ([0, ...]): a number for ptr, u32 and f32, the bytes of
 // tmaDesc(...) for desc. warps: needed only when the kernel does not say
 // `.warps`. blockAddress: where the launch block goes in global memory (null:
-// the top).
+// the top). testShmem: bytes written into shared memory before the first cycle,
+// untimed (launch.py test_shmem: a test's look inside, not part of launching).
 export class Launch {
     constructor({ kernel, profile, name = "kernel", warps = null, args = null, blockAddress = null }) {
         if (warps !== null && warps <= 0) throw new RangeError("active warp count must be positive");
@@ -391,6 +392,37 @@ export class Launch {
 
     get warnings() {
         return [...(this.info.warnings ?? [])];
+    }
+
+    // The value of a name in the kernel's qtx (launch.py symbol): an .equ constant, a
+    // section's (a parameter's, an mbar's, a .data's) address in shared memory, or a memory
+    // object's (.shmem: a byte address, .tmem: a word address). "NAME[i]" is element i of an
+    // array (an object's, or an .mbar's barrier i). For a test that looks inside the
+    // kernel's memory (testShmem, Result.shmem); a launch does not need it.
+    symbol(name) {
+        const open = name.indexOf("[");
+        if (open >= 0) {
+            const [base, rest] = [name.slice(0, open), name.slice(open + 1)];
+            if (!rest.endsWith("]") || !/^\d+$/.test(rest.slice(0, -1).trim())) {
+                throw new RangeError(`'${name}': an element is written NAME[i] with a number`);
+            }
+            const index = Number(rest.slice(0, -1).trim());
+            let item = (this.info.objects ?? []).find((object) => object.name === base);
+            let count;
+            let step;
+            if (item !== undefined) {
+                [count, step] = [Number(item.count), Number(item.stride)];
+            } else {
+                item = this.info.sections.find((section) => section.name === base && section.kind === "mbar");
+                if (item === undefined) throw new RangeError(`${this.name} has no array '${base}'`);
+                [count, step] = [Number(item.count ?? 1), 8];
+            }
+            if (index >= count) throw new RangeError(`${name} is past the end of ${base}, which has ${count} elements`);
+            return Number(item.address) + index * step;
+        }
+        const value = this.info.symbols?.[name];
+        if (value === undefined) throw new RangeError(`${this.name} has no symbol '${name}'`);
+        return Number(value);
     }
 
     named(args) {

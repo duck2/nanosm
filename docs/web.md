@@ -42,11 +42,15 @@ From the repository root:
     node web/launch/vadd.launch.mjs
     node web/launch/pipeline_tma.launch.mjs --trace pipeline_tma.json
     node web/launch/matmul.launch.mjs
+    node web/launch/fa32.launch.mjs --case rising --trace fa32.perfetto.json
 
 Each one is the twin of a Python launch (`kernels/vadd.launch.py`,
-`kernels/pipeline_tma.launch.py`, `docs/examples/tensor-core/matmul.launch.py`). It checks
-the same answers and prints what that launch prints. `NANOSM_WASM` names another
-`nanosm_wasm.mjs`; the default is the one in `build_wasm/`.
+`kernels/pipeline_tma.launch.py`, `docs/examples/tensor-core/matmul.launch.py`,
+`kernels/fa32.launch.py`). It checks the same answers and prints what that launch prints;
+`fa32.launch.mjs` runs both of the Python launch's cases unless `--case` names one, and
+computes the same reference in JavaScript, bit for bit (its `exp` is correctly rounded, as
+Python's `math.exp` is on those arguments and `Math.exp` is not). `NANOSM_WASM`
+names another `nanosm_wasm.mjs`; the default is the one in `build_wasm/`.
 
 ## web/nanosm.mjs
 
@@ -58,8 +62,11 @@ files themselves. First call `await load(url)` with the URL of `nanosm_wasm.mjs`
   `profile` the profile's JSON, each as text or bytes. `name` labels qtxc's warnings.
   `args` is given by name or in signature order: a number for `ptr`, `u32` and `f32`,
   and the bytes from `tmaDesc` for `desc`. A launch has `.gmem` (a `SparseMemory`:
-  `write`, `u32`, `f32`), `.signature`, `.warps`, `.copiedBytes`, `.warnings` and
-  `.run({trace, traceDebug, maxTraceEvents, cycleLimit})`, which returns a `Result`.
+  `write`, `u32`, `f32`), `.testShmem` (the same, written into shared memory before the
+  first cycle, a test's look inside), `.signature`, `.warps`, `.copiedBytes`, `.warnings`,
+  `.symbol(name)` (an address or constant of the kernel's, `"NAME[i]"` for an element, as
+  launch.py's `symbol`) and `.run({trace, traceDebug, maxTraceEvents, cycleLimit})`, which
+  returns a `Result`.
 - `Result`: `.cycle`, `.summary`, `.traceJson` (when the run had `trace: true`),
   `.gmem(address, size)`, `.shmem(address, size)`, `.gmemF32(address, count)`, `.close()`.
 - `tmaDesc({base, dimensions, tile, elementBytes, strides, rowDimension, layout,
@@ -79,7 +86,9 @@ raises.
 
 `web/site/` is the landing page as plain files: `index.html`, `style.css`, the two faces
 in `fonts/` (each with its licence beside it) and the figure's four pictures in `img/`,
-and the playground in `playground/` (below). The landing page has no script. Every address
+and the playground in `playground/` (below). The landing page's only script is the few lines every page carries after its theme
+key: the key starts on the visitor's last choice (kept in the browser's storage), or
+on the device's theme the first time. Every address
 in the site is relative, so it works at a server's root and under a sub-path alike. To look at it, from the repository root:
 
     python -m http.server --directory web/site --bind 127.0.0.1 8000
@@ -115,8 +124,9 @@ in a POSIX shell (WSL on Windows):
     mkdir -p _site/docs _site/playground/licenses
     cp -r web/site/. _site/
     cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
-      build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
-      kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx _site/playground/
+      web/launch/fa32.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
+      kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx kernels/fa32.qtx \
+      _site/playground/
     cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
     cp third_party/nlohmann/LICENSE.MIT _site/playground/licenses/nlohmann-json-LICENSE.txt
     cp third_party/tcgen05-LICENSE _site/playground/licenses/tcgen05-LICENSE.txt
@@ -138,11 +148,14 @@ that is not in it), and add its entry to the list in `web/docs-template.html`.
 ### The playground
 
 `web/site/playground/` is a page where a visitor edits a kernel and its launch, runs them
-and sees the cycles, the scheduled assembly and a timeline from the run's trace. Three
-problems so far, the three kernels with a JavaScript launch: vector add, the TMA pipeline
-and the tensor core matmul. Picking one loads its kernel, launch and description and
-clears the last run; a visitor's edits to each are kept while the page stays open. Plain ES
-modules, no framework and no build step:
+and sees the cycles, the scheduled assembly and a timeline from the run's trace. Four
+problems so far, the four kernels with a JavaScript launch: vector add, the TMA pipeline,
+the tensor core matmul and FlashAttention (`kernels/fa32.qtx`). The page runs its problem's
+kernel as soon as it opens. Picking a problem loads its kernel, launch and description and
+runs them as they stand; a visitor's edits to each are kept while the page stays open. The
+address names the problem: `playground/#vector-add`, `#tma-pipeline`, `#small-matmul`,
+`#flash-attention` (no name, or one it does not know: vector add); picking one writes its
+name there without a new history entry. Plain ES modules, no framework and no build step:
 
 - `index.html` and `playground.css` (on top of `../style.css`).
 - `main.mjs`: the page; `editor.mjs`: the two editors; `asm.mjs`: kernel.asm;
@@ -156,7 +169,8 @@ The `cp` line above puts beside them what the page loads at run time: `nanosm.mj
 WebAssembly module, the profile, and each problem's kernel and launch module
 (`kernels/vadd.qtx` and `web/launch/vadd.mjs`, `kernels/pipeline_tma.qtx` and
 `web/launch/pipeline_tma.mjs`, `docs/examples/tensor-core/matmul.qtx` and
-`web/launch/matmul.mjs`). The page loads nothing from another origin; "View in Perfetto"
+`web/launch/matmul.mjs`, `kernels/fa32.qtx` and `web/launch/fa32.mjs`). The page loads
+nothing from another origin; "View in Perfetto"
 opens https://ui.perfetto.dev and hands it the trace.
 
 A launch script is a module whose default export gets the nanosm module, the kernel's
@@ -164,10 +178,14 @@ text and options (`profile`, `trace`, ...); it sets up memory, runs, checks the 
 and returns `{passed, checks, launch, result}`. Each problem has one, shared by the page
 and Node: the playground shows it as launch.js and runs it in the worker, and the Node
 launch runs it (`web/launch/vadd.mjs` under `vadd.launch.mjs`, `pipeline_tma.mjs` under
-`pipeline_tma.launch.mjs`, `matmul.mjs` under `matmul.launch.mjs`). The vector add launch
-names no warp count unless its caller does: `kernels/vadd.qtx` has no `.warps` line, so
-the page puts `.warps 1` at the top of the kernel it starts from, and `vadd.launch.mjs`
-passes four (`--warps`). The other two kernels declare their own (`.warps 2`, `.warps 1`).
+`pipeline_tma.launch.mjs`, `matmul.mjs` under `matmul.launch.mjs`, `fa32.mjs` under
+`fa32.launch.mjs`). The vector add launch names no warp count unless its caller does:
+`kernels/vadd.qtx` has no `.warps` line, so the page puts `.warps 1` at the top of the
+kernel it starts from, under a comment line that tells the visitor to change it, and
+`vadd.launch.mjs` passes four (`--warps`). The other three kernels declare their own
+(`.warps 2`, `.warps 1`, `.warps 6`). The FlashAttention launch runs one case per call
+(`testCase`, default `"rising"`): the page runs that one, the case whose second key block
+corrects every row's output; `fa32.launch.mjs` runs both.
 The worker reads the cycles, counters, trace and register count from the run itself, not
 from what the script returns, and the bus ceiling and the kernel's barriers (to name the
 barrier a wait is on) from that run's `Launch`. It closes every `Result` the script made,

@@ -18,19 +18,22 @@ async function text(url) {
     return response.text();
 }
 
-// The live problems (the list's entries with a data-problem, index.html): the shipped kernel
-// and its launch module, which the page shows as kernel.qtx and launch.js. Vector add starts
-// from its kernel with `.warps 1` as the first line (launch.js names no warp count, so the
-// kernel's gives it) and a `wait` between its two loads; the others start from theirs as
-// shipped (each names its own warp count).
+// The live problems (the list's entries with a data-problem, index.html), each by its name in
+// the address (playground/#flash-attention): the shipped kernel and its launch module, which
+// the page shows as kernel.qtx and launch.js. Vector add starts from its kernel with a line
+// pointing at `.warps 1` above it (launch.js names no warp count, so the kernel's gives it)
+// and a `wait` between its two loads; the others start from theirs as shipped (each names its
+// own warp count).
 const PROBLEMS = {
-    vadd: {
+    "vector-add": {
         kernel: "vadd.qtx", launch: "vadd.mjs",
-        start: (shipped) => ".warps 1                ; try 4. Any count from 1 to 16 works.\n" +
-            shipped.replace(/^(\s*ldg\.v8 %a0, \[%a_ptr\]\n)/m, "$1        wait\n"),
+        start: (shipped) =>
+            "; >>> Change the warp count on the next line and press Run. Any count from 1 to 16 works.\n" +
+            ".warps 1\n" + shipped.replace(/^(\s*ldg\.v8 %a0, \[%a_ptr\]\n)/m, "$1        wait\n"),
     },
-    pipeline_tma: { kernel: "pipeline_tma.qtx", launch: "pipeline_tma.mjs", start: (shipped) => shipped },
-    matmul: { kernel: "matmul.qtx", launch: "matmul.mjs", start: (shipped) => shipped },
+    "tma-pipeline": { kernel: "pipeline_tma.qtx", launch: "pipeline_tma.mjs", start: (shipped) => shipped },
+    "small-matmul": { kernel: "matmul.qtx", launch: "matmul.mjs", start: (shipped) => shipped },
+    "flash-attention": { kernel: "fa32.qtx", launch: "fa32.mjs", start: (shipped) => shipped },
 };
 await Promise.all(Object.values(PROBLEMS).map(async (problem) => {
     const [shipped, launchText] = await Promise.all([text(problem.kernel), text(problem.launch)]);
@@ -38,7 +41,18 @@ await Promise.all(Object.values(PROBLEMS).map(async (problem) => {
     problem.launchState = launchState(launchText);
     problem.lastPassed = null;   // the cycles of the problem's last run that passed
 }));
-let problem = PROBLEMS.vadd;
+
+// The problem the address names, or Vector add.
+const named = () => (Object.hasOwn(PROBLEMS, location.hash.slice(1)) ? location.hash.slice(1) : "vector-add");
+
+// The list marks the problem shown, and its description is the one shown.
+function showProblem(id) {
+    for (const item of $$(".plist li")) item.classList.toggle("on", item.dataset.problem === id);
+    for (const block of $$(".b-desc [data-problem]")) block.hidden = block.dataset.problem !== id;
+}
+
+let problem = PROBLEMS[named()];
+showProblem(named());
 
 const kernel = editor($(".ed.src"), problem.kernelState);
 const launch = editor($(".ed.js"), problem.launchState);
@@ -204,8 +218,10 @@ function clearRun() {
     traceJson = null;
 }
 
-// A problem picked from the list: the problem left keeps its editors' states (text, undo,
-// marks); the one picked gets its own back, its description, and no run.
+// A problem picked from the list (or named in the address): the problem left keeps its
+// editors' states (text, undo, marks); the one picked gets its own back and its description,
+// its name goes into the address (in place, no history entry), and its kernel runs as it
+// stands.
 function pick(id) {
     if (PROBLEMS[id] === problem) return;
     problem.kernelState = kernel.state;
@@ -213,11 +229,12 @@ function pick(id) {
     problem = PROBLEMS[id];
     kernel.setState(problem.kernelState);
     launch.setState(problem.launchState);
-    for (const item of $$(".plist li")) item.classList.toggle("on", item.dataset.problem === id);
-    for (const block of $$(".b-desc [data-problem]")) block.hidden = block.dataset.problem !== id;
+    showProblem(id);
+    if (location.hash !== `#${id}`) history.replaceState(null, "", `#${id}`);
     clearRun();
     for (const view of [kernel, launch]) view.scrollDOM.scrollTop = 0;
     showStart();
+    run();
 }
 for (const item of $$(".plist li[data-problem]")) {
     item.tabIndex = 0;
@@ -228,6 +245,11 @@ for (const item of $$(".plist li[data-problem]")) {
         pick(item.dataset.problem);
     });
 }
+// a name typed into the address (or a link to another problem on this page)
+window.addEventListener("hashchange", () => pick(named()));
+
+// The problem the page opens on runs as it stands (the worker answers once its module is ready).
+run();
 
 // "View in Perfetto": the same trace, handed to ui.perfetto.dev by postMessage (its documented
 // way to open a trace without a server); if no window opens, the file is saved instead.

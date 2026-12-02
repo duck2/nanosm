@@ -4,6 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>nanosm playground</title>
+<meta name="description" content="a reasonably sized GPU">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://duck2.github.io/nanosm/playground/">
+<meta property="og:title" content="nanosm playground">
+<meta property="og:description" content="a reasonably sized GPU">
+<meta property="og:image" content="https://duck2.github.io/nanosm/img/card.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" type="image/png" sizes="16x16" href="../img/favicon-16.png">
+<link rel="icon" type="image/png" sizes="32x32" href="../img/favicon-32.png">
+<link rel="icon" type="image/png" sizes="64x64" href="../img/favicon-64.png">
+<link rel="apple-touch-icon" href="../img/favicon-180.png">
 <!--
   The playground (docs/web.md, "The playground"). The look is the owner's static page,
   trash/web-claude-30-11/nanosm-playground.html (mock 9c, Claude Fable 5.2, 2026-11-30);
@@ -25,11 +36,23 @@
   <input type="radio" name="d" id="d-time" checked><input type="radio" name="d" id="d-res">
   <input type="checkbox" id="lc">
   <input type="checkbox" id="theme">
+  <script>
+  // the theme key starts on the visitor's last choice, or on the device's theme the first time
+  (() => {
+    const box = document.getElementById("theme");
+    let saved = null;
+    try { saved = localStorage.getItem("nanosm-theme"); } catch {}
+    box.checked = saved ? saved === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+    box.addEventListener("change", () => {
+      try { localStorage.setItem("nanosm-theme", box.checked ? "dark" : "light"); } catch {}
+    });
+  })();
+  </script>
   <input type="radio" name="p" id="p-prob"><input type="radio" name="p" id="p-kern" checked><input type="radio" name="p" id="p-asm">
   <input type="radio" name="p" id="p-time"><input type="radio" name="p" id="p-res">
 
   <header class="top">
-    <div class="brand">
+    <a class="brand" href="../">
       <svg class="die" viewBox="0 0 16 16" shape-rendering="crispEdges" aria-hidden="true">
         <rect x="1" y="1" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5"/>
         <rect x="4" y="4" width="3" height="3" fill="currentColor"/>
@@ -38,11 +61,11 @@
         <rect x="9" y="9" width="3" height="3" fill="currentColor"/>
       </svg>
       <h1>nanosm</h1>
-    </div>
+    </a>
     <nav>
-      <a href="../">About</a>
+      <a href="../docs/design.html">Docs</a>
       <a href="https://github.com/duck2/nanosm">GitHub</a>
-      <a class="at m">@b2_4814b920</a>
+      <a class="at m" href="https://x.com/b2_4814b920">@b2_4814b920</a>
       <label class="theme" for="theme" title="Theme">
         <svg class="ic moon" viewBox="0 0 12 12"><path d="M10.6 7.6A5 5 0 0 1 4.4 1.4a5 5 0 1 0 6.2 6.2z"/></svg>
         <svg class="ic sun" viewBox="0 0 12 12" shape-rendering="crispEdges"><path d="M4 4h4v4h-4zM5 0h2v2h-2zM5 10h2v2h-2zM0 5h2v2h-2zM10 5h2v2h-2zM1 1h2v2h-2zM9 1h2v2h-2zM1 9h2v2h-2zM9 9h2v2h-2z"/></svg>
@@ -62,27 +85,32 @@
     </div>
     <div class="body">
       <div class="b-prob">
-        <!-- a problem with data-problem is live (main.mjs loads it), one without is inert -->
+        <!-- a problem with data-problem is live (main.mjs loads it), one without is inert;
+             data-problem is its name in the address (playground/#flash-attention) -->
         <ul class="plist">
-          <li class="on" data-problem="vadd">Vector add</li>
-          <li data-problem="pipeline_tma">TMA pipeline</li>
-          <li data-problem="matmul">Small matmul</li>
-          <li>Flash attention</li>
+          <li class="on" data-problem="vector-add">Vector add</li>
+          <li data-problem="tma-pipeline">TMA pipeline</li>
+          <li data-problem="small-matmul">Small matmul</li>
+          <li data-problem="flash-attention">Flash attention</li>
         </ul>
       </div>
       <div class="b-desc">
-        <div data-problem="vadd">
+        <div data-problem="vector-add">
           <h2>Vector add</h2>
           <p>Add two vectors of 8,192 floats and store the sum.</p>
           <p>Does loading B need to wait for A?</p>
         </div>
-        <div data-problem="pipeline_tma" hidden>
+        <div data-problem="tma-pipeline" hidden>
           <h2>TMA pipeline</h2>
           <p>A double-buffered vector add, C = A + B, with a TMA producer warp and a SIMT consumer warp.</p>
         </div>
-        <div data-problem="matmul" hidden>
+        <div data-problem="small-matmul" hidden>
           <h2>Small matmul</h2>
           <p>C = A x B on the tensor core: A is 32 x 16 fp16, B is 16 x 64 fp16 and C is 32 x 64 fp32.</p>
+        </div>
+        <div data-problem="flash-attention" hidden>
+          <h2>Flash attention</h2>
+          <p>FlashAttention on 32-row query tiles: 64 queries, 128 keys, width 64, on six warps.</p>
         </div>
       </div>
       <div class="b-sol">
