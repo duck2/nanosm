@@ -52,6 +52,14 @@ computes the same reference in JavaScript, bit for bit (its `exp` is correctly r
 Python's `math.exp` is on those arguments and `Math.exp` is not). `NANOSM_WASM`
 names another `nanosm_wasm.mjs`; the default is the one in `build_wasm/`.
 
+The playground's tutorial (below) has a check of its own, with no Python twin:
+
+    node web/tutorial/check.mjs
+
+For each step it applies a known good edit to the kernel as the steps before left it, runs
+it, and requires that the step's check holds after the edit and did not hold before it,
+one line a step.
+
 ## web/nanosm.mjs
 
 It has no dependencies and no file access: callers pass text and bytes in, and write
@@ -138,6 +146,7 @@ in a POSIX shell (WSL on Windows):
     cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
       web/launch/fa32.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
       kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx kernels/fa32.qtx \
+      web/tutorial/qtx.qtx web/tutorial/qtx.mjs web/tutorial/qtx.steps.mjs web/tutorial/qtx.txt \
       _site/playground/
     cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
     cp third_party/nlohmann/LICENSE.MIT _site/playground/licenses/nlohmann-json-LICENSE.txt
@@ -159,18 +168,38 @@ that is not in it), and add its entry to the list in `web/docs-template.html`.
 
 ### The playground
 
+A tutorial's texts are a plain text file, one a tutorial (`web/tutorial/qtx.txt`): steps
+separated by a line of `---`; in a step the first line is its title and the rest is
+paragraphs separated by blank lines; `backticks` mark code. Nothing else is markup.
+
 `web/site/playground/` is a page where a visitor edits a kernel and its launch, runs them
-and sees the cycles, the scheduled assembly and a timeline from the run's trace. Four
-problems so far, the four kernels with a JavaScript launch: vector add, the TMA pipeline,
-the tensor core matmul and FlashAttention (`kernels/fa32.qtx`). The page runs its problem's
-kernel as soon as it opens. Picking a problem loads its kernel, launch and description and
-runs them as they stand; a visitor's edits to each are kept while the page stays open. The
-address names the problem: `playground/#vector-add`, `#tma-pipeline`, `#small-matmul`,
-`#flash-attention` (no name, or one it does not know: vector add); picking one writes its
-name there without a new history entry. Plain ES modules, no framework and no build step:
+and sees the cycles, the scheduled assembly and a timeline from the run's trace. Five
+problems so far: one tutorial, "1. QTX", then the four kernels with a JavaScript launch:
+vector add, the TMA pipeline, the tensor core matmul and FlashAttention
+(`kernels/fa32.qtx`). The page runs its problem's kernel as soon as it opens. Picking a
+problem loads its kernel, launch and description and runs them as they stand (a tutorial
+waits for Run); a visitor's edits to each are kept while the page stays open. The address
+names the problem: `playground/#qtx`, `#vector-add`, `#tma-pipeline`, `#small-matmul`,
+`#flash-attention` (no name, or one it does not know: FlashAttention); picking one writes
+its name there without a new history entry.
+
+A tutorial has steps. Its Description shows the steps done, each ticked, and the current
+one under them. Every Run that finishes is checked against the current step; the check's
+row joins the Result tab's checks, and when it holds the step is ticked and the next one
+shown, and when it does not the Result tab says why. With every step done the problem's
+name in the list is ticked. The count done is kept in the browser's localStorage (the page
+works without it), and "Start over" sets it to none and puts the kernel back as it started.
+Tutorial 1 is in `web/tutorial/`: its kernel `qtx.qtx`, its launch `qtx.mjs` (the contract
+below, and it also returns `outputs`, the sixteen words it read back), its steps' checks
+`qtx.steps.mjs` (each a function of what the run produced; with each, the known good edit
+that `check.mjs` applies) and its texts `qtx.txt`. The checks are not in launch.js, which
+the visitor edits.
+
+Plain ES modules, no framework and no build step:
 
 - `index.html` and `playground.css` (on top of `../style.css`).
 - `main.mjs`: the page; `editor.mjs`: the two editors; `asm.mjs`: kernel.asm;
+  `steps.mjs`: a tutorial's texts read and drawn;
   `timeline.mjs`: the timeline; `trace.mjs`: the trace cut down to the timeline's rows;
   `panes.mjs`: the dividers a visitor drags (the sizes are kept in the browser's
   localStorage, and the page works without it).
@@ -181,7 +210,8 @@ The `cp` line above puts beside them what the page loads at run time: `nanosm.mj
 WebAssembly module, the profile, and each problem's kernel and launch module
 (`kernels/vadd.qtx` and `web/launch/vadd.mjs`, `kernels/pipeline_tma.qtx` and
 `web/launch/pipeline_tma.mjs`, `docs/examples/tensor-core/matmul.qtx` and
-`web/launch/matmul.mjs`, `kernels/fa32.qtx` and `web/launch/fa32.mjs`). The page loads
+`web/launch/matmul.mjs`, `kernels/fa32.qtx` and `web/launch/fa32.mjs`), and the
+tutorial's four files. The page loads
 nothing from another origin; "View in Perfetto"
 opens https://ui.perfetto.dev and hands it the trace.
 

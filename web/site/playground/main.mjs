@@ -1,11 +1,12 @@
 // The playground's page: the problems, the two editors, Run (and Stop), and the panes drawn
 // from what the worker sends back. State is small and flows one way: a run's reply is drawn,
 // and each problem keeps its own editors' states and its last passing run's cycles for the
-// change.
+// change. A tutorial problem also has steps, and the count of them the visitor has done.
 
 import { drawAssembly } from "./asm.mjs";
 import { editor, kernelState, launchState, markLine, showColumnZero } from "./editor.mjs";
 import { resizablePanes } from "./panes.mjs";
+import { drawSteps, parseSteps } from "./steps.mjs";
 import { Timeline } from "./timeline.mjs";
 
 const $ = (selector) => document.querySelector(selector);
@@ -23,8 +24,13 @@ async function text(url) {
 // the page shows as kernel.qtx and launch.js. Vector add starts from its kernel with a line
 // pointing at `.warps 1` above it (launch.js names no warp count, so the kernel's gives it)
 // and a `wait` between its two loads; the others start from theirs as shipped (each names its
-// own warp count).
+// own warp count). A tutorial (web/tutorial/) also has its steps' texts (`text`, steps.mjs
+// says the format) and their checks (`checks`, a module beside its launch, not in launch.js).
 const PROBLEMS = {
+    "qtx": {
+        kernel: "qtx.qtx", launch: "qtx.mjs", text: "qtx.txt", checks: "qtx.steps.mjs",
+        start: (shipped) => shipped,
+    },
     "vector-add": {
         kernel: "vadd.qtx", launch: "vadd.mjs",
         start: (shipped) =>
@@ -35,21 +41,60 @@ const PROBLEMS = {
     "small-matmul": { kernel: "matmul.qtx", launch: "matmul.mjs", start: (shipped) => shipped },
     "flash-attention": { kernel: "fa32.qtx", launch: "fa32.mjs", start: (shipped) => shipped },
 };
-await Promise.all(Object.values(PROBLEMS).map(async (problem) => {
+// The steps a visitor has done, kept in the browser's storage (the page works without it).
+const doneKey = (id) => `nanosm-steps-${id}`;
+function loadDone(id) {
+    try {
+        const count = Number(localStorage.getItem(doneKey(id)));
+        return Number.isInteger(count) && count > 0 ? count : 0;
+    } catch {
+        return 0;
+    }
+}
+function saveDone(id, count) {
+    try {
+        if (count > 0) localStorage.setItem(doneKey(id), String(count)); else localStorage.removeItem(doneKey(id));
+    } catch { /* no storage: the count lasts while the page is open */ }
+}
+
+await Promise.all(Object.entries(PROBLEMS).map(async ([id, problem]) => {
     const [shipped, launchText] = await Promise.all([text(problem.kernel), text(problem.launch)]);
-    problem.kernelState = kernelState(problem.start(shipped));
+    problem.id = id;
+    problem.startText = problem.start(shipped);
+    problem.kernelState = kernelState(problem.startText);
     problem.launchState = launchState(launchText);
     problem.lastPassed = null;   // the cycles of the problem's last run that passed
+    problem.steps = null;        // a tutorial's: [{title, paragraphs, check}]
+    if (problem.text === undefined) return;
+    const [stepText, module] = await Promise.all([text(problem.text), import(new URL(problem.checks, import.meta.url))]);
+    const texts = parseSteps(stepText);
+    if (texts.length !== module.steps.length) {
+        throw new Error(`${problem.text} has ${texts.length} steps and ${problem.checks} ${module.steps.length}`);
+    }
+    problem.steps = texts.map((step, index) => ({ ...step, check: module.steps[index].check }));
+    problem.done = Math.min(loadDone(id), problem.steps.length);
 }));
 
-// The problem the address names, or Vector add.
-const named = () => (Object.hasOwn(PROBLEMS, location.hash.slice(1)) ? location.hash.slice(1) : "vector-add");
+// The problem the address names, or Flash attention.
+const named = () => (Object.hasOwn(PROBLEMS, location.hash.slice(1)) ? location.hash.slice(1) : "flash-attention");
 
 // The list marks the problem shown, and its description is the one shown.
 function showProblem(id) {
     for (const item of $$(".plist li")) item.classList.toggle("on", item.dataset.problem === id);
     for (const block of $$(".b-desc [data-problem]")) block.hidden = block.dataset.problem !== id;
 }
+
+const OK_ICON = '<svg class="ic line ok" viewBox="0 0 12 12"><path d="M1.5 6.5 4.8 10l5.7-8" stroke-width="2.2"/></svg>';
+const NO_ICON = '<svg class="ic line" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke-width="2.2"/></svg>';
+
+// A tutorial's steps in its description, and the tick by its name in the list once all are done.
+function drawTutorial(problem) {
+    drawSteps($(`.b-desc [data-problem="${problem.id}"] .steps`), problem.steps, problem.done, OK_ICON);
+    const item = $(`.plist li[data-problem="${problem.id}"]`);
+    item.querySelector("svg")?.remove();
+    if (problem.done === problem.steps.length) item.insertAdjacentHTML("afterbegin", OK_ICON);
+}
+for (const each of Object.values(PROBLEMS)) if (each.steps) drawTutorial(each);
 
 let problem = PROBLEMS[named()];
 showProblem(named());
@@ -68,6 +113,7 @@ for (const tab of $$("#c-kern, #c-launch, #p-kern")) tab.addEventListener("chang
 let worker = null;
 let running = false;
 let traceJson = null;
+let sentKernel = null;   // the kernel.qtx text the last Run sent, for a step's check
 
 function startWorker() {
     worker = new Worker(new URL("worker.mjs", import.meta.url), { type: "module" });
@@ -96,12 +142,10 @@ function run() {
     setRunning(true);
     markLine(kernel, null);
     showStart();
-    worker.postMessage({ kernel: kernel.state.doc.toString(), launch: launch.state.doc.toString() });
+    sentKernel = kernel.state.doc.toString();
+    worker.postMessage({ kernel: sentKernel, launch: launch.state.doc.toString() });
 }
 for (const key of $$(".key.go")) key.addEventListener("click", run);
-
-const OK_ICON = '<svg class="ic line ok" viewBox="0 0 12 12"><path d="M1.5 6.5 4.8 10l5.7-8" stroke-width="2.2"/></svg>';
-const NO_ICON = '<svg class="ic line" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke-width="2.2"/></svg>';
 
 function row(name, value, icon = "") {
     const tr = document.createElement("tr");
@@ -127,6 +171,23 @@ const general = (value) => String(Number(value.toPrecision(6)));
 // Where an error came from (worker.mjs's kinds), in a word or two over its block.
 const SOURCE = { compile: "Compiler", machine: "Machine", launch: "launch.js", page: "Page" };
 
+// A tutorial's current step, checked against a run that finished: {name, title, why}, why
+// null when the step holds; null when there is no step to check.
+function checkStep(reply) {
+    if (problem.steps === null || problem.done === problem.steps.length || reply.kind !== "done") return null;
+    const step = problem.steps[problem.done];
+    let why;
+    try {
+        why = step.check({
+            ran: true, passed: reply.passed, checks: reply.checks, outputs: reply.outputs, cycles: reply.cycles,
+            kernel: sentKernel, asm: reply.asm,
+        });
+    } catch (error) {
+        why = `the step's check stopped: ${error.message}`;
+    }
+    return { name: `Step ${problem.done + 1}`, title: step.title, why };
+}
+
 function finish(reply) {
     setRunning(false);
     const result = $(".result");
@@ -134,7 +195,7 @@ function finish(reply) {
     const takes = $(".result .takes");
     checks.replaceChildren();
     takes.replaceChildren();
-    result.querySelector(".msg")?.remove();
+    for (const box of result.querySelectorAll(".msg")) box.remove();
     const message = (source, text) => {
         const box = document.createElement("div");
         box.className = "msg";
@@ -171,11 +232,26 @@ function finish(reply) {
     }
 
     if (done) {
+        const step = checkStep(reply);
         for (const check of reply.checks) checks.append(row(check.name, check.value, check.ok ? OK_ICON : NO_ICON));
+        if (step !== null) checks.append(row(step.name, step.title, step.why === null ? OK_ICON : NO_ICON));
         checks.append(row("Cycles", number(reply.cycles)));
         if (change !== null) checks.append(row("Change", changeText));
         const failed = reply.checks.filter((check) => !check.ok && check.detail).map((check) => check.detail);
         if (failed.length) message(SOURCE.launch, failed.join("\n"));
+        // a step that holds is ticked and the next one shown, in the description; one that
+        // does not says why under the checks, as a failed check does
+        if (step !== null && step.why !== null) {
+            message(step.name, step.why);
+            $("#d-res").checked = true;
+        } else if (step !== null) {
+            problem.done++;
+            saveDone(problem.id, problem.done);
+            drawTutorial(problem);
+            $("#l-desc").checked = true;
+            $("#p-prob").checked = true;
+            $(`.b-desc [data-problem="${problem.id}"] .steps li:last-child`).scrollIntoView({ block: "nearest" });
+        }
         const achieved = reply.busBytes / reply.cycles;
         meter(".meter.bus", `${achieved.toFixed(2)} / ${general(reply.busDeclared)} B/cy`, 100 * achieved / reply.busDeclared);
         meter(".meter.issue", `${Math.round(reply.issue)}%`, reply.issue);
@@ -207,7 +283,7 @@ function clearRun() {
     $(".asm").replaceChildren();
     $(".result .checks").replaceChildren();
     $(".result .takes").replaceChildren();
-    $(".result .msg")?.remove();
+    for (const box of $$(".result .msg")) box.remove();
     for (const score of $$(".score")) { score.hidden = true; score.textContent = ""; }
     $(".meter.cycles b").textContent = "-";
     for (const delta of $$(".delta")) { delta.hidden = true; delta.textContent = ""; }
@@ -221,7 +297,7 @@ function clearRun() {
 // A problem picked from the list (or named in the address): the problem left keeps its
 // editors' states (text, undo, marks); the one picked gets its own back and its description,
 // its name goes into the address (in place, no history entry), and its kernel runs as it
-// stands.
+// stands, unless it is a tutorial: there the visitor's Run is the one its step checks.
 function pick(id) {
     if (PROBLEMS[id] === problem) return;
     problem.kernelState = kernel.state;
@@ -234,7 +310,7 @@ function pick(id) {
     clearRun();
     for (const view of [kernel, launch]) view.scrollDOM.scrollTop = 0;
     showStart();
-    run();
+    if (problem.steps === null) run();
 }
 for (const item of $$(".plist li[data-problem]")) {
     item.tabIndex = 0;
@@ -248,8 +324,25 @@ for (const item of $$(".plist li[data-problem]")) {
 // a name typed into the address (or a link to another problem on this page)
 window.addEventListener("hashchange", () => pick(named()));
 
-// The problem the page opens on runs as it stands (the worker answers once its module is ready).
-run();
+// The problem the page opens on runs as it stands (the worker answers once its module is
+// ready), unless it is a tutorial.
+if (problem.steps === null) run();
+
+// "Start over": a tutorial's steps undone and its kernel as it started, the last run's
+// panes cleared.
+for (const key of $$(".b-desc .over")) {
+    key.addEventListener("click", () => {
+        const tutorial = PROBLEMS[key.closest("[data-problem]").dataset.problem];
+        tutorial.done = 0;
+        saveDone(tutorial.id, 0);
+        drawTutorial(tutorial);
+        tutorial.kernelState = kernelState(tutorial.startText);
+        if (tutorial !== problem) return;
+        kernel.setState(tutorial.kernelState);
+        clearRun();
+        showStart();
+    });
+}
 
 // "View in Perfetto": the same trace, handed to ui.perfetto.dev by postMessage (its documented
 // way to open a trace without a server); if no window opens, the file is saved instead.

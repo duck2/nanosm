@@ -88,14 +88,20 @@
         <!-- a problem with data-problem is live (main.mjs loads it), one without is inert;
              data-problem is its name in the address (playground/#flash-attention) -->
         <ul class="plist">
-          <li class="on" data-problem="vector-add">Vector add</li>
+          <li data-problem="qtx">1. QTX</li>
+          <li data-problem="vector-add">Vector add</li>
           <li data-problem="tma-pipeline">TMA pipeline</li>
           <li data-problem="small-matmul">Small matmul</li>
-          <li data-problem="flash-attention">Flash attention</li>
+          <li class="on" data-problem="flash-attention">Flash attention</li>
         </ul>
       </div>
       <div class="b-desc">
-        <div data-problem="vector-add">
+        <!-- a tutorial problem: main.mjs draws its steps (steps.mjs) into the list -->
+        <div data-problem="qtx" hidden>
+          <div class="stephead"><h2>QTX</h2><button class="key small over">Start over</button></div>
+          <ol class="steps"></ol>
+        </div>
+        <div data-problem="vector-add" hidden>
           <h2>Vector add</h2>
           <p>Add two vectors of 8,192 floats and store the sum.</p>
           <p>Does loading B need to wait for A?</p>
@@ -108,7 +114,7 @@
           <h2>Small matmul</h2>
           <p>C = A x B on the tensor core: A is 32 x 16 fp16, B is 16 x 64 fp16 and C is 32 x 64 fp32.</p>
         </div>
-        <div data-problem="flash-attention" hidden>
+        <div data-problem="flash-attention">
           <h2>Flash attention</h2>
           <p>FlashAttention on 32-row query tiles: 64 queries, 128 keys, width 64, on six warps.</p>
         </div>

@@ -67,6 +67,18 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
 .plist li { padding: 5px 8px; border: 1px dashed var(--ink2); color: var(--ink2); margin-bottom: 6px; }
 .plist li.on { border: 1px solid var(--ink); color: var(--ink); background: var(--paper2); font-weight: var(--strong); }
 .plist li[data-problem]:not(.on) { cursor: pointer; }   /* a live problem (main.mjs); an inert one keeps the arrow */
+.plist li .ic { vertical-align: -1px; margin-right: 5px; }   /* a tutorial done: the Result tab's tick */
+/* a tutorial's steps (steps.mjs): the name with "Start over" (a small key) beside it, then
+   each step under a rule as the tables draw one, its title in the body's size and the heavy
+   weight, the Result tab's tick before a step done; code as the docs set it (docs.css) */
+.stephead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.stephead .key { flex: none; }
+.steps { margin: 0; padding: 0; list-style: none; }
+.steps li { border-top: 1px solid var(--ink); padding-top: 10px; }
+.left .steps h3 { margin: 0 0 8px; font-size: var(--s-body); line-height: 1.55; font-weight: var(--strong); }
+.steps h3 .ic { vertical-align: -1px; margin-right: 5px; }
+.steps code { font-family: var(--mono); font-variation-settings: var(--mono-axes); padding: 0 3px; background: var(--paper2);
+              font-size: .87em; white-space: nowrap; }
 .left table { width: 100%; border-collapse: collapse; }
 .left th { text-align: left; font-weight: normal; color: var(--dim); }
 .left th, .left td { padding: 6px 0; border-bottom: 1px solid var(--ink); }

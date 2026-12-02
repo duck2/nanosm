@@ -7,7 +7,8 @@
 // The launch script's contract (web/launch/vadd.mjs is one): its default export is called
 // with this module's nanosm API, the kernel's text and { profile, trace: true }; it sets up
 // memory, runs, checks the answer and returns { passed, checks }, each check
-// { name, ok, value, detail }. The cycles, counters, trace and register count shown are read
+// { name, ok, value, detail }, and may return `outputs`, a list of numbers it read back
+// (a tutorial's steps check them: main.mjs). The cycles, counters, trace and register count shown are read
 // here from the run itself, not from what the script returns, and the bus ceiling from the
 // profile the script gave that run's Launch.
 
@@ -101,6 +102,7 @@ async function handle({ kernel, launch }) {
         passed: Boolean(answer?.passed),
         checks: (answer?.checks ?? []).map(({ name, ok, value, detail }) =>
             ({ name: String(name), ok: Boolean(ok), value: String(value ?? ""), detail: detail ? String(detail) : null })),
+        outputs: Array.isArray(answer?.outputs) ? answer.outputs.map(Number) : null,
         cycles: run.cycles,
         warps: run.warps,
         registers: run.registers,

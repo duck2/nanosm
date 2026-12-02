@@ -1,0 +1,15 @@
+; Tutorial 1. Every lane stores one word of OUT.
+.param ptr OUT
+.param ptr IN
+
+        ld.param.u32 %out, [OUT]      ; where OUT starts
+        sread  %lane, LANE_ID         ; this lane's number
+        shli   %offset, %lane, 2      ; 4 bytes a word
+        add    %out, %out, %offset    ; this lane's word of OUT
+
+; >>> your lines: put what this lane stores in %value
+        mov    %value, 7
+; <<<
+
+        stg    [%out], %value
+        halt

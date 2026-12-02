@@ -89,6 +89,10 @@ jobs:
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           "$EMSDK_NODE" web/record-figure.mjs --check
+      - name: The tutorial's steps hold
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          "$EMSDK_NODE" web/tutorial/check.mjs
       - name: Keep the module for the pages job
         uses: actions/upload-artifact@v7
         with:
@@ -149,6 +153,7 @@ jobs:
           cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
             web/launch/fa32.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
             kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx kernels/fa32.qtx \
+            web/tutorial/qtx.qtx web/tutorial/qtx.mjs web/tutorial/qtx.steps.mjs web/tutorial/qtx.txt \
             _site/playground/
           cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
           cp third_party/nlohmann/LICENSE.MIT _site/playground/licenses/nlohmann-json-LICENSE.txt

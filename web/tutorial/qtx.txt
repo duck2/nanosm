@@ -1,0 +1,33 @@
+Run it
+
+Every lane of the warp runs this kernel, and each stores `%value` into its own word of OUT. Here `%value` is 7.
+
+Press Run. The Result tab shows the sixteen words of OUT.
+
+---
+
+Sixteen lanes
+
+A warp is sixteen lanes, and `%lane` holds each lane's own number, 0 to 15.
+
+Change `mov %value, 7` to `mov %value, %lane` and press Run. OUT should read 0 to 15.
+
+---
+
+Names
+
+A register is a name after `%`. A new name is a new register.
+
+Replace your line with two: `mov %hundred, 100` and `add %value, %lane, %hundred`. Each lane now stores its number plus 100.
+
+Look at kernel.asm. The compiler has given every name a number, `r0`, `r1` and so on.
+
+---
+
+The waiting
+
+The launch also gives IN, sixteen words: 1000, 2000 and so on up to 16000. Add this lane's word of IN to `%value`.
+
+Below your lines, `ld.param.u32 %in, [IN]` and `add %in, %in, %offset` find this lane's word, `ldg %x, [%in]` loads it and `add %value, %value, %x` adds it in.
+
+A load takes a long time, and the `add` after it waits for it. The compiler wrote that wait into kernel.asm, in the `{...}` after each instruction. The Cycles count shows what the wait cost.
