@@ -167,7 +167,9 @@ moves everything in `_site/playground/` but `index.html` and `licenses/` into a 
 named after the commit and points `index.html`'s `playground.css` and `main.mjs` into it:
 GitHub Pages lets a browser keep a file for ten minutes, so without it a visitor could get a
 new page with an old script, or the other way round. The page's scripts load every file
-relative to themselves, so they work in either layout. The
+relative to themselves, so they work in either layout. It also writes `sitemap.xml`, which
+lists the landing page, the playground and every doc page, and every page names its own
+address in a canonical link. The
 `cp` line needs the Release build of `build_wasm` (above). Serve it from WSL, not from
 Windows' Python: that one takes `.mjs` to be `text/plain` (from the registry), and a
 browser does not run a module sent as that, so the playground stays empty.

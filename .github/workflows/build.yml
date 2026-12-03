@@ -173,6 +173,16 @@ jobs:
             pandoc "$src" -f gfm --toc --no-highlight --template web/docs-template.html \
               --lua-filter web/docs-filter.lua -o "_site/docs/$(basename "$src" .md).html"
           done
+          # the sitemap: the landing page, the playground and every doc page
+          {
+            echo '<?xml version="1.0" encoding="UTF-8"?>'
+            echo '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">'
+            for page in "" playground/ $(cd _site && ls docs/*.html); do
+              echo "  <url><loc>https://duck2.github.io/nanosm/$page</loc></url>"
+            done
+            echo '</urlset>'
+          } > _site/sitemap.xml
+          cat _site/sitemap.xml
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

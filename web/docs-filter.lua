@@ -129,6 +129,7 @@ return {
         end
       end
       doc.meta.pagetitle = title_of[this]
+      doc.meta.pagefile = this .. '.html'
       doc.meta['here-' .. this] = true
       return doc
     end,
