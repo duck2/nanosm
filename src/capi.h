@@ -77,6 +77,16 @@ NANOSM_CAPI int32_t nanosm_tma_descriptor_encode(
     uint8_t* output,
     uint64_t output_size);
 
+// The special-function unit's four functions on one single-precision word
+// (src/machine/sfu.hpp): what the instruction of that name writes in a lane
+// that holds `word`, subnormals as the machine has them. So a launch's
+// reference can follow a kernel bit for bit without a copy of the unit's
+// table. They cannot fail.
+NANOSM_CAPI uint32_t nanosm_sfu_ex2(uint32_t word);
+NANOSM_CAPI uint32_t nanosm_sfu_rcp(uint32_t word);
+NANOSM_CAPI uint32_t nanosm_sfu_lg2(uint32_t word);
+NANOSM_CAPI uint32_t nanosm_sfu_rsqrt(uint32_t word);
+
 // All input text is a pointer plus byte count; it need not be NUL terminated.
 // Handles are process-local integers rather than C++ pointers so the same ABI maps
 // directly onto an Emscripten linear-memory call boundary.

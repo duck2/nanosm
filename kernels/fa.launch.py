@@ -23,7 +23,7 @@ from pathlib import Path
 import re
 import struct
 
-from nanosm import Launch, launch_copy_counters, tma_desc
+from nanosm import Launch, ex2, launch_copy_counters, rcp, tma_desc
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -145,7 +145,11 @@ def references(q: list[list[float]], k: list[list[float]], v: list[list[float]])
 
     CORE_K-product groups use the shared raw-exponent window and FP32 truncation.
     Each group writes FP32; no hidden precision survives to the next group.
-    Also compute direct double-precision attention as a separate accuracy check.
+    The two special functions are the machine's own (nanosm.ex2, nanosm.rcp: its
+    special-function unit's table, which no host library reproduces), so "model"
+    follows the kernel bit for bit.
+    Also compute direct double-precision attention as a separate accuracy check:
+    "direct" uses math.exp and a division, nothing of the machine's.
     """
     model, direct, no_correction = [], [], []
     stats = [[[] for _ in range(3)] for _ in range(2)]
@@ -163,8 +167,8 @@ def references(q: list[list[float]], k: list[list[float]], v: list[list[float]])
         for block in range(2):
             raw = scores[block * BLOCK:(block + 1) * BLOCK]
             new_max = max(maximum, f32(max(raw) * SCALE))
-            alpha = f32(math.exp2(f32(maximum - new_max)))
-            probabilities = [f32(math.exp2(f32(f32(score * SCALE) - new_max))) for score in raw]
+            alpha = ex2(f32(maximum - new_max))
+            probabilities = [ex2(f32(f32(score * SCALE) - new_max)) for score in raw]
             block_sum = 0.0
             for chunk in range(0, BLOCK, 8):
                 block_sum = f32(block_sum + sum_eight(probabilities[chunk:chunk + 8]))
@@ -183,7 +187,7 @@ def references(q: list[list[float]], k: list[list[float]], v: list[list[float]])
                     output[d] = mma_group(a, b, output[d])
                     broken[d] = mma_group(a, b, broken[d])
             # broken deliberately omits the second block's old-O correction.
-        inverse = f32(1.0 / denominator)
+        inverse = rcp(denominator)
         model.extend(f32(value * inverse) for value in output)
         no_correction.extend(f32(value * inverse) for value in broken)
         natural_scores = [sum(q[row][d] * k[key][d] for d in range(WIDTH)) / math.sqrt(WIDTH)

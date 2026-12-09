@@ -23,6 +23,8 @@
 //   urf.cpp            the uniform register file: its read rounds and its write pipeline.
 //   arith.cpp          the arithmetic pipeline: its operand read, ALU, FPU and the special-function unit
 //                      (black boxes with their contracts), their results at the RF write port.
+//   sfu.cpp            the special-function unit's arithmetic: what ex2, rcp, lg2 and rsqrt compute (sfu.hpp),
+//                      from the generated tables sfu_tables.inc (scripts/gen_sfu_tables.py).
 //   shmem.cpp          shared memory: ports A and B, the two sides (queues, collect and serve stages), the
 //                      write-back buffer, the selects, bank rounds, and what issue sees of them.
 //   barriers.cpp       barriers (mbar): probes, the read-modify-write engine, atomics, and the try-wait slots.

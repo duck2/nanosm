@@ -5,6 +5,7 @@
 #include "mbar.hpp"
 #include "profile.hpp"
 #include "machine/machine.hpp"
+#include "machine/sfu.hpp"
 #include "tma_descriptor.hpp"
 
 #include <algorithm>
@@ -195,6 +196,11 @@ int32_t nanosm_tma_descriptor_encode(
         return NANOSM_ERROR;
     }
 }
+
+uint32_t nanosm_sfu_ex2(uint32_t word) { return nanosm::sfu_ex2(word); }
+uint32_t nanosm_sfu_rcp(uint32_t word) { return nanosm::sfu_rcp(word); }
+uint32_t nanosm_sfu_lg2(uint32_t word) { return nanosm::sfu_lg2(word); }
+uint32_t nanosm_sfu_rsqrt(uint32_t word) { return nanosm::sfu_rsqrt(word); }
 
 uint32_t nanosm_session_create_qtx(
     const char* profile_json,

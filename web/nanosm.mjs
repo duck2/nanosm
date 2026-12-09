@@ -217,6 +217,21 @@ export function float16Bits(value) {
     return sign | bits;
 }
 
+// The special-function unit's four functions, as the machine computes them (its own
+// table, docs/machine.md: not Math's, and not correctly rounded). The argument is taken as
+// a single-precision value and so is the result. For a launch's reference that follows
+// its kernel bit for bit.
+const sfuWord = new DataView(new ArrayBuffer(4));
+function sfu(name, value) {
+    sfuWord.setFloat32(0, value);
+    sfuWord.setUint32(0, api()[`_nanosm_sfu_${name}`](sfuWord.getUint32(0)) >>> 0);
+    return sfuWord.getFloat32(0);
+}
+export const ex2 = (value) => sfu("ex2", value);     // 2^value
+export const rcp = (value) => sfu("rcp", value);     // 1 / value
+export const lg2 = (value) => sfu("lg2", value);     // log2(value)
+export const rsqrt = (value) => sfu("rsqrt", value); // 1 / sqrt(value)
+
 function hex(bytes) {
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }

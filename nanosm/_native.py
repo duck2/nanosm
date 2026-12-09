@@ -69,6 +69,10 @@ lib.nanosm_tma_descriptor_encode.argtypes = [
     ctypes.c_uint64,
 ]
 lib.nanosm_tma_descriptor_encode.restype = ctypes.c_int32
+for name in ["nanosm_sfu_ex2", "nanosm_sfu_rcp", "nanosm_sfu_lg2", "nanosm_sfu_rsqrt"]:
+    function = getattr(lib, name)
+    function.argtypes = [ctypes.c_uint32]
+    function.restype = ctypes.c_uint32
 lib.nanosm_session_create_qtx.argtypes = [
     ctypes.c_char_p,
     ctypes.c_uint64,
@@ -174,6 +178,11 @@ def encode_tma_descriptor(
         )
     )
     return bytes(output)
+
+
+def sfu(name: str, word: int) -> int:
+    """The special-function unit's `name` (ex2, rcp, lg2, rsqrt) of one single-precision word."""
+    return int(getattr(lib, "nanosm_sfu_" + name)(word))
 
 
 def _qtx_string(function, profile_json: bytes, qtx_source: bytes) -> str:

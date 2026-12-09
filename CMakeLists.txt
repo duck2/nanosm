@@ -57,6 +57,7 @@ set(NANOSM_SOURCES
     src/machine/rf.cpp
     src/machine/urf.cpp
     src/machine/arith.cpp
+    src/machine/sfu.cpp
     src/machine/shmem.cpp
     src/machine/barriers.cpp
     src/machine/tma.cpp

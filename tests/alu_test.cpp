@@ -1,6 +1,8 @@
 // Integer and float ALU, SFU, conversions.
 #include "test_support.hpp"
 
+#include "machine/sfu.hpp"
+
 using namespace nanosm_test;
 
 namespace {
@@ -152,9 +154,10 @@ TEST(Alu, half_conversion_and_pack_vectors) {
 }
 
 // The FPU and SFU menu: encodings, the toolchain round trip, and two vector
-// sets through one kernel. The first set recomputes the spec algorithms
-// locally (its marked lanes also pin literal result bits, so a platform libm
-// drift in exp2 breaks loudly). The second is the subnormal rule: no
+// sets through one kernel. The first set recomputes the FPU's algorithms
+// locally and holds the special-function unit's two to the unit's own
+// functions and near the exact value (its marked lanes also pin literal
+// result bits). The second is the subnormal rule: no
 // subnormals in the FPU and the SFU, a subnormal input is read as zero of its
 // sign and a subnormal result delivered as zero of its sign; fma rounds once
 // (its product is not flushed); normal values, zeros and NaNs pass; cvt.pack
@@ -229,14 +232,28 @@ TEST(Alu, fa_menu_numeric_vectors) {
             const uint32_t expected_pack = static_cast<uint32_t>(nanosm::float_to_half_bits(a[lane])) |
                 static_cast<uint32_t>(nanosm::float_to_half_bits(b[lane])) << 16;
             require(machine->read_reg(0, lane, 14) == expected_pack, "cvt.pack vector mismatch");
-            const uint32_t expected_ex2 = std::isnan(fa) ? nan
-                : canonical(static_cast<float>(std::exp2(static_cast<double>(fa))));
-            require(machine->read_reg(0, lane, 10) == expected_ex2, "ex2 vector mismatch");
-            const uint32_t expected_rcp = std::isnan(fa) ? nan
-                : canonical(static_cast<float>(1.0 / static_cast<double>(fa)));
-            require(machine->read_reg(0, lane, 11) == expected_rcp, "rcp vector mismatch");
+            // The special-function unit's two are its own table's (sfu.hpp),
+            // within two floats of the correctly rounded value where that
+            // value is an ordinary number.
+            require(machine->read_reg(0, lane, 10) == nanosm::sfu_ex2(a[lane]), "ex2 vector mismatch");
+            require(machine->read_reg(0, lane, 11) == nanosm::sfu_rcp(a[lane]), "rcp vector mismatch");
+            if (!std::isnan(fa)) {
+                const auto near = [&](uint32_t reg, double exact, const char* what) {
+                    const uint32_t rounded = canonical(static_cast<float>(exact));
+                    if ((rounded & 0x7fffffffu) == 0 || (rounded & 0x7f800000u) == 0x7f800000u) {
+                        require(machine->read_reg(0, lane, reg) == rounded, what);
+                    } else {
+                        const auto distance = static_cast<int64_t>(machine->read_reg(0, lane, reg)) - rounded;
+                        require(distance >= -2 && distance <= 2, what);
+                    }
+                };
+                near(10, std::exp2(static_cast<double>(fa)), "ex2 is not within two floats of 2^a");
+                near(11, 1.0 / static_cast<double>(fa), "rcp is not within two floats of 1 / a");
+            }
         }
         // Literal pins, independent of this test's own reference arithmetic.
+        require(machine->read_reg(0, 6, 10) == 0x3f800001u, "ex2(2^-24): the argument rounds to 2^-23, the result to 1 + 2^-23");
+        require(machine->read_reg(0, 14, 11) == 0xbbda740du, "rcp(-150) is one float from the correctly rounded 0xbbda740e");
         require(machine->read_reg(0, 0, 10) == 0x40000000u, "ex2(1) != 2");
         require(machine->read_reg(0, 2, 10) == 0x3fb504f3u, "ex2(0.5) != sqrt(2) bits");
         require(machine->read_reg(0, 3, 10) == 0x3f3504f3u, "ex2(-0.5) != 1/sqrt(2) bits");
@@ -553,6 +570,109 @@ TEST(Alu, float_compare_fmin_mul24_sub) {
         {"compares two registers"}, "setp.f32 with an immediate");
     expect_error([&] { (void)compile("umov ur1, 1\nusetp.lt.f32 p0, ur1, ur1\nhalt\n", profile); },
         {"the uniform ALU has no float compare"}, "usetp.f32");
+}
+
+// The special-function unit's four functions through one kernel: lane l reads
+// a[l] from shmem 0 and writes ex2 r2, rcp r3, lg2 r4, rsqrt r5. The special
+// cases of each (zeros, infinities, NaN, a negative argument, subnormals in
+// and out, the exact results at powers of two), then a handful of ordinary
+// values pinned bit for bit. lg2 and rsqrt go through the toolchain's round
+// trip and are scheduled as ex2 is (one unit, one timing).
+TEST(Alu, sfu_values) {
+    const auto& profile = canonical_profile();
+    const char* const source = R"(
+        sread r0, LANE_ID
+        shli r0, r0, 2
+        lds r1, [r0]
+        ex2 r2, r1
+        rcp r3, r1
+        lg2 r4, r1
+        rsqrt r5, r1
+        halt
+    )";
+    const auto program = qtx_program(source, profile);
+    const auto assembled = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
+    require(assembled.words == nanosm::load_hex(nanosm::emit_hex(assembled)).words,
+        "asm/hex round trip changed the special-function words");
+    std::map<nanosm::Opcode, nanosm::Instruction> seen;
+    for (const auto word : assembled.words) seen[nanosm::decode(word).opcode] = nanosm::decode(word);
+    for (const auto opcode : {nanosm::Opcode::lg2, nanosm::Opcode::rsqrt, nanosm::Opcode::rcp}) {
+        require(seen.count(opcode) == 1, "a special-function opcode did not survive the toolchain");
+        require_eq(nanosm::issue_to_visible(seen[opcode], profile), nanosm::issue_to_visible(seen[nanosm::Opcode::ex2], profile),
+            "a special-function instruction's distance is not ex2's");
+    }
+
+    using Lanes = std::array<uint32_t, 16>;
+    const auto run = [&](const Lanes& a) {
+        auto launch = launch_warps(1);
+        auto& shmem = image_bytes(launch.test_shmem, 64);
+        for (uint32_t lane = 0; lane < 16; ++lane) write_u32(shmem, lane * 4, a[lane]);
+        auto machine = std::make_unique<nanosm::Machine>(profile, compile(source), std::move(launch));
+        machine->run(10000);
+        return machine;
+    };
+    const auto expect = [&](const Lanes& a, const Lanes& ex2, const Lanes& rcp, const Lanes& lg2, const Lanes& rsqrt) {
+        const auto machine = run(a);
+        const std::array<std::pair<const char*, const Lanes*>, 4> results{{{"ex2", &ex2}, {"rcp", &rcp}, {"lg2", &lg2}, {"rsqrt", &rsqrt}}};
+        for (uint32_t lane = 0; lane < 16; ++lane) {
+            for (uint32_t f = 0; f < 4; ++f) {
+                std::ostringstream what;
+                what << results[f].first << "(0x" << std::hex << a[lane] << ")";
+                require_eq(machine->read_reg(0, lane, 2 + f), (*results[f].second)[lane], what.str());
+            }
+            // The functions behind the C interface are the instructions'.
+            require_eq(nanosm::sfu_ex2(a[lane]), ex2[lane], "sfu_ex2 is not the instruction's result");
+            require_eq(nanosm::sfu_rcp(a[lane]), rcp[lane], "sfu_rcp is not the instruction's result");
+            require_eq(nanosm::sfu_lg2(a[lane]), lg2[lane], "sfu_lg2 is not the instruction's result");
+            require_eq(nanosm::sfu_rsqrt(a[lane]), rsqrt[lane], "sfu_rsqrt is not the instruction's result");
+        }
+    };
+    constexpr uint32_t nan = 0x7fc00000u, inf = 0x7f800000u, minus_inf = 0xff800000u, minus_zero = 0x80000000u;
+    // +0, -0, +inf, -inf, NaN, -1, 2^-127 and -2^-127 (subnormal: a zero of
+    // its sign), 1, 2, 4, 0.5, 2^126, 2^127, 128, -126.
+    expect({0x00000000u, minus_zero, inf, minus_inf, nan, 0xbf800000u, 0x00400000u, 0x80400000u,
+               0x3f800000u, 0x40000000u, 0x40800000u, 0x3f000000u, 0x7e800000u, 0x7f000000u, 0x43000000u, 0xc2fc0000u},
+        // ex2: 1 at a zero, +0 at -inf, exact at whole numbers, +inf from 128 up, 2^-126 the smallest result
+        {0x3f800000u, 0x3f800000u, inf, 0x00000000u, nan, 0x3f000000u, 0x3f800000u, 0x3f800000u,
+            0x40000000u, 0x40800000u, 0x41800000u, 0x3fb504f3u, inf, inf, inf, 0x00800000u},
+        // rcp: an infinity of the zero's sign, a zero of the infinity's, exact at powers of two, 1 / 2^127 flushed to +0
+        {inf, minus_inf, 0x00000000u, minus_zero, nan, 0xbf800000u, inf, minus_inf,
+            0x3f800000u, 0x3f000000u, 0x3e800000u, 0x40000000u, 0x00800000u, 0x00000000u, 0x3c000000u, 0xbc020821u},
+        // lg2: -inf at either zero, NaN below zero, +0 at 1, the exponent at a power of two
+        {minus_inf, minus_inf, inf, nan, nan, nan, minus_inf, minus_inf,
+            0x00000000u, 0x3f800000u, 0x40000000u, 0xbf800000u, 0x42fc0000u, 0x42fe0000u, 0x40e00000u, nan},
+        // rsqrt: an infinity of the zero's sign, NaN below zero, +0 at +inf, exact at powers of four
+        {inf, minus_inf, 0x00000000u, nan, nan, nan, inf, minus_inf,
+            0x3f800000u, 0x3f3504f4u, 0x3f000000u, 0x3fb504f4u, 0x20000000u, 0x1fb504f4u, 0x3db504f4u, nan});
+    // 3, 10, 0.1, 1.5, 0.75, 7, 100, 1 + 2^-23, 1 - 2^-24, 2^-24, -0.5, -150,
+    // 1e10, 1e-10, 2.5, 0.3 (each the nearest float).
+    expect({0x40400000u, 0x41200000u, 0x3dcccccdu, 0x3fc00000u, 0x3f400000u, 0x40e00000u, 0x42c80000u, 0x3f800001u,
+               0x3f7fffffu, 0x33800000u, 0xbf000000u, 0xc3160000u, 0x501502f9u, 0x2edbe6ffu, 0x40200000u, 0x3e99999au},
+        {0x41000000u, 0x44800000u, 0x3f892fe0u, 0x403504f3u, 0x3fd744fdu, 0x43000000u, 0x71800000u, 0x40000001u,
+            0x40000000u, 0x3f800001u, 0x3f3504f3u, 0x00000000u, inf, 0x3f800000u, 0x40b504f3u, 0x3f9d9624u},
+        {0x3eaaaaabu, 0x3dcccccdu, 0x41200000u, 0x3f2aaaabu, 0x3faaaaabu, 0x3e124925u, 0x3c23d70au, 0x3f7ffffeu,
+            0x3f800001u, 0x4b800000u, 0xc0000000u, 0xbbda740du, 0x2edbe6ffu, 0x501502f9u, 0x3ecccccdu, 0x40555555u},
+        // lg2(1 + 2^-23) and lg2(1 - 2^-24) are near zero, where the unit's error is absolute:
+        // the correctly rounded values are 0x3438aa3a and 0xb3b8aa3c.
+        {0x3fcae00eu, 0x40549a78u, 0xc0549a78u, 0x3f15c01bu, 0xbed47fcau, 0x4033abb4u, 0x40d49a78u, 0x3438a900u,
+            0xb3973600u, 0xc1c00000u, nan, nan, 0x4204e08bu, 0xc204e08bu, 0x3fa934f1u, 0xbfde54e3u},
+        {0x3f13cd3au, 0x3ea1e89bu, 0x404a62c2u, 0x3f5105ecu, 0x3f93cd3au, 0x3ec18490u, 0x3dcccccdu, 0x3f7fffffu,
+            0x3f800000u, 0x45800000u, nan, nan, 0x3727c5acu, 0x47c35000u, 0x3f21e89bu, 0x3fe9b1e8u});
+}
+
+// src/machine/sfu_tables.inc is what scripts/gen_sfu_tables.py writes: the
+// file's checksum (FNV-1a of its bytes without carriage returns) is the one
+// the script prints. After a change to the script, run it and put its
+// checksum here.
+TEST(Alu, sfu_tables_are_the_scripts) {
+    std::ifstream input("src/machine/sfu_tables.inc", std::ios::binary);
+    require(static_cast<bool>(input), "cannot open src/machine/sfu_tables.inc");
+    std::ostringstream contents;
+    contents << input.rdbuf();
+    std::string text = contents.str();
+    text.erase(std::remove(text.begin(), text.end(), '\r'), text.end());
+    require_eq(nanosm::fnv1a_64(text), uint64_t{0xe44bb1012e6891aeull},
+        "src/machine/sfu_tables.inc is not the file scripts/gen_sfu_tables.py wrote");
 }
 
 // The SFU: 4 lanes, so an ex2 or rcp of 16 lanes takes 4 passes and the unit

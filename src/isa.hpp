@@ -17,7 +17,7 @@ namespace nanosm {
 // stamp a kernel carries (src/profile.hpp device_profile_fingerprint), so a
 // reader built for another revision refuses the kernel. It changes with any
 // change to what a word means, a reserved bit given a meaning included.
-inline constexpr uint32_t isa_revision = 4;
+inline constexpr uint32_t isa_revision = 5;
 
 // ===========================================================================
 // The instruction set is two tables: the forms and the opcodes. Every fact
@@ -223,6 +223,10 @@ inline constexpr uint32_t isa_revision = 4;
     /* float multiplier's 24-bit significand array. */ \
     X(mul24,                     0x5d, "mul24.u32",              vector_binary,       fpu,          1, no,  none) \
     X(sub,                       0x5e, "sub",                    vector_binary,       alu,          1, no,  none) \
+    /* The special-function unit's other two (ex2 and rcp are 0x17, 0x18): */ \
+    /* log2(ra) and 1 / sqrt(ra), src/machine/sfu.cpp. */ \
+    X(lg2,                       0x5f, "lg2",                    vector_unary,        sfu,          1, no,  none) \
+    X(rsqrt,                     0x60, "rsqrt",                  vector_unary,        sfu,          1, no,  none) \
     X(mma_commit,                0x62, "mma.commit",             barrier,             mma,          1, no,  none) \
     /* 0x70..0x7f: the mma.async block. */ \
     /* The uniform register file: urf.registers 32-bit registers per warp */ \

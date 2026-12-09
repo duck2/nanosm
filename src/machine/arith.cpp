@@ -6,6 +6,7 @@
 
 #include "machine/machine.hpp"
 #include "machine/internal.hpp"
+#include "machine/sfu.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -19,30 +20,14 @@ namespace nanosm {
 namespace {
 
 // A NaN single-precision result is 0x7fc00000 (fsub, fmul, fma, fmax, fmin,
-// ex2, rcp), so the host's NaN-payload propagation does not leak into the
-// machine; fadd's is the exception: its NaN is the host's single-precision
-// sum as it comes (the payload is the host's choice). cvt.pack's halves keep
-// their own rule (float_to_half_bits).
+// and the special-function unit's four, src/machine/sfu.cpp), so the host's
+// NaN-payload propagation does not leak into the machine; fadd's is the
+// exception: its NaN is the host's single-precision sum as it comes (the
+// payload is the host's choice). cvt.pack's halves keep their own rule
+// (float_to_half_bits).
 uint32_t canonical_float(float value) {
     if (std::isnan(value)) return 0x7fc00000u;
     return float_bits(value);
-}
-
-// ex2 = 2^x computed in double, narrowed once with RNE. std::exp2(double) is
-// the single libm call in the spec; tests pin exact result bits so platform
-// drift breaks loudly instead of silently changing the machine.
-uint32_t sfu_ex2(uint32_t bits) {
-    const float x = bits_float(bits);
-    if (std::isnan(x)) return 0x7fc00000u;
-    return canonical_float(static_cast<float>(std::exp2(static_cast<double>(x))));
-}
-
-// rcp = 1/x as one double division, narrowed once with RNE. Hardware IEEE
-// division, no libm: deterministic everywhere.
-uint32_t sfu_rcp(uint32_t bits) {
-    const float x = bits_float(bits);
-    if (std::isnan(x)) return 0x7fc00000u;
-    return canonical_float(static_cast<float>(1.0 / static_cast<double>(x)));
 }
 
 // IEEE maxNum: one NaN yields the other operand; +0 is preferred over -0.
@@ -72,14 +57,17 @@ uint32_t float_min_bits(uint32_t a_bits, uint32_t b_bits) {
 }
 
 // The vector floating point -- the FPU's fadd, fsub, fmul, fma, fmax, fmin,
-// setp.f32 and cvt.pack, the special-function unit's ex2 and rcp -- is this
-// implementation's: the instruction set does not specify its rounding, its
-// denormals or whether fma is fused, so a kernel's check carries a tolerance
-// (docs/qtx.md). This one rounds to nearest even, fuses fma, and has no
-// subnormals. A subnormal word is zero of its sign; every single-precision
-// operation of the two units takes its inputs and gives its result through
-// this (denormals are zero in, flush to zero out; setp.f32 has only inputs).
-// NaNs and infinities pass. (mul24, on the FPU, is integer arithmetic.)
+// setp.f32 and cvt.pack, the special-function unit's ex2, rcp, lg2 and rsqrt
+// -- is this implementation's: the instruction set does not specify its
+// rounding, its denormals or whether fma is fused, so a kernel's check
+// carries a tolerance (docs/qtx.md). The FPU rounds to nearest even and fuses
+// fma; the special-function unit's results are its table's
+// (src/machine/sfu.cpp: within one or two floats of the correctly rounded
+// result, lg2 near 1 within an absolute error). Neither has subnormals. A subnormal word is zero of its sign;
+// every single-precision operation of the two units takes its inputs and
+// gives its result through this (denormals are zero in, flush to zero out;
+// setp.f32 has only inputs). NaNs and infinities pass. (mul24, on the FPU, is
+// integer arithmetic.)
 uint32_t no_subnormal(uint32_t bits) { return (bits & 0x7f800000u) == 0 ? bits & 0x80000000u : bits; }
 
 // setp.f32's comparisons, IEEE's: eq, lt, le, gt and ge are ordered (a NaN
@@ -451,6 +439,16 @@ void Machine::execute_arithmetic(const ArithmeticRead& pending) {
             result[lane] = single_precision(sfu_rcp, operand(inst.src0, lane));
         }
         break;
+    case Opcode::lg2:
+        for (uint32_t lane = 0; lane < config_.lanes; ++lane) {
+            result[lane] = single_precision(sfu_lg2, operand(inst.src0, lane));
+        }
+        break;
+    case Opcode::rsqrt:
+        for (uint32_t lane = 0; lane < config_.lanes; ++lane) {
+            result[lane] = single_precision(sfu_rsqrt, operand(inst.src0, lane));
+        }
+        break;
     case Opcode::setp_eq:
     case Opcode::setp_ne:
     case Opcode::setp_lt:
@@ -604,11 +602,14 @@ void Machine::declare_arithmetic_black_boxes() {
         declare(ArithmeticUnit::fpu, IssueUnit::fpu, std::move(fpu));
     }
 
-    // The special-function unit (ex2, rcp). It serves sfu.lanes lanes a
+    // The special-function unit (ex2, rcp, lg2, rsqrt: one table and one
+    // evaluator, so one timing for the four). It serves sfu.lanes lanes a
     // cycle, so an instruction's G = ceil(lanes / sfu.lanes) lane groups start
     // one a cycle (issue keeps two instructions G apart: the interval) and
     // the last leaves the function pipeline sfu.latency_cycles (Ls) after it
-    // starts: E = G - 1 + Ls.
+    // starts: E = G - 1 + Ls. What it computes is not opaque: the table and
+    // the integer sum of src/machine/sfu.cpp. Its stages and its timing are
+    // the box.
     {
         const uint64_t groups = (lanes + c.sfu_lanes - 1) / c.sfu_lanes;
         BlackBoxDeclaration sfu("special-function unit");

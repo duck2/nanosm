@@ -7,7 +7,7 @@ each opcode does. Writing a kernel, and what qtxc writes for you (register numbe
 a wide constant, `ld.param`, `wait`, constants in `add`), is [qtx.md](qtx.md). The units and
 their delays are [machine.md](machine.md). The instruction set is two tables in
 `src/isa.hpp`, `NANOSM_FORMS` and `NANOSM_OPCODES`; `encode` and `decode` are in
-`src/isa.cpp`. It is revision 4 (`isa_revision`).
+`src/isa.cpp`. It is revision 5 (`isa_revision`).
 
 ## The word
 
@@ -159,12 +159,16 @@ Single precision, a fixed delay (the same link). Every row takes a mask.
 
 ### Special-function unit
 
-Four lanes a cycle, a fixed delay (the same link). Both rows take a mask.
+Four lanes a cycle, a fixed delay (the same link), the same for the four. Every row takes a
+mask. The results are approximate, the unit's own table: [what it computes and how
+accurate it is](machine.md#the-special-function-unit).
 
 | opcode | assembly | what it does | immediate |
 |---|---|---|---|
 | 0x17 | `ex2 d, a` | 2^a | none |
 | 0x18 | `rcp d, a` | 1 / a | none |
+| 0x5f | `lg2 d, a` | log2 a; NaN below zero, -inf at a zero | none |
+| 0x60 | `rsqrt d, a` | 1 / sqrt a; NaN below zero, an infinity of its sign at a zero | none |
 
 ### Uniform ALU
 
@@ -326,7 +330,7 @@ fadd r1, r1, r1 {pred=PT, stall=9, set=-, wait=sb0}               0674f040404040
 halt {pred=PT, stall=0, set=-, wait=sb0|sb1}                      ff7070c000000000
 ```
 
-Assembly and hex both start with `.profile nanosm-v0, 0x553fd7ca1a881686`: the profile's
+Assembly and hex both start with `.profile nanosm-v0, 0x553fd9ca1a8819ec`: the profile's
 name and its fingerprint, a hash of every profile field and of the instruction set's
 revision. The assembler and kernel load refuse a kernel whose name or fingerprint is not the
 profile's, so a schedule never runs under timings it was not made for, nor in a reader of

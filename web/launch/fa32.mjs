@@ -187,7 +187,9 @@ export function sumEight(values) {
 // The reference (fa.launch.py references): the online softmax over the two key blocks
 // with the kernel's roundings ("model"), the same without the second block's correction
 // of the old output ("broken"), each block's row statistics (maximum, denominator,
-// alpha), the second block's P, and direct attention in doubles ("direct").
+// alpha), the second block's P, and direct attention in doubles ("direct"). The model's
+// 2^x and 1/x are the machine's own (nanosm.ex2, nanosm.rcp: its special-function unit's
+// table). The direct attention uses nothing of the machine's.
 export function references(nanosm, q, k, v) {
     const f16 = (value) => halfValue(nanosm.float16Bits(value));
     const [model, direct, broken] = [[], [], []];
@@ -206,8 +208,8 @@ export function references(nanosm, q, k, v) {
         for (let block = 0; block < 2; block++) {
             const raw = scores.slice(block * BLOCK, (block + 1) * BLOCK);
             const newMax = Math.max(maximum, f32(Math.max(...raw) * SCALE));
-            const alpha = f32(2 ** f32(maximum - newMax));
-            const probabilities = raw.map((score) => f32(2 ** f32(f32(score * SCALE) - newMax)));
+            const alpha = nanosm.ex2(f32(maximum - newMax));
+            const probabilities = raw.map((score) => nanosm.ex2(f32(f32(score * SCALE) - newMax)));
             let blockSum = 0;
             for (let chunk = 0; chunk < BLOCK; chunk += 8) blockSum = f32(blockSum + sumEight(probabilities.slice(chunk, chunk + 8)));
             denominator = f32(f32(denominator * alpha) + blockSum);
@@ -227,7 +229,7 @@ export function references(nanosm, q, k, v) {
                 }
             }
         }
-        const inverse = f32(1 / denominator);
+        const inverse = nanosm.rcp(denominator);
         model.push(...output.map((value) => f32(value * inverse)));
         broken.push(...uncorrected.map((value) => f32(value * inverse)));
         const natural = Array.from({ length: KEYS }, (_, key) =>

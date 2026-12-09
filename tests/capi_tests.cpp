@@ -65,6 +65,13 @@ int main() {
                     descriptor.data(), descriptor.size()) == NANOSM_ERROR,
             "C API truncated an oversized tile length before validation");
 
+        // The special-function unit's functions on a word: 2^1, 1 / 3 (the
+        // unit's own bits), log2(8), 1 / sqrt(4), and a subnormal as a zero.
+        require(nanosm_sfu_ex2(0x3f800000u) == 0x40000000u && nanosm_sfu_rcp(0x40400000u) == 0x3eaaaaabu &&
+                nanosm_sfu_lg2(0x41000000u) == 0x40400000u && nanosm_sfu_rsqrt(0x40800000u) == 0x3f000000u &&
+                nanosm_sfu_rcp(0x80400000u) == 0xff800000u,
+            "C API special functions are not the unit's");
+
         const auto profile = read_file("profiles/nanosm-v0.json");
         const auto create = [&](const std::string& qtx, const std::string& state, uint32_t trace, uint64_t events) {
             return nanosm_session_create_qtx(

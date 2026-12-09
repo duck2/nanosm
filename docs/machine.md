@@ -66,7 +66,7 @@ share is 5 whatever the unit:
 |---|---:|---|---:|
 | ALU: the integer instructions, `mov`, `sread`, `ur2r` | 1 | `core.alu_latency_cycles` | 6 |
 | FPU: the float instructions, `mul24.u32`, `cvt.pack.f16x2` | 4 | `core.fadd_latency_cycles` | 9 |
-| special-function unit: `ex2`, `rcp` | 11 | `sfu.latency_cycles` (8), plus 3 because it serves `sfu.lanes` (4) of the 16 lanes a cycle | 16 |
+| special-function unit: `ex2`, `rcp`, `lg2`, `rsqrt` | 11 | `sfu.latency_cycles` (8), plus 3 because it serves `sfu.lanes` (4) of the 16 lanes a cycle | 16 |
 
 A predicate and a uniform register do not go through the vector register file and are
 nearer:
@@ -87,6 +87,82 @@ delays. `sread`, `mov` and `ur2r` compute nothing and go through the ALU all the
 issue's write calendar books a result's write port by its delay from issue (1 + read +
 latency: 4, 7 and 14 here), and each further delay would be one more thing for issue to
 check.
+
+## The special-function unit
+
+`ex2` (2^x), `rcp` (1 / x), `lg2` (log2 x) and `rsqrt` (1 / sqrt x), on single-precision
+values, four lanes a cycle. One unit serves the four, so they have one timing (the table
+above).
+
+What it computes is its own, written out in `src/machine/sfu.cpp`: a table and a quadratic,
+in integer arithmetic, so a result is the same bits on every host and in the WebAssembly
+build. It is a unit of the kind Oberman and Siu describe ("A High-Performance
+Area-Efficient Multifunction Interpolator", ARITH 2005), with that paper's sizes:
+
+```
+ x --> reduce --> X (23 fraction bits) --+-- top m bits --> table --> C0 (26b)  C1 (16b)  C2 (10b)
+         |                               +-- Xl (the rest) --> Xl x Xl, its top 15 bits = Sq
+         | sign, exponent, special cases       S = C0 +- C1 x Xl +- C2 x Sq + bias    (one integer sum)
+         +-----------------------------------> cut S to 24 bits, put the exponent back --> result
+```
+
+| | reduce | m, table entries | result |
+|---|---|---|---|
+| `rcp` | X = the significand, in [1, 2) | 7, 128 | S cut to 24 bits in (1/2, 1], the exponent negated |
+| `rsqrt` | X in [1, 4): two tables, picked by the exponent's low bit | 6, 64 + 64 | the same, the exponent halved |
+| `ex2` | x to fixed point with 23 fraction bits, to nearest: x = I + F, X = F | 6, 64 | S cut to 24 bits in [1, 2), exponent I |
+| `lg2` | X = the significand, E the exponent | 6, 64 | E + S (38 fraction bits), rounded once, to nearest even |
+
+The paper gives m, the three widths, the 15-bit square and a bias per function. The rest is
+this machine's own choice: each coefficient's bit weight, the bias values, the cut of the
+exact square, `lg2`'s sum and rounding, and that `ex2` rounds its argument to the nearest
+2^-23 before the table is read (a half goes away from zero, so `ex2` of 2^-24 is
+1 + 2^-23). The tables (384 entries, `src/machine/sfu_tables.inc`) are generated and
+checked in. No build runs the script, which needs numpy and takes about six minutes:
+
+    python -B scripts/gen_sfu_tables.py            # rewrites src/machine/sfu_tables.inc
+    python -B scripts/gen_sfu_tables.py --check    # fails if the file is not what it would write
+
+It is not a real GPU's table, and its results do not match a real GPU's bit for bit.
+
+How accurate it is, measured over every one of the 2^32 inputs of each function against
+the correctly rounded result:
+
+| | largest error, in units of the result's last place | floats from the correctly rounded result | correctly rounded | largest relative error |
+|---|---:|---|---:|---:|
+| `rcp` | 0.9305 | at most 1 | 87.66% | 2^-23.36 |
+| `rsqrt` | 1.5745 | at most 2 | 77.90% | 2^-22.99 |
+| `ex2` | 1.5860 | at most 2 | 93.98% | 2^-22.77 |
+| `lg2`, x outside (0.5, 2) | 1.3288 | at most 1 | 98.67% | 2^-22.61 |
+| `lg2`, x in (0.5, 2) | an absolute error of at most 2^-22.90 | | | |
+
+Each is monotonic wherever its function is. Exact: `rcp` and `lg2` of a power of two,
+`rsqrt` of a power of four, `ex2` of a whole number. Near x = 1 `lg2`'s result is near zero
+and its error is absolute, not relative: `lg2` of 1 - 2^-24 comes out 18% off. A kernel
+that needs log(1 + t) for a small t should not take it from `lg2`.
+
+These figures are inside what NVIDIA's PTX manual (PTX ISA 9.5, "Floating Point
+Instructions") states for its approximate instructions: `rcp.approx.f32` "maximum ulp error
+is 1", `ex2.approx.f32` "2 ulp from correctly rounded result", `rsqrt.approx.f32` a relative
+error of 2^-22.9, `lg2.approx.f32` an absolute error of 2^-22 for x in (0.5, 2) and a
+relative error of 2^-22 elsewhere. Nothing more is claimed about NVIDIA's hardware: the
+paper's authors were at NVIDIA, but no source read for this says which unit a GPU has.
+
+Special cases: a NaN gives the NaN 0x7fc00000. `rcp` of a zero is an infinity of its sign
+and of an infinity a zero of its sign. `rsqrt` of a zero is an infinity of its sign, of
++inf +0, of anything below zero NaN. `ex2` of -inf is +0, of +inf +inf, of 128 or more
++inf. `lg2` of either zero is -inf, of +inf +inf, of anything below zero NaN. As everywhere
+in the float units, a subnormal input is a zero of its sign and a result below 2^-126 is a
+zero.
+
+The unit as a black box, before and now. Before: it took one vector operand and gave `ex2`
+or `rcp` of each lane, computed opaquely (the host's `exp2` and a division in double
+precision, rounded once), `sfu.latency_cycles` plus its lane groups later. Now: it takes
+one vector operand and gives `ex2`, `rcp`, `lg2` or `rsqrt` of each lane, computed by the
+table and sum above, exactly as many cycles later as before. Its values are no longer
+opaque: the tables and the arithmetic are in the source. Its stages and its timing still
+are (a result is computed when the instruction executes and held for the unit's latency),
+and two functions were added.
 
 ## Issue's loop
 

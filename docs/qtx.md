@@ -87,7 +87,12 @@ A kernel declares what a launch must give it, beside its code:
 - The Python side is `nanosm/launch.py`: `Launch(...)`, `launch.gmem`, `launch.run(...)`,
   `result.gmem(...)`, `result.cycle`, `result.summary`. A launch prints qtxc's warnings itself.
 - Float results are the implementation's (rounding and denormals are not specified), so a
-  check compares with a tolerance.
+  check compares with a tolerance. `ex2`, `rcp`, `lg2` and `rsqrt` are not correctly
+  rounded: they are the special-function unit's own table, within one or two floats of
+  the exact value, and `lg2` near 1 within an absolute error of 2^-22.9
+  ([machine.md](machine.md#the-special-function-unit) has the figures).
+  A reference that has to follow a kernel bit for bit takes them from the machine:
+  `nanosm.ex2(x)`, `nanosm.rcp(x)`, `nanosm.lg2(x)`, `nanosm.rsqrt(x)`.
 
 ## Registers
 
@@ -126,7 +131,7 @@ A kernel declares what a launch must give it, beside its code:
 `@p0` or `@!p0` before a per-lane instruction writes only the lanes where the predicate is
 set (clear): `@p0 add %x, %x, %y`. It costs what the unmasked instruction costs. Only the
 per-lane instructions take one: the integer, float and compare instructions, `mov`, `sread`, `ur2r`,
-`ex2`, `rcp`, and `lds sts ldg stg ldg.v8 stg.v8`. Everything else refuses a mask (uniform instructions,
+`ex2`, `rcp`, `lg2`, `rsqrt`, and `lds sts ldg stg ldg.v8 stg.v8`. Everything else refuses a mask (uniform instructions,
 `lds.uni`, `ldg.uni`, the atomics, barriers, the TMA, the tensor core).
 
 ## Memory
@@ -160,7 +165,7 @@ source (for `fma`, either multiplicand) may be a uniform register.
 | what | instructions |
 |---|---|
 | integers, per lane | `mov d, a\|imm`; `add sub and or xor shl shr d, a, b\|imm`; `addi andi ori xori shli shri d, a, imm`; `not d, a`; `mul24.u32 d, a, b`. `sub` wraps. Shifts are logical. `mul24.u32` multiplies the low 24 bits of `a` and `b`, unsigned, and returns the low 32 bits of the 48-bit product (it runs on the float multiplier, at the FPU's latency). There is no divide. |
-| floats, per lane | `fadd fsub fmul fmax fmin d, a, b\|f`; `fma d, a, b\|f, c` (a x b + c); `fneg fabs d, a`; `ex2 d, a` (2^a); `rcp d, a`; `cvt.pack.f16x2 d, lo, hi\|f`. `fmax` and `fmin` with one NaN return the other operand. |
+| floats, per lane | `fadd fsub fmul fmax fmin d, a, b\|f`; `fma d, a, b\|f, c` (a x b + c); `fneg fabs d, a`; `ex2 d, a` (2^a); `rcp d, a` (1 / a); `lg2 d, a` (log2 a); `rsqrt d, a` (1 / sqrt a); `cvt.pack.f16x2 d, lo, hi\|f`. `fmax` and `fmin` with one NaN return the other operand. `ex2 rcp lg2 rsqrt` are the special-function unit's: slower than the others, approximate (within one or two floats of the exact value), and `lg2` near 1 has an absolute error, not a relative one ([machine.md](machine.md#the-special-function-unit)). |
 | compare, per lane | `setp.{eq,ne,lt,le,gt,ge}.{u32,s32} p, a, b\|imm`; `setp.{eq,ne,lt,le,gt,ge}.f32 p, a, b\|f` (on the FPU: its predicate comes later than an integer compare's). A NaN makes every float compare false except `ne`, which it makes true; -0 equals +0. |
 | uniform | `umov d, a\|imm`; `uadd usub ushl ushr uand uor uxor d, a, b\|imm`; `uaddi ushli ushri uandi uori uxori d, a, imm`; `usetp.{...}.{u32,s32} p, a, b\|imm` |
 | branch | `bra.uni L`; `@p bra.uni L` (every lane must agree); `halt` (the end of the file is one too) |
@@ -434,7 +439,7 @@ from NVIDIA's PTX ISA manual; where a row says "none", the machine has no such t
 | `add sub and or xor shl shr` | the same names; registers are 32 bits; `shr` is logical |
 | `mul.lo.s32` | `mul24.u32`: the low 24 bits of each operand, unsigned. No full multiply, no divide |
 | `add.f32 sub.f32 mul.f32 fma.rn.f32 max.f32 min.f32 neg.f32 abs.f32` | `fadd fsub fmul fma fmax fmin fneg fabs` |
-| `ex2.approx.f32`, `rcp.approx.f32` | `ex2`, `rcp`. No `sqrt`, `rsqrt`, `sin`, `cos`, `lg2`, `div` |
+| `ex2.approx.f32`, `rcp.approx.f32`, `lg2.approx.f32`, `rsqrt.approx.f32` | `ex2`, `rcp`, `lg2`, `rsqrt`: approximate, inside the error bounds the manual (PTX ISA 9.5) states for these four, and not a real GPU's bits ([machine.md](machine.md#the-special-function-unit)). No `sqrt`, `sin`, `cos`, `tanh`, `div`, and no correctly rounded `rcp.rn` or `sqrt.rn` |
 | `cvt` between integers and floats | none. `cvt.pack.f16x2` packs two floats into one word of two half floats |
 | 64-bit integers, `f64` | none; an address is one 32-bit register |
 | `setp.lt.f32 %p, %a, %b;` | `setp.lt.f32 p0, %a, %b`; seven predicates, `p0` .. `p6`, or a name |

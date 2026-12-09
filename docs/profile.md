@@ -24,12 +24,12 @@ The "canonical" column is the value in `nanosm-v0.json`.
 | `core.warps` | 16 | warp slots; a launch may start fewer |
 | `core.clock_hz` | 1 GHz | the core clock, only used against the DRAM clock |
 | `core.alu_latency_cycles` | 1 | register stages of the per-lane ALU |
-| `core.fadd_latency_cycles` | 4 | register stages of the per-lane FPU (`fadd`, `fsub`, `fmul`, `fma`, `fmax`, `fmin`, `cvt.pack`, the float compares, `mul24.u32`; `ex2` and `rcp` are the special-function unit's) |
+| `core.fadd_latency_cycles` | 4 | register stages of the per-lane FPU (`fadd`, `fsub`, `fmul`, `fma`, `fmax`, `fmin`, `cvt.pack`, the float compares, `mul24.u32`; `ex2`, `rcp`, `lg2` and `rsqrt` are the special-function unit's) |
 | `core.instruction_buffer_packets` | 2 | fetched packets a warp can hold; a packet is two instructions |
 | `core.divergence_stack_entries` | 8 | entries of each warp's divergence stack; 0 means no `ssy` / `sync` |
 | `core.launch_flags` | 4 | how many of a warp's six depbars the launch may use to signal that the kernel's `.param` / `.mbar` / `.data` lines have arrived |
-| `sfu.lanes` | 4 | lanes the special-function unit serves per cycle; a warp's `ex2` or `rcp` occupies it for lanes / this many cycles |
-| `sfu.latency_cycles` | 8 | its register stages |
+| `sfu.lanes` | 4 | lanes the special-function unit serves per cycle; a warp's `ex2`, `rcp`, `lg2` or `rsqrt` occupies it for lanes / this many cycles |
+| `sfu.latency_cycles` | 8 | its register stages, the same for its four functions. What it computes is not in the profile: `src/machine/sfu.cpp` and its table ([machine.md](machine.md#the-special-function-unit)) |
 
 Two of the ALU, FPU and special-function unit's write delays may not differ by exactly one
 cycle (`docs/machine.md`, "Issue's loop").

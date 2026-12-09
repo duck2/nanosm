@@ -52,7 +52,8 @@ export function inputs(nanosm, blocks, testCase) {
 // The reference (fa32_loop.launch.py references): direct attention in doubles ("direct"),
 // and the online softmax over every block with the kernel's roundings ("model"), its final
 // row maximum and denominator, the last block's P, and the range of the corrections alpha
-// after the first block. The lists summed and the CORE_K-wide pieces the matmuls take are
+// after the first block. The model's 2^x and 1/x are the machine's own (nanosm.ex2,
+// nanosm.rcp), the direct attention uses nothing of the machine's. The lists summed and the CORE_K-wide pieces the matmuls take are
 // made once and reused (a Float64Array holds a double exactly as a list does).
 export function references(nanosm, q, k, v, blocks) {
     const f16 = (value) => halfValue(nanosm.float16Bits(value));
@@ -95,9 +96,9 @@ export function references(nanosm, q, k, v, blocks) {
                 raw.push(acc);
             }
             const newMax = Math.max(maximum, f32(Math.max(...raw) * SCALE));
-            const alpha = f32(2 ** f32(maximum - newMax));
+            const alpha = nanosm.ex2(f32(maximum - newMax));
             if (block > 0) [minAlpha, maxAlpha] = [Math.min(minAlpha, alpha), Math.max(maxAlpha, alpha)];
-            const probabilities = raw.map((score) => f32(2 ** f32(f32(score * SCALE) - newMax)));
+            const probabilities = raw.map((score) => nanosm.ex2(f32(f32(score * SCALE) - newMax)));
             let blockSum = 0;
             for (let chunk = 0; chunk < BLOCK; chunk += 8) blockSum = f32(blockSum + sumEight(probabilities.slice(chunk, chunk + 8)));
             denominator = f32(f32(denominator * alpha) + blockSum);
@@ -113,7 +114,7 @@ export function references(nanosm, q, k, v, blocks) {
         }
         finalMax.push(maximum);
         finalDenominator.push(denominator);
-        const inverse = f32(1 / denominator);
+        const inverse = nanosm.rcp(denominator);
         model.push(...output.map((value) => f32(value * inverse)));
     }
     return { model, direct, finalMax, finalDenominator, p: finalP, alphaRange: [minAlpha, maxAlpha] };

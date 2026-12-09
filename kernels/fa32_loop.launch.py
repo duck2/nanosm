@@ -8,7 +8,9 @@ Runs kernels/fa32_loop.qtx: six warps reusing double-buffered K/V tiles (KBUF[2]
 VBUF[2]) and single-buffered per-tile P tiles (PBUF[2]) in a steady-state ping-pong
 loop. Checks every fp32 output against direct double-precision attention and
 (by default) bit-for-bit against the independent quantized online reference, plus
-final row statistics, P/O staging tiles, and algorithmic engine counters.
+final row statistics, P/O staging tiles, and algorithmic engine counters. That
+reference takes the two special functions from the machine (nanosm.ex2, nanosm.rcp:
+its special-function unit's own table). The direct attention uses nothing of it.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from pathlib import Path
 import re
 import struct
 
-from nanosm import Launch, launch_copy_counters, tma_desc
+from nanosm import Launch, ex2, launch_copy_counters, rcp, tma_desc
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -155,11 +157,11 @@ def references(q: list[list[float]], k: list[list[float]], v: list[list[float]],
                     acc = mma_group_fast(qrow[d:d + CORE_K], krow[d:d + CORE_K], acc)
                 raw.append(acc)
             new_max = max(maximum, f32(max(raw) * SCALE))
-            alpha = f32(math.exp2(f32(maximum - new_max)))
+            alpha = ex2(f32(maximum - new_max))
             if block > 0:
                 min_alpha = min(min_alpha, alpha)
                 max_alpha = max(max_alpha, alpha)
-            probabilities = [f32(math.exp2(f32(f32(score * SCALE) - new_max))) for score in raw]
+            probabilities = [ex2(f32(f32(score * SCALE) - new_max)) for score in raw]
             block_sum = 0.0
             for chunk in range(0, BLOCK, 8):
                 block_sum = f32(block_sum + fa.sum_eight(probabilities[chunk:chunk + 8]))
@@ -177,7 +179,7 @@ def references(q: list[list[float]], k: list[list[float]], v: list[list[float]],
                     output[d] = mma_group_fast(a, b, output[d])
         final_max.append(maximum)
         final_denom.append(denominator)
-        inverse = f32(1.0 / denominator)
+        inverse = rcp(denominator)
         model.extend(f32(value * inverse) for value in output)
 
     return {

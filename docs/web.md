@@ -51,7 +51,8 @@ Each one is the twin of a Python launch (`kernels/vadd.launch.py`,
 prints what that launch prints;
 `fa32.launch.mjs` runs both of the Python launch's cases unless `--case` names one, and
 computes the same reference in JavaScript, bit for bit (its `exp` is correctly rounded, as
-Python's `math.exp` is on those arguments and `Math.exp` is not). `fa32_loop.launch.mjs`
+Python's `math.exp` is on those arguments and `Math.exp` is not; the kernel's 2^x and 1/x
+are the machine's own, `nanosm.ex2` and `nanosm.rcp`, in both languages). `fa32_loop.launch.mjs`
 takes the Python launch's `--blocks N` (default 16, 1,024 keys), `--case rising|stable|both`
 (default rising) and `--trace PATH`, and imports its reference's pieces from
 `web/launch/fa32.mjs`. `NANOSM_WASM`
@@ -86,6 +87,9 @@ files themselves. First call `await load(url)` with the URL of `nanosm_wasm.mjs`
   transposed})` and `launchCopyCounters(expected, copiedBytes, {blockAddress})`, as in
   `nanosm/launch.py`. `float16Bits(value)` gives the fp16 bits of a number, as Python's
   struct format `e` does (round to nearest even; it refuses a number too large for fp16).
+- `ex2(x)`, `rcp(x)`, `lg2(x)`, `rsqrt(x)`: the special-function unit's four functions as
+  the machine computes them (`docs/machine.md`), on a single-precision value, as
+  `nanosm.ex2` and the others in Python. For a reference that follows a kernel bit for bit.
 - The C API underneath: `Session` (`fromQtx`, `fromImage`, `run`, `cycle`, `summary`,
   `traceJson`, `launchImage`, `readGmem`, `readShmem`, `close`), `kernelInfo`,
   `qtxAsm(profile, kernel)` (the scheduled assembly qtxc writes), `encodeTmaDescriptor`

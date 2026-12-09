@@ -7,7 +7,7 @@ from pathlib import Path
 import struct
 from typing import Iterable, Mapping, Sequence
 
-from ._native import Session, TRACE_DEBUG, TRACE_TIMELINE, encode_tma_descriptor, kernel_info
+from ._native import Session, TRACE_DEBUG, TRACE_TIMELINE, encode_tma_descriptor, kernel_info, sfu
 
 # `python -m nanosm --state-report LAUNCH.py` sets this: the first machine a
 # launch builds prints its state report (its clocked state by unit and its
@@ -107,6 +107,35 @@ def tma_desc(
     return encode_tma_descriptor(
         base, element_bytes, dims, strides, length, rows, row_dimension, layout_code, int(transposed)
     )
+
+
+def _sfu(name: str, x: float) -> float:
+    word = struct.unpack("<I", struct.pack("<f", x))[0]
+    return struct.unpack("<f", struct.pack("<I", sfu(name, word)))[0]
+
+
+# The special-function unit's four functions, as the machine computes them (its own table,
+# docs/machine.md: not the host's library, and not correctly rounded). `x` is taken as a
+# single-precision value and so is the result. For a launch's reference that follows its
+# kernel bit for bit.
+def ex2(x: float) -> float:
+    """2^x as the machine's `ex2` gives it."""
+    return _sfu("ex2", x)
+
+
+def rcp(x: float) -> float:
+    """1 / x as the machine's `rcp` gives it."""
+    return _sfu("rcp", x)
+
+
+def lg2(x: float) -> float:
+    """log2(x) as the machine's `lg2` gives it."""
+    return _sfu("lg2", x)
+
+
+def rsqrt(x: float) -> float:
+    """1 / sqrt(x) as the machine's `rsqrt` gives it."""
+    return _sfu("rsqrt", x)
 
 
 class Result:
