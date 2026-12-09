@@ -1,0 +1,113 @@
+; Masked cumulative sum along dim=1: OUT[r, c] = sum_{j=0..c} (MASK[r, j] ? X[r, j] : 0)
+; Shape: 64 rows x 256 cols, X and OUT fp32, MASK u32 (0 or 1).
+;
+; Four warps take rows r = w, w + 4, ..., w + 60. Each warp walks a row in
+; sixteen 16-element tiles (one element per lane), running a 4-step Hillis-Steele
+; inclusive scan in shared memory and carrying the lane-15 tile total forward.
+
+.warps 4
+.param ptr X
+.param ptr MASK
+.param ptr OUT
+
+.equ ROWS,       64
+.equ COLS,       256
+.equ TILE_BYTES, 64                   ; 16 elements x 4 bytes
+.equ ROW_STRIDE, 4096                 ; 4 warps x 256 elements x 4 bytes
+
+; Per-warp scratchpad (192 bytes):
+;   [0..31]    8-word leading pad (keeps slot_a - 32 in bounds for masked-off lanes)
+;   [32..95]   buffer A: 16 words (one per lane); lane 15 at +92 holds tile total
+;   [96..127]  8-word mid pad (keeps slot_b - 32 in bounds for masked-off lanes)
+;   [128..191] buffer B: 16 words (one per lane)
+.shmem SCAN[4], bytes=192
+
+        usread %warp, WARP_ID
+        sread  %lane, LANE_ID
+
+        ; Predicates for 16-lane Hillis-Steele steps (d = 1, 2, 4, 8).
+        setp.ge.u32 p1, %lane, 1
+        setp.ge.u32 p2, %lane, 2
+        setp.ge.u32 p3, %lane, 4
+        setp.ge.u32 p4, %lane, 8
+
+        ; Per-warp shared memory base: SCAN + 192 * warp = SCAN + (128 + 64) * warp.
+        ushli  %w128, %warp, 7
+        ushli  %w64, %warp, 6
+        uadd   %wbase, %w128, %w64
+        uaddi  %wbase, %wbase, SCAN
+        uaddi  %wlast, %wbase, 92     ; buffer A word 15: tile total
+
+        shli   %lane4, %lane, 2
+        ur2r   %wbase_v, %wbase
+        add    %base_l, %wbase_v, %lane4
+        addi   %slot_a, %base_l, 32
+        addi   %slot_b, %base_l, 128
+
+        ; Initial global pointers for this warp's first row and lane's column.
+        ld.param.u32 %x_row, [X]
+        ld.param.u32 %m_row, [MASK]
+        ld.param.u32 %o_row, [OUT]
+        ushli  %row_off_u, %warp, 10  ; warp * 1024 bytes per row
+        ur2r   %row_off, %row_off_u
+        add    %init_off, %row_off, %lane4
+        add    %x_row, %x_row, %init_off
+        add    %m_row, %m_row, %init_off
+        add    %o_row, %o_row, %init_off
+
+        umov   %row, %warp
+        mov    %nbr, 0
+
+ROW_LOOP:
+        mov    %carry, 0
+        addi   %xp, %x_row, 0
+        addi   %mp, %m_row, 0
+        addi   %op, %o_row, 0
+        umov   %col, 0
+
+COL_LOOP:
+        ldg    %val, [%xp]
+        ldg    %msk, [%mp]
+
+        ; Zero elements whose mask word is 0.
+        setp.eq.u32 p0, %msk, 0
+@p0     mov    %val, 0
+
+        ; 16-lane Hillis-Steele inclusive scan in shared memory.
+        sts    [%slot_a], %val
+@p1     lds    %nbr, [%slot_a - 4]
+@p1     fadd   %val, %val, %nbr
+        sts    [%slot_b], %val
+@p2     lds    %nbr, [%slot_b - 8]
+@p2     fadd   %val, %val, %nbr
+        sts    [%slot_a], %val
+@p3     lds    %nbr, [%slot_a - 16]
+@p3     fadd   %val, %val, %nbr
+        sts    [%slot_b], %val
+@p4     lds    %nbr, [%slot_b - 32]
+@p4     fadd   %val, %val, %nbr
+        sts    [%slot_a], %val
+
+        ; Add running row carry and store this tile's 16 outputs.
+        fadd   %outv, %val, %carry
+        stg    [%op], %outv
+
+        ; Update running carry with lane 15's tile total.
+        lds.uni %tot, [%wlast]
+        fadd   %carry, %carry, %tot
+
+        addi   %xp, %xp, TILE_BYTES
+        addi   %mp, %mp, TILE_BYTES
+        addi   %op, %op, TILE_BYTES
+        uaddi  %col, %col, 16
+        usetp.lt.u32 p0, %col, COLS
+@p0     bra.uni COL_LOOP
+
+        addi   %x_row, %x_row, ROW_STRIDE
+        addi   %m_row, %m_row, ROW_STRIDE
+        addi   %o_row, %o_row, ROW_STRIDE
+        uaddi  %row, %row, 4
+        usetp.lt.u32 p0, %row, ROWS
+@p0     bra.uni ROW_LOOP
+
+        halt

@@ -1,0 +1,209 @@
+; Numerically stable row-wise softmax: OUT[r, c] = exp(X[r, c] - m_r) / sum_j exp(X[r, j] - m_r)
+; Shape: 64 rows x 256 cols, X and OUT fp32.
+;
+; Four warps take rows r = w, w + 4, ..., w + 60. Each row runs three passes over
+; two 128-element chunks (16 lanes x 8 elements via ldg.v8 / stg.v8):
+;   Pass 1: read X, find row maximum via 16-lane XOR butterfly reduction in RED.
+;   Pass 2: read X, compute ex2((x - m) * log2(e)), stage in bank-conflict-free
+;           EBUF, reduce row sum via RED, take rcp(sum).
+;   Pass 3: read EBUF, scale by rcp(sum), write OUT with stg.v8.
+
+.warps 4
+.param ptr X
+.param ptr OUT
+
+.equ ROWS,        64
+.equ CHUNK_BYTES, 512                 ; 128 fp32 = 16 lanes x 32 B
+.equ ROW_STRIDE,  4096                ; 4 warps x 256 fp32 x 4 B
+
+; Per-warp 16-word butterfly reduction buffer (64-byte aligned so XOR 4/8/16/32
+; stays within the warp's 64-byte slice with 16 distinct banks).
+.shmem RED[4],  bytes=64,   align=64
+; Per-warp staging buffer for 256 unnormalized exp values (2 chunks x 8 words x 16 lanes).
+.shmem EBUF[4], bytes=1024, align=64
+
+.reg %x<8>
+
+        usread %warp, WARP_ID
+        sread  %lane, LANE_ID
+
+        ; Per-warp reduction slot and XOR butterfly partner addresses.
+        ushli  %rbase_u, %warp, 6     ; 64 * warp
+        uaddi  %rbase_u, %rbase_u, RED
+        ur2r   %rbase, %rbase_u
+        shli   %lane4, %lane, 2
+        add    %rslot, %rbase, %lane4
+        xori   %rx1, %rslot, 4
+        xori   %rx2, %rslot, 8
+        xori   %rx4, %rslot, 16
+        xori   %rx8, %rslot, 32
+
+        ; Per-warp EBUF base for this lane: EBUF + 1024 * warp + 4 * lane.
+        ushli  %ebase_u, %warp, 10
+        uaddi  %ebase_u, %ebase_u, EBUF
+        ur2r   %ebase, %ebase_u
+        add    %ebase, %ebase, %lane4
+
+        ; Initial global pointers for this warp's first row and lane's 32-byte sector.
+        ld.param.u32 %x_row, [X]
+        ld.param.u32 %o_row, [OUT]
+        ushli  %row_off_u, %warp, 10  ; warp * 1024 bytes per row
+        ur2r   %row_off, %row_off_u
+        shli   %lane32, %lane, 5      ; lane * 32 bytes per sector
+        add    %init_off, %row_off, %lane32
+        add    %x_row, %x_row, %init_off
+        add    %o_row, %o_row, %init_off
+
+        umov   %log2e, 1.44269504     ; log2(e) in fp32 (0x3fb8aa3b)
+        umov   %neg_inf_u, -inf
+        umov   %row, %warp
+
+ROW_LOOP:
+        ; ---- Pass 1: row maximum ----
+        ur2r   %lmax, %neg_inf_u
+        addi   %xp, %x_row, 0
+        umov   %chunk, 0
+
+MAX_LOOP:
+        ldg.v8 %x0, [%xp]
+        fmax   %t0, %x0, %x1
+        fmax   %t1, %x2, %x3
+        fmax   %t2, %x4, %x5
+        fmax   %t3, %x6, %x7
+        fmax   %t0, %t0, %t1
+        fmax   %t2, %t2, %t3
+        fmax   %t0, %t0, %t2
+        fmax   %lmax, %lmax, %t0
+        addi   %xp, %xp, CHUNK_BYTES
+        uaddi  %chunk, %chunk, 1
+        usetp.lt.u32 p0, %chunk, 2
+@p0     bra.uni MAX_LOOP
+
+        ; 16-lane XOR butterfly max reduction in RED.
+        sts    [%rslot], %lmax
+        lds    %nbr, [%rx1]
+        fmax   %lmax, %lmax, %nbr
+        sts    [%rslot], %lmax
+        lds    %nbr, [%rx2]
+        fmax   %lmax, %lmax, %nbr
+        sts    [%rslot], %lmax
+        lds    %nbr, [%rx4]
+        fmax   %lmax, %lmax, %nbr
+        sts    [%rslot], %lmax
+        lds    %nbr, [%rx8]
+        fmax   %lmax, %lmax, %nbr
+        r2ur   %rmax_u, %lmax
+
+        ; ---- Pass 2: ex2((x - m) * log2(e)) staged into EBUF + row sum ----
+        mov    %lsum, 0
+        addi   %xp, %x_row, 0
+        addi   %ep, %ebase, 0
+        umov   %chunk, 0
+
+EXP_LOOP:
+        ldg.v8 %x0, [%xp]
+        fsub   %x0, %x0, %rmax_u
+        fsub   %x1, %x1, %rmax_u
+        fsub   %x2, %x2, %rmax_u
+        fsub   %x3, %x3, %rmax_u
+        fsub   %x4, %x4, %rmax_u
+        fsub   %x5, %x5, %rmax_u
+        fsub   %x6, %x6, %rmax_u
+        fsub   %x7, %x7, %rmax_u
+
+        fmul   %x0, %x0, %log2e
+        fmul   %x1, %x1, %log2e
+        fmul   %x2, %x2, %log2e
+        fmul   %x3, %x3, %log2e
+        fmul   %x4, %x4, %log2e
+        fmul   %x5, %x5, %log2e
+        fmul   %x6, %x6, %log2e
+        fmul   %x7, %x7, %log2e
+
+        ex2    %x0, %x0
+        ex2    %x1, %x1
+        ex2    %x2, %x2
+        ex2    %x3, %x3
+        ex2    %x4, %x4
+        ex2    %x5, %x5
+        ex2    %x6, %x6
+        ex2    %x7, %x7
+
+        sts    [%ep], %x0
+        sts    [%ep + 64], %x1
+        sts    [%ep + 128], %x2
+        sts    [%ep + 192], %x3
+        sts    [%ep + 256], %x4
+        sts    [%ep + 320], %x5
+        sts    [%ep + 384], %x6
+        sts    [%ep + 448], %x7
+
+        fadd   %s0, %x0, %x1
+        fadd   %s1, %x2, %x3
+        fadd   %s2, %x4, %x5
+        fadd   %s3, %x6, %x7
+        fadd   %s0, %s0, %s1
+        fadd   %s2, %s2, %s3
+        fadd   %s0, %s0, %s2
+        fadd   %lsum, %lsum, %s0
+
+        addi   %xp, %xp, CHUNK_BYTES
+        addi   %ep, %ep, CHUNK_BYTES
+        uaddi  %chunk, %chunk, 1
+        usetp.lt.u32 p0, %chunk, 2
+@p0     bra.uni EXP_LOOP
+
+        ; 16-lane XOR butterfly sum reduction in RED, then reciprocal via SFU.
+        sts    [%rslot], %lsum
+        lds    %nbr, [%rx1]
+        fadd   %lsum, %lsum, %nbr
+        sts    [%rslot], %lsum
+        lds    %nbr, [%rx2]
+        fadd   %lsum, %lsum, %nbr
+        sts    [%rslot], %lsum
+        lds    %nbr, [%rx4]
+        fadd   %lsum, %lsum, %nbr
+        sts    [%rslot], %lsum
+        lds    %nbr, [%rx8]
+        fadd   %lsum, %lsum, %nbr
+        rcp    %inv_v, %lsum
+        r2ur   %inv_u, %inv_v
+
+        ; ---- Pass 3: normalize from EBUF and store OUT ----
+        addi   %ep, %ebase, 0
+        addi   %op, %o_row, 0
+        umov   %chunk, 0
+
+NORM_LOOP:
+        lds    %x0, [%ep]
+        lds    %x1, [%ep + 64]
+        lds    %x2, [%ep + 128]
+        lds    %x3, [%ep + 192]
+        lds    %x4, [%ep + 256]
+        lds    %x5, [%ep + 320]
+        lds    %x6, [%ep + 384]
+        lds    %x7, [%ep + 448]
+
+        fmul   %x0, %x0, %inv_u
+        fmul   %x1, %x1, %inv_u
+        fmul   %x2, %x2, %inv_u
+        fmul   %x3, %x3, %inv_u
+        fmul   %x4, %x4, %inv_u
+        fmul   %x5, %x5, %inv_u
+        fmul   %x6, %x6, %inv_u
+        fmul   %x7, %x7, %inv_u
+
+        stg.v8 [%op], %x0
+        addi   %ep, %ep, CHUNK_BYTES
+        addi   %op, %op, CHUNK_BYTES
+        uaddi  %chunk, %chunk, 1
+        usetp.lt.u32 p0, %chunk, 2
+@p0     bra.uni NORM_LOOP
+
+        addi   %x_row, %x_row, ROW_STRIDE
+        addi   %o_row, %o_row, ROW_STRIDE
+        uaddi  %row, %row, 4
+        usetp.lt.u32 p0, %row, ROWS
+@p0     bra.uni ROW_LOOP
+
+        halt

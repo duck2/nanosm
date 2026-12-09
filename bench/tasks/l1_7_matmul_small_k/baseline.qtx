@@ -1,0 +1,151 @@
+; Matrix multiply C = A @ B, M=128, N=128, K=64 (A, B fp16 via TMA; C fp32).
+;
+; Single-warp non-pipelined TMA + Tensor Core baseline. Walks the 2 x 2 grid of
+; 64x64 output tiles; for each tile, loads k = 0..31 with tma.load.2d, runs four
+; m64n64k8 commands, commits and waits, repeats for k = 32..63, then drains ACC
+; to C using acc.ld.v8 and stg.v8.
+
+.warps 1
+.param desc ADESC
+.param desc BDESC
+.param ptr  C
+
+.mbar  TILE_LANDED, expect 1
+.mbar  MMA_DONE,    expect 1
+
+.shmem ABUF, rows=64, cols=32, elem=2
+.shmem BBUF, rows=64, cols=32, elem=2
+.tmem  ACC,  rows=64, cols=64
+
+.reg   %c<8>, %d<8>
+.ureg  %ac<2>, %bc<2>
+
+.equ M,             128
+.equ N,             128
+.equ C_ROW_BYTES,   512               ; 128 fp32 per row of C
+.equ ROW16_BYTES,   8192              ; 16 rows of C
+.equ ROW32_BYTES,   16384             ; 32 rows of C
+.equ ROW48_BYTES,   24576             ; 48 rows of C
+
+        sread  %lane, LANE_ID
+        shli   %lane_row, %lane, 9    ; lane * 512 bytes
+        ld.param.u32 %c_base, [C]
+        add    %c_base, %c_base, %lane_row
+
+        umov   %abuf, ABUF
+        umov   %bbuf, BBUF
+        umov   %acc, ACC
+        umov   %landed, TILE_LANDED
+        umov   %done, MMA_DONE
+        umov   %tma_par, 0
+        umov   %mma_par, 0
+
+        umov   %m_start, 0
+M_LOOP:
+        umov   %n_start, 0
+N_LOOP:
+        ; ---- K-chunk 0: k = 0..31 ----
+        umov   %ac0, 0
+        umov   %ac1, %m_start
+        umov   %bc0, %n_start
+        umov   %bc1, 0
+        mbar.arrive.expect_tx [%landed], ABUF.bytes + BBUF.bytes
+        tma.load.2d [%abuf], [ADESC, %ac0], [%landed]
+        tma.load.2d [%bbuf], [BDESC, %bc0], [%landed]
+
+TMA_WAIT0:
+        mbar.try_wait p1, [%landed], %tma_par
+@!p1    bra.uni TMA_WAIT0
+        uxori  %tma_par, %tma_par, 1
+
+        umov   %ap, ABUF
+        umov   %bp, BBUF
+        mma.async.init.m64n64k8 [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m64n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m64n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m64n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        mma.commit [%done]
+
+MMA_WAIT0:
+        mbar.try_wait p1, [%done], %mma_par
+@!p1    bra.uni MMA_WAIT0
+        uxori  %mma_par, %mma_par, 1
+
+        ; ---- K-chunk 1: k = 32..63 ----
+        umov   %ac0, 32
+        umov   %ac1, %m_start
+        umov   %bc0, %n_start
+        umov   %bc1, 32
+        mbar.arrive.expect_tx [%landed], ABUF.bytes + BBUF.bytes
+        tma.load.2d [%abuf], [ADESC, %ac0], [%landed]
+        tma.load.2d [%bbuf], [BDESC, %bc0], [%landed]
+
+TMA_WAIT1:
+        mbar.try_wait p1, [%landed], %tma_par
+@!p1    bra.uni TMA_WAIT1
+        uxori  %tma_par, %tma_par, 1
+
+        umov   %ap, ABUF
+        umov   %bp, BBUF
+        mma.async.m64n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m64n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m64n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m64n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        mma.commit [%done]
+
+MMA_WAIT1:
+        mbar.try_wait p1, [%done], %mma_par
+@!p1    bra.uni MMA_WAIT1
+        uxori  %mma_par, %mma_par, 1
+
+        ; ---- Drain 64x64 accumulator tile to C[m_start..+64, n_start..+64] ----
+        ushli  %m_bytes, %m_start, 9
+        ushli  %n_bytes, %n_start, 2
+        uadd   %tile_off_u, %m_bytes, %n_bytes
+        ur2r   %tile_off, %tile_off_u
+        add    %out, %c_base, %tile_off
+
+        umov   %t0, ACC
+        uaddi  %t1, %t0, 16 * ACC.row_words
+        uaddi  %t2, %t0, 32 * ACC.row_words
+        uaddi  %t3, %t0, 48 * ACC.row_words
+        uaddi  %t0_end, %t0, ACC.row_words
+
+OUT_LOOP:
+        acc.ld.v8 %c0, [%t0, ACC.row_words]
+        acc.ld.v8 %d0, [%t1, ACC.row_words]
+        stg.v8 [%out], %c0
+        stg.v8 [%out + ROW16_BYTES], %d0
+        acc.ld.v8 %c0, [%t2, ACC.row_words]
+        acc.ld.v8 %d0, [%t3, ACC.row_words]
+        stg.v8 [%out + ROW32_BYTES], %c0
+        stg.v8 [%out + ROW48_BYTES], %d0
+        uaddi  %t0, %t0, 8
+        uaddi  %t1, %t1, 8
+        uaddi  %t2, %t2, 8
+        uaddi  %t3, %t3, 8
+        addi   %out, %out, 32
+        usetp.lt.u32 p2, %t0, %t0_end
+@p2     bra.uni OUT_LOOP
+
+        uaddi  %n_start, %n_start, 64
+        usetp.lt.u32 p2, %n_start, N
+@p2     bra.uni N_LOOP
+
+        uaddi  %m_start, %m_start, 64
+        usetp.lt.u32 p2, %m_start, M
+@p2     bra.uni M_LOOP
+
+        halt
