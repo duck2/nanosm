@@ -1,0 +1,146 @@
+; 1D Convolution: OUT[t, oc] = sum_{dx=0..2} sum_{ic=0..63} X[t + dx, ic] * W[dx, ic, oc]
+; Shape: batch=1, C_in=64, C_out=128, K_w=3, stride=1, padding=0, dilation=1, bias=False,
+;        L_in=258, L_out=256 (X, W fp16 via TMA; OUT fp32).
+;
+; Single-warp non-pipelined output-stationary baseline. Walks the 4 x 2 grid of
+; 64x64 output tiles (t0 = 0, 64, 128, 192; oc = 0, 64); for each tile, loops
+; over dx = 0, 1, 2: TMA-loads 64x64 X slice at (0, t0 + dx) and 64x64
+; transposed W slice at (oc, 0, dx), runs eight m64n64k8 commands (.init on
+; dx == 0, accumulate on dx > 0), commits and waits, then drains ACC to OUT
+; using acc.ld.v8 and stg.v8.
+
+.warps 1
+.param desc XDESC
+.param desc WDESC
+.param ptr  OUT
+
+.mbar  TILE_LANDED, expect 1
+.mbar  MMA_DONE,    expect 1
+
+.shmem XBUF, rows=64, cols=64, elem=2
+.shmem WBUF, rows=64, cols=64, elem=2
+.tmem  ACC,  rows=64, cols=64
+
+.reg   %c<8>, %d<8>
+.ureg  %xc<2>, %wc<3>
+
+.equ L_OUT,         256
+.equ C_OUT,         128
+.equ K_W,           3
+.equ ROW16_BYTES,   8192              ; 16 rows of OUT (16 x 128 x 4 B)
+.equ ROW32_BYTES,   16384             ; 32 rows of OUT
+.equ ROW48_BYTES,   24576             ; 48 rows of OUT
+
+        sread  %lane, LANE_ID
+        shli   %lane_row, %lane, 9    ; lane * 512 bytes (128 fp32 per row)
+        ld.param.u32 %out_base, [OUT]
+        add    %out_base, %out_base, %lane_row
+
+        umov   %xbuf, XBUF
+        umov   %wbuf, WBUF
+        umov   %acc, ACC
+        umov   %landed, TILE_LANDED
+        umov   %done, MMA_DONE
+        umov   %tma_par, 0
+        umov   %mma_par, 0
+
+        umov   %t0, 0
+T_LOOP:
+        umov   %oc, 0
+OC_LOOP:
+        umov   %dx, 0
+DX_LOOP:
+        umov   %xc0, 0
+        uadd   %xc1, %t0, %dx
+        umov   %wc0, %oc
+        umov   %wc1, 0
+        umov   %wc2, %dx
+        mbar.arrive.expect_tx [%landed], XBUF.bytes + WBUF.bytes
+        tma.load.2d [%xbuf], [XDESC, %xc0], [%landed]
+        tma.load.3d [%wbuf], [WDESC, %wc0], [%landed]
+
+TMA_WAIT:
+        mbar.try_wait p1, [%landed], %tma_par
+@!p1    bra.uni TMA_WAIT
+        uxori  %tma_par, %tma_par, 1
+
+        umov   %xp, XBUF
+        umov   %wp, WBUF
+        usetp.eq.u32 p2, %dx, 0
+@p2     bra.uni FIRST_DX
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        bra.uni AFTER_FIRST_DX
+FIRST_DX:
+        mma.async.init.m64n64k8 [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+AFTER_FIRST_DX:
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        mma.commit [%done]
+
+MMA_WAIT:
+        mbar.try_wait p1, [%done], %mma_par
+@!p1    bra.uni MMA_WAIT
+        uxori  %mma_par, %mma_par, 1
+
+        uaddi  %dx, %dx, 1
+        usetp.lt.u32 p2, %dx, K_W
+@p2     bra.uni DX_LOOP
+
+        ; ---- Drain 64x64 accumulator tile to OUT[t0..+64, oc..+64] ----
+        ushli  %t_bytes, %t0, 9
+        ushli  %oc_bytes, %oc, 2
+        uadd   %tile_off_u, %t_bytes, %oc_bytes
+        ur2r   %tile_off, %tile_off_u
+        add    %out, %out_base, %tile_off
+
+        umov   %a0, ACC
+        uaddi  %a1, %a0, 16 * ACC.row_words
+        uaddi  %a2, %a0, 32 * ACC.row_words
+        uaddi  %a3, %a0, 48 * ACC.row_words
+        uaddi  %a0_end, %a0, ACC.row_words
+
+OUT_LOOP:
+        acc.ld.v8 %c0, [%a0, ACC.row_words]
+        acc.ld.v8 %d0, [%a1, ACC.row_words]
+        stg.v8 [%out], %c0
+        stg.v8 [%out + ROW16_BYTES], %d0
+        acc.ld.v8 %c0, [%a2, ACC.row_words]
+        acc.ld.v8 %d0, [%a3, ACC.row_words]
+        stg.v8 [%out + ROW32_BYTES], %c0
+        stg.v8 [%out + ROW48_BYTES], %d0
+        uaddi  %a0, %a0, 8
+        uaddi  %a1, %a1, 8
+        uaddi  %a2, %a2, 8
+        uaddi  %a3, %a3, 8
+        addi   %out, %out, 32
+        usetp.lt.u32 p2, %a0, %a0_end
+@p2     bra.uni OUT_LOOP
+
+        uaddi  %oc, %oc, 64
+        usetp.lt.u32 p2, %oc, C_OUT
+@p2     bra.uni OC_LOOP
+
+        uaddi  %t0, %t0, 64
+        usetp.lt.u32 p2, %t0, L_OUT
+@p2     bra.uni T_LOOP
+
+        halt

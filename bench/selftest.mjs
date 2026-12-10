@@ -1,4 +1,4 @@
-// Self-test for the nanosm KernelBench harness and all Step 1 tasks.
+// Self-test for the nanosm KernelBench harness and all registered tasks.
 //
 // Verifies:
 //   1. Every task's baseline.qtx passes all 5 cases + both jittered profiles,
@@ -8,12 +8,15 @@
 //      and emits zero semicolons in its formatted verdict.
 //   3. Static opaque descriptor checker rejects all forbidden forms (lds.uni,
 //      lds, sts, umov, mov, add, uadd, ld.param.u32, .equ alias, arithmetic
-//      inside tma.load) while allowing valid tma.load.2d, comments, and %reg.
+//      inside tma.load) while allowing valid tma.load.2d, tma.load.3d,
+//      comments, and %reg.
+//   4. Static .param signature checker (checkSignature) accepts exact matches
+//      and rejects wrong count, type, name, and order.
 
 import { readFileSync } from "node:fs";
 import { basename } from "node:path";
 
-import { checkOpaqueDescriptors, plain } from "./lib.mjs";
+import { checkOpaqueDescriptors, checkSignature, plain } from "./lib.mjs";
 import { formatVerdict, judgeKernel, loadBaseProfile, loadNanosm, TASKS } from "./run.mjs";
 
 function assertNoSemicolon(label, text) {
@@ -22,7 +25,7 @@ function assertNoSemicolon(label, text) {
     }
 }
 
-function runStaticChecks() {
+function runStaticChecks(profileText) {
     const descNames = ["ADESC", "BDESC"];
     const badCases = [
         ["lds.uni direct", ".param desc ADESC\nlds.uni %r, [ADESC]\n"],
@@ -41,6 +44,7 @@ function runStaticChecks() {
 
     const goodCases = [
         ["valid tma.load.2d", ".param desc ADESC\ntma.load.2d [%abuf], [ADESC, %ac0], [%landed]\n"],
+        ["valid tma.load.3d", ".param desc ADESC\ntma.load.3d [%abuf], [ADESC, %ac0], [%landed]\n"],
         ["comments mention ADESC", "; ADESC comment\n// ADESC comment\n/* ADESC\nBDESC */\n.param desc ADESC\n"],
         ["register %ADESC", ".param desc ADESC\nmov %ADESC, 1\n"],
         ["prefix MY_ADESC", ".param desc ADESC\n.equ MY_ADESC, 4\nmov %x, MY_ADESC\n"],
@@ -63,10 +67,58 @@ function runStaticChecks() {
             failed++;
         }
     }
+
+    const expectedSig = [["desc", "ADESC"], ["desc", "BDESC"], ["ptr", "C"]];
+    const sigOk = checkSignature(
+        { params: [{ type: "desc", name: "ADESC" }, { type: "desc", name: "BDESC" }, { type: "ptr", name: "C" }] },
+        expectedSig
+    );
+    if (!sigOk.ok) {
+        console.log(plain(`FAIL static signature (exact match): false positive: ${sigOk.detail}`));
+        failed++;
+    }
+    const badSigs = [
+        ["missing param", { params: [{ type: "desc", name: "ADESC" }, { type: "ptr", name: "C" }] }],
+        ["extra param", { params: [{ type: "desc", name: "ADESC" }, { type: "desc", name: "BDESC" }, { type: "ptr", name: "C" }, { type: "u32", name: "N" }] }],
+        ["wrong type", { params: [{ type: "ptr", name: "ADESC" }, { type: "desc", name: "BDESC" }, { type: "ptr", name: "C" }] }],
+        ["wrong name", { params: [{ type: "desc", name: "ADESC" }, { type: "desc", name: "BDESC" }, { type: "ptr", name: "OUT" }] }],
+        ["swapped order", { params: [{ type: "desc", name: "BDESC" }, { type: "desc", name: "ADESC" }, { type: "ptr", name: "C" }] }],
+    ];
+    for (const [label, info] of badSigs) {
+        const chk = checkSignature(info, expectedSig);
+        if (chk.ok || chk.name !== "Signature") {
+            console.log(plain(`FAIL static signature (${label}): unexpectedly allowed or wrong check name`));
+            failed++;
+        } else {
+            assertNoSemicolon(`static sig ${label}`, chk.detail);
+        }
+    }
+
+    const badSigKernel = `.warps 1
+.param ptr X
+.param ptr WRONG_NAME
+        halt
+`;
+    const badSigOutcome = judgeKernel({
+        task: "l1_23_softmax",
+        kernel: badSigKernel,
+        name: "bad_signature.qtx",
+        profileText,
+    });
+    const badSigVerdict = formatVerdict(badSigOutcome);
+    assertNoSemicolon("static badSig verdict", badSigVerdict);
+    if (badSigOutcome.pass || badSigOutcome.failCheck !== "Signature") {
+        console.log(plain(`FAIL static signature (judgeKernel e2e): expected failCheck 'Signature', got '${badSigOutcome.failCheck}'`));
+        failed++;
+    }
+
     const sanitized = plain("a; b ; c\n; d");
     assertNoSemicolon("plain()", sanitized);
     if (failed === 0) {
-        console.log(`PASS static checks (${badCases.length} rejects, ${goodCases.length} allows, plain() ok)`);
+        console.log(
+            `PASS static checks (${badCases.length} desc rejects, ${goodCases.length} desc allows, ` +
+            `${badSigs.length + 1} sig rejects, 1 sig allow, plain() ok)`
+        );
     }
     return failed;
 }
@@ -76,7 +128,7 @@ async function main() {
     const profileText = loadBaseProfile();
     let failures = 0;
 
-    failures += runStaticChecks();
+    failures += runStaticChecks(profileText);
 
     for (const entry of Object.values(TASKS)) {
         const mod = entry.module;

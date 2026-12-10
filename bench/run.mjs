@@ -17,8 +17,10 @@ import { parseArgs } from "node:util";
 
 import * as nanosm from "../web/nanosm.mjs";
 import { checkOpaqueDescriptors, checkSignature, jitterProfile, plain } from "./lib.mjs";
-import * as taskMaskedCumsum from "./tasks/l1_93_masked_cumsum/launch.mjs";
 import * as taskMatmulSmallK from "./tasks/l1_7_matmul_small_k/launch.mjs";
+import * as taskMatmulLargeK from "./tasks/l1_6_matmul_large_k/launch.mjs";
+import * as taskSdpa from "./tasks/l1_97_scaled_dot_product_attention/launch.mjs";
+import * as taskConv1d from "./tasks/l1_67_conv_1d/launch.mjs";
 import * as taskSoftmax from "./tasks/l1_23_softmax/launch.mjs";
 
 export const BENCH_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -27,17 +29,29 @@ export const DEFAULT_PROFILE_PATH = join(ROOT_DIR, "profiles", "nanosm-v0.json")
 export const JITTER_MODES = ["jitter-fast", "jitter-slow"];
 
 export const TASKS = {
-    l1_93_masked_cumsum: {
-        id: "l1_93_masked_cumsum",
-        module: taskMaskedCumsum,
-        baselinePath: join(BENCH_DIR, "tasks", "l1_93_masked_cumsum", "baseline.qtx"),
-        baselineCycles: 393746,
-    },
     l1_7_matmul_small_k: {
         id: "l1_7_matmul_small_k",
         module: taskMatmulSmallK,
         baselinePath: join(BENCH_DIR, "tasks", "l1_7_matmul_small_k", "baseline.qtx"),
         baselineCycles: 43594,
+    },
+    l1_6_matmul_large_k: {
+        id: "l1_6_matmul_large_k",
+        module: taskMatmulLargeK,
+        baselinePath: join(BENCH_DIR, "tasks", "l1_6_matmul_large_k", "baseline.qtx"),
+        baselineCycles: 441380,
+    },
+    l1_97_scaled_dot_product_attention: {
+        id: "l1_97_scaled_dot_product_attention",
+        module: taskSdpa,
+        baselinePath: join(BENCH_DIR, "tasks", "l1_97_scaled_dot_product_attention", "baseline.qtx"),
+        baselineCycles: 272852,
+    },
+    l1_67_conv_1d: {
+        id: "l1_67_conv_1d",
+        module: taskConv1d,
+        baselinePath: join(BENCH_DIR, "tasks", "l1_67_conv_1d", "baseline.qtx"),
+        baselineCycles: 189036,
     },
     l1_23_softmax: {
         id: "l1_23_softmax",
@@ -345,7 +359,7 @@ async function runAllBaselines({ asJson }) {
         }));
     } else {
         const header = [
-            padRight("TASK", 22),
+            padRight("TASK", 36),
             padRight("STATUS", 6),
             padLeft("CYCLES", 9),
             padLeft("WARPS", 6),
@@ -362,7 +376,7 @@ async function runAllBaselines({ asJson }) {
             const absStr = o.maxAbsErr !== null ? o.maxAbsErr.toExponential(2) : "-";
             const relStr = o.maxRelErr !== null ? o.maxRelErr.toExponential(2) : "-";
             const line = [
-                padRight(o.task, 22),
+                padRight(o.task, 36),
                 padRight(o.pass ? "PASS" : "FAIL", 6),
                 padLeft(o.cycles ?? "-", 9),
                 padLeft(o.warps ?? "-", 6),
