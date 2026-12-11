@@ -7,10 +7,7 @@ namespace {
 
 using namespace nanosm_test;
 
-// Issue to dependent issue behind a uniform-register writer (umov, usread,
-// u* arithmetic, r2ur): visible issue_to_urf_visible after the writer's
-// issue, sampled issue_to_urf_sample after the reader's (src/timing.hpp; 4 at
-// canonical, where alu_distance is 6).
+// Issue to dependent issue behind a uniform-register writer (umov, usread, u* arithmetic, r2ur).
 uint64_t uniform_distance(const nanosm::DeviceProfile& profile) {
     return nanosm::issue_to_urf_visible(profile) - nanosm::issue_to_urf_sample;
 }
@@ -35,7 +32,7 @@ std::string describe(const std::vector<RmwSlice>& rmws) {
 }
 
 // An atomic: an RMW-engine operation whose "atomic RMW" slice runs from its
-// START (the store pause begins) to its write grant + 1; inside it, its read
+// START (the store pause begins) to its write grant + 1. Inside it, its read
 // and its write are the "rmw" grants on A-read and A-write.
 struct AtomicSlice {
     uint64_t start = 0;
@@ -113,8 +110,8 @@ AtomicSlice one_atomic(const nanosm::Machine& machine, const std::string& what) 
     return atomics.front();
 }
 
-// One read at g, the old word at the port output at a = g + D + Lb, the write
-// granted at w = a + C, the slice ending at w + 1. `read` is the expected g.
+// An atomic's slice has one read, at `read`, one write the read-return and compute cycles later,
+// and ends the cycle after that write grant.
 void require_atomic_timeline(const AtomicSlice& atomic, const nanosm::DeviceProfile& profile, uint64_t read,
     const std::string& what) {
     const uint64_t w = read + profile.shmem_port_a_depth + profile.shmem_read_latency_cycles +
@@ -142,9 +139,8 @@ const std::array<std::pair<nanosm::Opcode, const char*>, 4> atomic_ops = {{
     {nanosm::Opcode::atom_exch_uni, "atom.exch.uni"},
 }};
 
-// A one-dimensional TMA load of 16 words (gmem 0, pattern_word) at
-// descriptor 5120, completing into an mbar at 4104 that expects one arrival
-// and no bytes yet; shmem otherwise zero.
+// A launch with a one-dimensional TMA descriptor over a pattern in gmem, and the mbar its load
+// completes into, which expects one arrival and no bytes yet.
 nanosm::Launch tma_into_an_arrival_mbar() {
     auto launch = launch_warps(1);
     auto& shmem = image_bytes(launch.test_shmem, 8192);
@@ -156,25 +152,9 @@ nanosm::Launch tma_into_an_arrival_mbar() {
 
 } // namespace
 
-// The global store pause. An RMW that STARTS while a store transaction is
-// under way lets that store keep its rounds and reads the cycle after its
-// last round (matched D lands the store's last write before the RMW's
-// sample). From its start to its write grant w = read + D + Lb + C no new
-// store round is granted; a paused store is granted at w + 1 -- one cycle
-// after the RMW's final write GRANT, not after its commit -- and still reaches
-// the RAM after the RMW's write (the mbar lands at the edge of w + D, the
-// store's first round at w + 1 + D). Reads continue meanwhile. store_paused
-// counts the cycles a store waits in the write side's serve stage under the
-// pause.
-//   One warp, D = 2 and 3: sts X (sixteen rounds, one bank) granted from g,
-//   the event held from g + 4; the younger sts Y, issued right after X (the
-//   write side keeps their order), enters serve after X's last grant and
-//   waits there from g + 16 to w.
-//   Two warps, each a sixteen-round sts then an lds of other words: the event
-//   is held from g + 2 (warp 0's first round g); warp 0's lds, ordered behind
-//   its sts until its last round (admitted the cycle after), is granted from
-//   read + issue_to_shmem_grant, during the RMW; warp 1's sts, behind warp
-//   0's on the write side, waits in serve from g + 16 to w.
+// The store pause: an RMW that starts during a store transaction reads after the store's last
+// round, no new store round is granted until its write grant, and reads go on meanwhile. One warp
+// with two stores at two port depths, then two warps with a store and a load each.
 TEST(Rmw, store_pause_sequence) {
     for (const uint32_t d : {2u, 3u}) {
         auto profile = canonical_profile();
@@ -190,7 +170,7 @@ TEST(Rmw, store_pause_sequence) {
             sts [r0 + 12], r5 {pred=PT, stall=0, set=sb1, wait=-}
             halt {pred=PT, stall=0, set=-, wait=sb0|sb1}
         )", 1, event_mbars());
-        // X issues after sread -> shli and the mov's r5 (2 alu_distance + 1).
+        // X is the first sts and Y the second. X issues once r0 and r5 have landed.
         const auto x = nanosm::fetch_to_issue + 2 * alu_distance(profile) + 1;
         const auto g = x + issue_to_shmem_grant(profile, true);
         run_until(*machine, g + 4);
@@ -261,15 +241,8 @@ TEST(Rmw, store_pause_sequence) {
     require_lanes(*machine, 6, [](uint32_t lane) { return 0x100 + 16 * lane + 2; }, "two warps: lds data");
 }
 
-// Reads continue during an RMW. The host's event is placed at the cycle the
-// lds.uni would be granted, e = its issue + issue_to_shmem_grant (nothing
-// waits on A: the RMW starts and reads at e, before the lds.uni); its write
-// is granted at e + D + Lb + C. In between A-read serves warp 0's lds.uni (e +
-// 1), the TMA's descriptor read (e + 2: the tma's command reaches the TMA at
-// its issue + 3) and warp 0's probe (e + 3: it reads a uniform register, so
-// issue refuses it in the cycle after the tma, whose coordinate round holds
-// the URF read ports; it issues at e and is granted issue_to_shmem_grant
-// later).
+// Reads continue during an RMW: between the read and the write of a host event's RMW, A-read
+// serves an lds.uni, the TMA's descriptor read and a probe.
 TEST(Rmw, reads_during_an_rmw) {
     const auto& profile = canonical_profile();
     auto launch = launch_warps(1);
@@ -278,8 +251,7 @@ TEST(Rmw, reads_during_an_rmw) {
     write_mbar(shmem, event_mbar, mbar_state(1, 0, 64));
     write_rank1_tma(shmem, 5120, 0, 16, 4104);
     fill_pattern(image_bytes(launch.gmem_image, 64), 0, 16, 0);
-    // The TMA's operands: buffer at 1024, completing into 4104, coordinate 0.
-    // The lds.uni's base ur1 is never written (0); the probe's mbar is in ur12.
+    // The lds.uni's base ur1 is never written: it is zero.
     nanosm::Machine machine(profile, hand_assemble(hand_asm(profile, one_tma_operands(1024) + R"(
         umov ur12, 4104
         mov r25, 0
@@ -288,7 +260,7 @@ TEST(Rmw, reads_during_an_rmw) {
         mbar.test_wait p0, [ur12], 0
         halt {pred=PT, stall=0, set=-, wait=sb0}
     )"), profile), std::move(launch), nanosm::TraceOptions{.timeline = true, .debug = true});
-    // The lds.uni is the sixth instruction, issued at fetch_to_issue + 5.
+    // e: the cycle the lds.uni, the sixth instruction, would be granted with no event.
     const uint64_t e = nanosm::fetch_to_issue + 5 + issue_to_shmem_grant(profile);
     run_until(machine, e);
     host_rmw_event(machine);
@@ -307,13 +279,8 @@ TEST(Rmw, reads_during_an_rmw) {
     for (uint32_t i = 0; i < 16; ++i) require(machine.read_shmem_u32(1024 + 4 * i) == pattern_word(i), "TMA data");
 }
 
-// A read of the mbar that samples in the cycle the RMW's write reaches the
-// RAM sees the OLD word (READ_FIRST). The host's event's RMW reads at k and
-// has its write granted at w = k + D + Lb + C, landing at w + D. Warp 0's
-// test_wait, placed by its stall count, is granted at g and samples at g + D:
-// it sees the new phase iff g > w; granted at w itself it reads the old phase.
-// Its earliest grant (it needs the umov's ur4 -- uniform_distance -- then its
-// dispatch) is one cycle before w, so stalls 0..8 cross w.
+// A test_wait swept by its stall across an RMW's write grant: granted before it or in the same
+// cycle it reads the old phase, granted after it the new one.
 TEST(Rmw, read_first_at_rmw_write) {
     const auto& profile = canonical_profile();
     const uint64_t rmw = read_return(profile) + profile.shmem_rmw_compute_cycles;
@@ -344,15 +311,9 @@ TEST(Rmw, read_first_at_rmw_write) {
     require(sides == std::set<int>{-1, 0, 1}, "the sweep did not cross the RMW's write-grant cycle");
 }
 
-// The alternation between RMW starts and store transactions: whenever both
-// wait, the one that did not start last goes. The host keeps the TMA's event
-// register full (eight complete_tx, one refilled as soon as the RMW engine
-// takes the last); warp 0 issues eight one-round sts on the same words, which
-// the write side serves in order, one entering serve every Lr + 1 cycles (its
-// collect stage). The waiting store starts at w + 1 (the RMW's write grant +
-// 1) and the next RMW at w + 2, reading at once: from the first store on the
-// starts go S, R, S, R, ... -- back-to-back RMWs do not starve the stores --
-// and no store round is granted between an RMW's read and its write.
+// RMW starts and store transactions alternate when both wait: the host keeps the TMA's event
+// register full while a warp issues stores, neither starves, and no store round is granted
+// between an RMW's read and its write.
 TEST(Rmw, rmw_store_alternation) {
     const auto& profile = canonical_profile();
     std::string stores;
@@ -384,8 +345,7 @@ TEST(Rmw, rmw_store_alternation) {
     std::sort(starts.begin(), starts.end());
     std::string order;
     for (const auto& [cycle, kind] : starts) order += kind;
-    // From the first store until the host's last event the starts alternate:
-    // a store at an RMW's write grant + 1, the next RMW the cycle after.
+    // From the first store until the host's last event the starts alternate.
     const auto first_store = order.find('S');
     const auto last_rmw = order.rfind('R');
     require(first_store != std::string::npos && first_store > 0 && first_store + 2 < last_rmw,
@@ -408,27 +368,14 @@ TEST(Rmw, rmw_store_alternation) {
     require_lanes(shmem_lanes(*machine, 2048), 0x33, "store data");
 }
 
-// A SIMT RMW and its warp's own stores: both on the write side, which keeps
-// them in order, so the arrive issues at once and takes the engine only
-// after the sts's last round (its own store pause can never hold the sts: no
-// deadlock). Across the sides the order waits at issue. g = issue_to_shmem_grant
-// of an lds / sts, u = of an arrive.
-//   Paused sts: the host's event is placed as the sts issues (at s; its RMW
-//   reads at k = s + 1 and writes at w = k + D + Lb + C), and its pause holds
-//   the sts in serve until w: granted w + 1 .. w + 16. The arrive issues at
-//   s + 1, waits behind the sts, enters serve after its last grant and
-//   starts (reads) at w + 17.
-//   sts, lds, arrive, all lanes on one bank, at canonical and two
-//   noncanonical depths: the sts's rounds s + g .. s + g + 15; the lds over
-//   the same words, ordered behind it from s + 1 (g + 15 cycles: its warp's
-//   unserviced write), is admitted at s + g + 16, granted from s + 2g + 16
-//   and reads the stored words; the arrive, ordered behind the lds (again
-//   g + 15 cycles: its unserviced read), is admitted at s + 2g + 32 and read
-//   at s + 2g + 32 + u.
+// An arrive behind its own warp's sts issues at once and takes the RMW engine only after the
+// store's last round, here with a host event's RMW pausing that store. Then sts, lds, arrive at
+// several shmem depths: each waits at issue for the one before it, which is on the other side.
 TEST(Rmw, simt_rmw_waits_for_own_stores) {
     {
         const auto& profile = canonical_profile();
-        const uint64_t rmw = read_return(profile) + profile.shmem_rmw_compute_cycles; // read to write
+        // From an RMW's read to its write.
+        const uint64_t rmw = read_return(profile) + profile.shmem_rmw_compute_cycles;
         const uint64_t g = issue_to_shmem_grant(profile, true);
         auto machine = debug_machine(profile, R"(
             sread r0, LANE_ID
@@ -439,7 +386,6 @@ TEST(Rmw, simt_rmw_waits_for_own_stores) {
             mbar.arrive [ur4]
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )", 1, {{event_mbar, mbar_state(1, 0, 64)}, {4160, mbar_state(2, 2)}});
-        // The sts needs the mov's r5: sread, shli, then 2 alu_distance + 2.
         const uint64_t s = nanosm::fetch_to_issue + 2 * alu_distance(profile) + 2;
         const uint64_t k = s + 1;
         const uint64_t w = k + rmw;
@@ -481,7 +427,7 @@ TEST(Rmw, simt_rmw_waits_for_own_stores) {
         machine->run();
         const auto g = issue_to_shmem_grant(profile, true);
         const auto u = issue_to_shmem_grant(profile);
-        const auto s = nanosm::fetch_to_issue + 2 + 2 * alu_distance(profile); // sread, shli; umov ur4, mov r5; the sts
+        const auto s = nanosm::fetch_to_issue + 2 + 2 * alu_distance(profile);
         const auto issues = " | issues" + issue_log(*machine);
         require_eq(issued_at(*machine, 4 * 8), std::vector<uint64_t>{s}, what + "the sts's issue (s)", ":" + issues);
         require_eq(grant_cycles(*machine, "A-write", "simt"), sixteen_rounds(s + g), what + "sts rounds (from s + g)",
@@ -504,22 +450,9 @@ TEST(Rmw, simt_rmw_waits_for_own_stores) {
     }
 }
 
-// The RMW engine's admission (implementer choice): the write side (its serve
-// stage's barrier change or atomic) and the engines' event registers
-// alternate by class -- the class that did not start last goes; at the first
-// tie, SIMT. Admission reads registered state.
-//   Fairness: the host keeps the TMA's event register full (zero-byte
-//   complete_tx events on 4168, which change nothing) while warps 0 and 1
-//   issue two mbar.arrive each on 4160 (while one's arrive runs, the next
-//   waits in the write side's serve stage). Feeding starts one busy period
-//   before the first arrive is held (at its issue + issue_to_shmem_grant), so
-//   the starts alternate TMA, SIMT, ... one busy period apart: an endless
-//   supply of engine events cannot starve the warps.
-//   First tie: an mma.commit issued at m presents its arrive into the MMA's
-//   event register at P = m + issue_to_dispatch + 1, the cycle before the
-//   warp's mbar.arrive (issued at m + 2) reaches the write side's serve stage
-//   (m + 2 + issue_to_shmem_grant); both are held at P + 1, the SIMT arrive
-//   is served first and the commit's a busy period later.
+// The RMW engine's admission alternates between the warps' write side and the engines' event
+// registers: a host that keeps the TMA's event register full does not starve two warps' arrives,
+// and at the first tie between a warp's arrive and an mma.commit's the warp's goes first.
 TEST(Rmw, rmw_admission_fairness) {
     const auto& profile = canonical_profile();
     const auto busy = rmw_busy_cycles(profile);
@@ -559,7 +492,6 @@ TEST(Rmw, rmw_admission_fairness) {
         halt
     )", 1, {{4160, mbar_state(1, 1)}, {4168, mbar_state(2, 2)}});
     tie->run();
-    // The commit needs the first umov's ur4 (the first umov issues at fetch_to_issue).
     const auto m = nanosm::fetch_to_issue + uniform_distance(profile);
     const auto p = m + nanosm::issue_to_dispatch(profile) + 1;
     require(m + 2 + issue_to_shmem_grant(profile) == p + 1, "the tie is built for the canonical depths");
@@ -572,19 +504,9 @@ TEST(Rmw, rmw_admission_fairness) {
     require(tie->read_mbar_state(4160).phase && tie->read_mbar_state(4168).remaining == 1, "first tie: an arrive was lost");
 }
 
-// The signed tx count, in both orders ((pending arrivals, tx); the host's
-// complete_tx and warp 0's arrive.expect_tx):
-//   completion first:  (1, 0) -complete_tx 128-> (1, -128) -arrive.expect_tx 128-> (0, 0): complete
-//   expectation first: (1, 0) -arrive.expect_tx 128-> (0, 128) -complete_tx 128-> (0, 0): complete
-// Observed at fetch_to_issue + 20 (expectation first the arrive has landed;
-// completion first it is still behind its stall of 20); at the end the phase
-// has flipped (arrivals reloaded, tx 0) and the warp's try_wait returned true.
-// Completion first by a TMA: the TMA reads no mbar at its start (no check
-// that enough bytes were expected), so a 64-byte load into an mbar expecting
-// one arrival and no bytes runs its complete_tx ahead, (1, 0) -> (1, -64), and
-// the warp's arrive.expect_tx of 64, long after, completes the phase. A-read
-// serves the TMA one round (its descriptor's), and shmem counts three
-// requests (the descriptor read and two sector placements).
+// A barrier's tx count is signed: the host's complete_tx before the warp's arrive.expect_tx and the
+// other way round both complete the phase. Then a TMA load whose complete_tx runs ahead of the
+// warp's expect_tx.
 TEST(Rmw, signed_tx_both_orders) {
     const auto& profile = canonical_profile();
     for (const bool completion_first : {true, false}) {
@@ -643,9 +565,8 @@ TEST(Rmw, signed_tx_both_orders) {
     for (uint32_t i = 0; i < 16; ++i) require(machine.read_shmem_u32(2048 + 4 * i) == pattern_word(i), "TMA data");
 }
 
-// An mbar expecting two arrivals: after one its phase has not completed (a
-// test_wait for phase 0 answers false, one arrival remains); the second
-// completes it (the test_wait answers true, the count reloads to two).
+// An mbar expecting two arrivals: after one its phase has not completed and a test_wait answers
+// false. The second completes it: the test_wait answers true and the count reloads.
 TEST(Rmw, two_arrival_phase) {
     const auto& profile = canonical_profile();
     for (const uint32_t arrivals : {1u, 2u}) {
@@ -667,11 +588,8 @@ TEST(Rmw, two_arrival_phase) {
     }
 }
 
-// Tx arithmetic is checked (an atomic add wraps; this does not). Machine
-// PANICs, both sanitizer builds: an operand above 2^20 - 1; a count rising
-// above 2^20 - 1 (two arrive.expect_tx of 2^19); a count falling below
-// -(2^20 - 1) (two host complete_tx of 2^20 - 1: the first reaches the limit
-// exactly, which is legal; the second leaves it).
+// The machine checks the tx count's range in both builds: an operand too large, a count rising
+// past the limit and a count falling past it each PANIC. Reaching the limit exactly is legal.
 TEST(Rmw, tx_range_panics) {
     const auto& profile = canonical_profile();
     auto rising = debug_machine(profile, R"(
@@ -700,17 +618,9 @@ TEST(Rmw, tx_range_panics) {
     expect_panic(*falling, {"transaction byte count underflow"}, "a tx count below -(2^20 - 1)");
 }
 
-// SANITIZER: the TMA reads no mbar at its start; the sanitizer peeks the
-// completion mbar's phase when tma.load is accepted and compares it when the
-// complete_tx reaches the mbar ("wrong phase"). Two ways a TMA's bytes land
-// in a later phase:
-//   plain arrive: the mbar expects one arrival and no bytes; the TMA is
-//   accepted in phase 0, then a PLAIN mbar.arrive completes phase 0 at once
-//   (tx still 0) -- the unsafe case -- and the TMA's complete_tx reaches
-//   phase 1;
-//   reuse: one arrive.expect_tx of 64 bytes but two 64-byte TMAs, both
-//   accepted in phase 0; the first completes the phase, the second's
-//   complete_tx reaches phase 1.
+// SANITIZER: a TMA load's complete_tx that reaches its mbar in a later phase than the one the load
+// was accepted in: after a plain arrive completed the phase, and when one expect_tx is followed by
+// two loads.
 TEST(Rmw, sanitizer_wrong_phase_complete_tx) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -739,9 +649,8 @@ TEST(Rmw, sanitizer_wrong_phase_complete_tx) {
         "a second TMA completing into the reused mbar's next phase");
 }
 
-// SANITIZER: a tx count nonzero at kernel end -- a missing complete_tx (tx 64
-// left) or a missing expect_tx (tx -32 left) -- would hang a waiter: PANIC at
-// the end of the run.
+// SANITIZER: a tx count nonzero at kernel end, from a missing complete_tx or a missing expect_tx,
+// PANICs at the end of the run.
 TEST(Rmw, sanitizer_nonzero_tx_at_kernel_end) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -753,19 +662,9 @@ TEST(Rmw, sanitizer_nonzero_tx_at_kernel_end) {
     expect_panic(*missing_expect, {"transaction count is nonzero at kernel end (tx=-32"}, "a missing expect_tx");
 }
 
-// ONE word per warp instruction, the update applied ONCE (the operand is ur5
-// = 0x5a5: add adds it once, not per lane), every lane's rD gets the old
-// word. The atomic reaches the write side's serve stage and starts there, at
-// its issue + issue_to_shmem_grant (nothing else holds A-read), reading then;
-// its write is granted D + Lb + C later and its slice ends at that write + 1.
-// The old word is at the port output at a = the read + D + Lb, into the
-// old-word register; rD's RF write is granted at a + 1, BEFORE the word's
-// write grant a + C, and lands Wd later. The warp's next shmem read (an
-// lds.uni of the word) is admitted the cycle after the write grant w (its
-// warp's unserviced write), granted issue_to_shmem_grant after that, and
-// reads the new word. Each op at the
-// canonical D = Lb = C = 2 (7 cycles from start to the end of the pause); add
-// also at D = 3, C = 3.
+// One atomic of each kind, alone: the word is updated once and every lane's rD gets the old word.
+// The cycles of its start, read, write grant and rD's RF write, and of the admission and grant of
+// the warp's next shmem read, at the canonical depths and for add at deeper ones.
 TEST(Rmw, one_word_timeline) {
     const std::string program_tail = R"( r7, [ur1 + 2048], ur5 {pred=PT, stall=0, set=sb0, wait=-}
         lds.uni r8, [ur1 + 2048] {pred=PT, stall=0, set=sb1, wait=-}
@@ -816,15 +715,8 @@ TEST(Rmw, one_word_timeline) {
     }
 }
 
-// int32 add WRAPS (defined 32-bit two's-complement wrap, unlike the checked
-// mbar tx count): one atomic each,
-//   0x7fffffff + 1 = 0x80000000      0x80000000 + (-1) = 0x7fffffff
-//   0xffffffff + 1 = 0               0x80000000 + 0x80000000 = 0
-//   0x7fffffff + 0x7fffffff = 0xfffffffe
-// and a chain across the boundary on one word: 0x7ffffffe + 1 + 1 + 1 + 1,
-// each atomic reading the previous sum. Operands come from a table: lds.uni
-// into vector registers, then r2ur into the uniform operand registers
-// ur2..ur6 (the first r2ur waits for the loads).
+// atom.add.uni wraps at the int32 boundary: single atomics on boundary values, and a chain of
+// atomics across the boundary on one word, each reading the previous sum.
 TEST(Rmw, add_wraps_at_the_int32_boundary) {
     const auto& profile = canonical_profile();
     const std::array<std::pair<uint32_t, uint32_t>, 5> cases = {{
@@ -875,12 +767,8 @@ TEST(Rmw, add_wraps_at_the_int32_boundary) {
     require_eq(machine->read_shmem_u32(2092), 0x80000002u, "chain: the sum (wrapped)");
 }
 
-// An atomic's old word: it goes through the old-word register, reserved at
-// the atomic's RMW start, to every active lane of rD; rD's depbar clears as
-// that RF write lands. Three warps, one atomic each on one word (operand 1),
-// on the write side one after another: the engine runs them back to back
-// with no overlap, each reads the previous sum (its old word), and no warp
-// is refused at issue (one write-queue entry each).
+// Several warps each run one atomic on one word: the engine runs them one after another with no
+// overlap, each gets the previous sum as its old word, and no warp is refused at issue.
 TEST(Rmw, atomic_old_word) {
     const auto& profile = canonical_profile();
     auto machine = gmem_debug_machine(profile, R"(
@@ -904,18 +792,8 @@ TEST(Rmw, atomic_old_word) {
         "the three atomics did not apply one after another");
 }
 
-// An atomic is a WRITE for its warp's order and counts as unserviced until
-// its write grant.
-//   sts B; atom B: both on the write side, which keeps them in order: the
-//     atomic issues at once, and its read comes after the sts's round;
-//   atom B; lds B: the lds waits until the atomic's write grant w (admitted
-//     at w + 1, from the warp's count) and reads the result in lane 0's word;
-//   lds A; atom A: the atomic waits for the lds's grant g (admitted at
-//     g + 1); the lds reads the old word (and so does the atomic: it applies
-//     after);
-//   atom A; fence.sh: admitted the cycle after the atomic's write reaches
-//     the RAM (its write grant + D + 1).
-// Words B: 384 + l (sixteen banks, one round each); A: 256 + l.
+// An atomic is a write for its warp's order: one after an sts, an lds after it, another atomic
+// after an lds, and a fence.sh after that, with the cycle each later access is admitted.
 TEST(Rmw, same_warp_order) {
     const auto& profile = canonical_profile();
     auto machine = gmem_debug_machine(profile, R"(
@@ -939,7 +817,7 @@ TEST(Rmw, same_warp_order) {
     for (const auto& grant : grants_of(*machine)) {
         if (grant.client == "simt") simt.push_back(grant);
     }
-    // sts B, lds B, lds A, in that order.
+    // sts B, lds B, lds A, in that order: B is the first atomic's word, A the second's.
     require(simt.size() == 3 && simt[0].service == "A-write" && simt[1].service == "A-read" &&
             simt[2].service == "A-read",
         "the SIMT rounds:" + describe(simt));
@@ -963,9 +841,8 @@ TEST(Rmw, same_warp_order) {
     require_lanes(*machine, 6, [](uint32_t lane) { return 0x200 + lane; }, "lds A before atom A");
 }
 
-// SANITIZER: two lanes of one sts naming one word is UB (as on NVIDIA): the
-// sanitizer PANICs at issue, under a full and under a partial mask. Lane l
-// stores l + 1 to word 0.
+// SANITIZER: two lanes of one sts naming one word PANIC at issue, under a full and under a partial
+// mask.
 TEST(Rmw, sts_two_lanes_on_one_word) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     for (const uint64_t mask : {uint64_t{0xffff}, uint64_t{0x00f6}}) {
@@ -980,15 +857,9 @@ TEST(Rmw, sts_two_lanes_on_one_word) {
     }
 }
 
-// EVERY uniform operation -- each instruction with a uniform-register or
-// lane-0-sourced operand, and bra.uni in every form -- is UB under a partial
-// active mask: the SANITIZER PANICs naming it; the machine runs quietly (what
-// it does then is no contract; a program with a partial mask uses the
-// per-lane instruction). One program per uniform opcode family, each of which
-// runs to completion under a full mask, run under 0xfffe (lane 0 inactive):
-// the named opcode is the program's first uniform operation (the umov /
-// usread that set up its uniform registers are uniform arithmetic, which the
-// mask check does not cover).
+// One program per uniform opcode family, and bra.uni in every form, under a full mask and with
+// lane 0 inactive. Under the partial mask the sanitizer PANICs naming the opcode. Without the
+// sanitizer, and under the full mask, each program runs to completion.
 TEST(Rmw, every_uniform_op_under_a_partial_mask) {
     const auto& profile = canonical_profile();
     const auto setup = [](nanosm::Launch& launch) {
@@ -1034,9 +905,7 @@ TEST(Rmw, every_uniform_op_under_a_partial_mask) {
             const auto what = name + " under mask " + std::to_string(mask) + ": " + program;
             auto launch = launch_warps(1);
             setup(launch);
-            // The partial mask: the program, less its final halt, runs inside
-            // a divergent region (lane 0 waits on the stack); the warp halts
-            // after the region (a halt inside it is the sanitizer's own PANIC).
+            // Under the partial mask the program, less its final halt, runs in a divergent region.
             const auto body = program.substr(0, program.rfind("halt\n"));
             const auto text = mask == 0xffff ? program : masked_region(mask, body) + "halt\n";
             nanosm::Machine machine(profile, compile(text, profile), std::move(launch));
@@ -1055,14 +924,9 @@ TEST(Rmw, every_uniform_op_under_a_partial_mask) {
     }
 }
 
-// SANITIZER: an atomic writing a LIVE mbar PANICs at its write grant (using
-// the RMW engine does not authorize it) -- an mbar made live by a SIMT
-// mbar.init, and one the launch declared (live from launch). The
-// launch-declared mbar is opaque to an sts and to an mbar.init as well, and
-// stays usable by mbar operations. The atomic's other sanitizer checks:
-// issued over a TMA load's destination it is a race; its word still
-// travelling under a TMA store of it, without a fence.sh, a missing fence
-// (with one: clean, and gmem gets its result).
+// SANITIZER: an atomic on a live mbar, one made by mbar.init and one the launch declared, which is
+// closed to an sts and an mbar.init too and open to an arrive. Then an atomic over a TMA load's
+// destination, and a TMA store of an atomic's word without and with a fence.sh.
 TEST(Rmw, atomic_sanitizer) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -1099,9 +963,7 @@ TEST(Rmw, atomic_sanitizer) {
         write_mbar(shmem, 4104, mbar_state(1, 0, 64));
     };
     const std::string tail = wait_on("ur4") + "halt\n";
-    // The load's buffer is at 1024, the store's at 0 (ur12); both complete
-    // into 4104 (ur4, also the wait's); the coordinate is ur13. The atomics
-    // use ur10 and ur11.
+    // ur12 is the TMA's buffer, ur4 its mbar and the wait's, ur13 its coordinate.
     const auto prologue = [](uint32_t shared) { return tma_operands_asm(12, shared, 4, 4104, 13); };
     const std::string tma_load = "tma.load.1d [ur12], [5120, ur13], [ur4]\n";
     const std::string tma_store = "tma.store.1d [5120, ur13], [ur12], [ur4]\n";

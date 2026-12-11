@@ -1,5 +1,6 @@
-// The stepping discipline: the kinds of clocked state (Reg, Regs, Pipe, Fifo, Memory, BlackBox, Bounded payloads),
-// the one-writer rule, the state report, LSU buffer reuse, events that land in one cycle.
+// The stepping discipline: the kinds of clocked state (Reg, Regs, Pipe, Fifo, Memory, BlackBox,
+// Bounded payloads), the one-writer rule, the state report, LSU buffer reuse, events that land
+// in one cycle.
 #include "test_support.hpp"
 
 #include <sstream>
@@ -10,8 +11,7 @@ namespace {
 
 using namespace nanosm_test;
 
-// Runs `machine` to the end, tick by tick: what `read()` returns after each
-// cycle's edge, by cycle.
+// Runs `machine` to the end, tick by tick: what `read()` returns after each cycle's edge.
 template <typename Read>
 std::map<uint64_t, std::invoke_result_t<Read&>> after_each_tick(nanosm::Machine& machine, Read read) {
     std::map<uint64_t, std::invoke_result_t<Read&>> after;
@@ -40,11 +40,9 @@ struct ReuseRun {
     std::map<uint64_t, std::pair<BufferAfter, BufferAfter>> after;     // (load, store) buffer after each cycle
 };
 
-// `old_load` is LSU command 0, `second` (opcode `second_name`) command 1, with
-// one command slot: the second waits at the LSU queue's head and takes the
-// slot in the cycle the load's final RF write releases it (d). gmem holds
-// pattern words; r5 = 4 x lane, r6 = 2048 + 4 x lane, r2 = 2048 + 32 x lane,
-// r0 = 0, r24 .. r31 = 101 .. 108.
+// A load and then `second` (opcode `second_name`) on a profile with one LSU command slot: the
+// second command takes the slot in the cycle of the load's final RF write. The run keeps both
+// buffers after each cycle.
 ReuseRun run_reuse_after_final_drain(const std::string& old_load, const std::string& second,
     const std::string& second_name) {
     auto config = fast_bus_profile(2);
@@ -72,8 +70,7 @@ ReuseRun run_reuse_after_final_drain(const std::string& old_load, const std::str
     return run;
 }
 
-// The old load's data: an ldg.v8 of the sector at 0 into every lane (r8 + k
-// holds word k), or an ldg of word `lane` into r8.
+// The old load's data: an ldg.v8's sector in every lane, or an ldg's word a lane.
 void require_old_load_data(const nanosm::Machine& machine, const std::string& old_load) {
     const bool vector = old_load.starts_with("ldg.v8");
     for (uint32_t k = 0; k < (vector ? 8u : 1u); ++k) {
@@ -101,11 +98,9 @@ TEST(Stepping, reg_hold_write_commit) {
     require(reg.cur() == 9, "the tick after a write did not hold");
 }
 
-// One net, one driver: a second write in one tick of a register (even by the
-// same writer), a group's member, a pipeline's push, stage replacement or
-// hold, a FIFO's push, or a memory's port is a PANIC naming the state, the
-// cycle and both writers. A new tick takes one write again; different write
-// points of one pipeline are different nets.
+// A second write in one tick of a register, a group's member, a pipeline's write point, a
+// FIFO's push or a memory's port is a PANIC naming the state, the cycle and both writers. A
+// new tick takes one write again, and different write points of one pipeline do not clash.
 TEST(Stepping, reg_duplicate_write_panics) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     using Writes = std::function<void(nanosm::AllClocked&, nanosm::Sanitizer&)>;
@@ -212,9 +207,8 @@ TEST(Stepping, reg_duplicate_write_panics) {
     other.replace(1, std::nullopt, "stage 1");
 }
 
-// A value pushed in tick t is in stage n - 1 after n edges and gone after N;
-// a hold keeps every stage; a replacement travels with its value; a value
-// replaced by nothing leaves at that stage.
+// A pipeline: a pushed value moves one stage an edge and leaves at the end, a hold keeps every
+// stage, a replacement travels with its value, and a value replaced by nothing leaves.
 TEST(Stepping, pipe_advance_hold_replace) {
     nanosm::Sanitizer sanitizer;
     uint64_t cycle = 0;
@@ -233,15 +227,15 @@ TEST(Stepping, pipe_advance_hold_replace) {
     require(pipe.empty(), "push() changed Q before the clock edge");
     tick();
     require(at(0) == 10 && at(1) == -1 && at(2) == -1, "a pushed value is not in stage 0 after one edge");
-    pipe.push(11, "entry"); // consecutive: one behind
+    pipe.push(11, "entry");
     tick();
-    tick();                 // a gap behind 11
+    tick();
     require(at(0) == -1 && at(1) == 11 && at(2) == 10, "two values and a gap did not keep their distances");
     require(pipe.last() == std::optional<int>(10), "the output stage does not hold the first value after three edges");
     pipe.hold("stall");
     tick();
     require(at(0) == -1 && at(1) == 11 && at(2) == 10, "a held pipeline moved");
-    pipe.replace(1, 21, "work at stage 1"); // the value at stage 1 carries 21 from the edge on
+    pipe.replace(1, 21, "work at stage 1");
     tick();
     require(at(0) == -1 && at(1) == -1 && at(2) == 21, "a replacement did not travel with its value");
     pipe.push(12, "entry");
@@ -253,17 +247,16 @@ TEST(Stepping, pipe_advance_hold_replace) {
     pipe.push(13, "entry");
     tick();
     pipe.hold("stall");
-    pipe.replace(0, 23, "work under a hold"); // held: the value stays in its stage, with the replacement
+    pipe.replace(0, 23, "work under a hold");
     tick();
     require(at(0) == 23 && at(1) == -1, "a replacement under a hold did not stay in its stage");
     const auto size = pipe.size();
     require(std::string(size.kind) == "pipeline" && size.entries == 3, "the pipeline does not report its stages");
 }
 
-// A payload of at most N items: it counts what it holds, compares only the
-// counted items, refuses one more than N, and a profile past an architectural
-// maximum is refused by name before a machine is built. A standard container
-// is not a fixed payload (the compiler refuses it as clocked state).
+// A bounded payload counts what it holds, compares only the counted items and refuses one more
+// than its bound. A standard container is not a fixed payload. A profile past an architectural
+// maximum is refused by name.
 TEST(Stepping, bounded_payload_and_limits) {
     nanosm::Bounded<uint32_t, 4> words;
     require(words.empty() && words.capacity() == 4, "a new payload is not empty");
@@ -285,10 +278,9 @@ TEST(Stepping, bounded_payload_and_limits) {
         "a profile past an architectural maximum");
 }
 
-// A group is N registers under one name: a member written this tick takes its
-// value at the edge, a member nobody writes holds, and different members may
-// be written in one tick. A group of single bits reads a member by value (the
-// bits have no address to refer to).
+// A group of registers: a member written this tick takes its value at the edge, a member
+// nobody writes holds, and different members may be written in one tick. A group of single
+// bits reads a member by value.
 TEST(Stepping, regs_members_hold_and_write) {
     nanosm::Sanitizer sanitizer;
     uint64_t cycle = 7;
@@ -298,7 +290,7 @@ TEST(Stepping, regs_members_hold_and_write) {
     sanitizer.record_cycle_start();
     require(group.count() == 4 && group.cur() == std::vector<int>({9, 9, 9, 9}), "a new group lacks its initial values");
     group.set_next(1, 11, "writer of member 1");
-    group[3].set_next(13, "writer of member 3"); // another member, other logic: its own net
+    group[3].set_next(13, "writer of member 3");
     require(group.cur()[1] == 9 && group[3].cur() == 9, "set_next() changed Q before the clock edge");
     all.commit();
     require(group.cur() == std::vector<int>({9, 11, 9, 13}), "written members did not take D, or an unwritten one moved");
@@ -322,11 +314,8 @@ TEST(Stepping, regs_members_hold_and_write) {
     require(bits[1].cur() && bits.at(2).cur() && !bits[0].cur(), "a one-bit member did not hold across a tick");
 }
 
-// A FIFO: the next pop returns the oldest entry; an entry pushed at t is
-// readable from t + its read latency; a pop and a push in one tick; its ports'
-// widths; a push past its capacity is an internal error. A FIFO of single
-// bits reads a bit by value and holds it across a tick; a zero-capacity FIFO
-// takes a pop of nothing and holds.
+// A FIFO: its order, its read latency, a pop and a push in one tick, its ports' widths, and a
+// push past its capacity. Also a FIFO of single bits and one of no capacity.
 TEST(Stepping, fifo_order_latency_and_widths) {
     nanosm::Sanitizer sanitizer;
     uint64_t cycle = 3;
@@ -359,7 +348,7 @@ TEST(Stepping, fifo_order_latency_and_widths) {
     tick();
     fifo.push(6, "writer");
     expect_error<nanosm::SimError>(tick, {"holds more than its 4 entries"}, "a push past the capacity");
-    // A machine stops at an internal error; these two get an AllClocked of their own.
+    // A machine stops at an internal error, so these two get an AllClocked of their own.
     nanosm::Sanitizer quiet;
     nanosm::AllClocked other(quiet, cycle);
     nanosm::Fifo<bool> bits(other, "test bits FIFO");
@@ -381,10 +370,9 @@ TEST(Stepping, fifo_order_latency_and_widths) {
     require(none.empty() && none.room() == 0, "a zero-capacity FIFO did not hold after a pop of nothing");
 }
 
-// A memory: a read sees the word as it was at the start of the cycle and a
-// write lands at the clock edge (read first); a write enables its elements one
-// by one; two reads of one word through one port are one read; a memory with
-// no write port refuses a write; it reports its words, width and ports.
+// A memory: a read sees the word as it was at the start of the cycle, a write enables its
+// elements one by one, two reads of one word through one port are one read, a memory with no
+// write port refuses a write, and it reports its shape.
 TEST(Stepping, memory_read_first_and_enables) {
     nanosm::Sanitizer sanitizer;
     uint64_t cycle = 0;
@@ -423,12 +411,9 @@ TEST(Stepping, memory_read_first_and_enables) {
         "the memory does not report its words, width, banks and ports");
 }
 
-// A black box's output register holds a value from its inputs' cycle +
-// latency, for that one cycle; nothing passes through it in one cycle, and
-// inputs closer than its interval are refused (a refused value is not a
-// write: a good one may follow in the same tick). It refuses a value before
-// it is built; one that keeps an inside is built with the inside's idle
-// question, and is not empty while the inside holds work.
+// A black box: its output register holds a value for one cycle, its latency after the inputs.
+// It refuses inputs closer than its interval, a value due at once and a value before it is
+// built. One that keeps an inside is not empty while the inside holds work.
 TEST(Stepping, black_box_latency_and_interval) {
     nanosm::Sanitizer sanitizer;
     uint64_t cycle = 0;
@@ -470,8 +455,8 @@ TEST(Stepping, black_box_latency_and_interval) {
     require(keeper.empty(), "an idle black box says it is not empty");
 }
 
-// The state report lists every piece of clocked state, each in a unit, and
-// prints every black box with its unit and latency.
+// The state report lists every piece of clocked state, each in a unit, and prints every black
+// box with its unit and latency.
 TEST(Stepping, state_report_inventory) {
     const nanosm::Machine machine(canonical_profile(), compile("halt\n"), launch_warps(1));
     const auto report = machine.state_report();
@@ -486,9 +471,8 @@ TEST(Stepping, state_report_inventory) {
     }
 }
 
-// The machine's black boxes are these ten, by name. Only the names are
-// checked: a change to what one takes in, gives out or how long it takes
-// passes this test (and is still to be said plainly).
+// The machine's black boxes, by name. Only the names are checked: a change to what one takes
+// in, gives out or how long it takes passes this test.
 TEST(Stepping, black_boxes_are_the_listed_ten) {
     const nanosm::Machine machine(canonical_profile(), compile("halt\n"), launch_warps(1));
     std::vector<std::string> names;
@@ -499,18 +483,9 @@ TEST(Stepping, black_boxes_are_the_listed_ten) {
     require(names == expected, "the machine's black boxes are not the listed ten");
 }
 
-// An LSU buffer is owned only while data is in it, one buffer per direction.
-// After a load's final RF drain, with one command slot, the next command
-// takes the slot in that cycle (run_reuse_after_final_drain), reads its
-// registers from the next and finds the load buffer empty and unowned:
-// - a scalar store's address and data are read in the cycle after (their
-//   banks differ) and the data is in the store buffer, sixteen valid lanes,
-//   Lr later; not before (its egress reads the words without valid_count,
-//   so the output alone cannot show it);
-// - a stg.v8 is planned when its address is at the RF output, its first RF
-//   data read is sampled the cycle after and fills the store buffer Lr
-//   later; the buffer has no owner until then;
-// - a new load leaves the load buffer unowned until its first word returns.
+// The command that takes the one LSU command slot after a load's final RF write finds the load
+// buffer empty and unowned. A scalar store, a stg.v8 and a new load each own their buffer only
+// from the cycle their data is in it.
 TEST(Stepping, buffer_reuse_load_to_scalar_store) {
     using Check = std::function<void(const ReuseRun&, const std::string&)>;
     struct Row {
@@ -533,8 +508,7 @@ TEST(Stepping, buffer_reuse_load_to_scalar_store) {
             "the scalar store's word" + where);
     };
     const Check vector_store = [lr](const ReuseRun& run, const std::string& where) {
-        // Its address read at reuse + 1, planned at reuse + 1 + Lr, its first
-        // data beat the cycle after.
+        // The address read, the plan when the address is out of the RF, then the first data beat.
         const auto first_beat = run.reuse_cycle + 2 + lr;
         bool first_read_now = false;
         for (const auto& event : run.machine->edge_events())
@@ -572,14 +546,9 @@ TEST(Stepping, buffer_reuse_load_to_scalar_store) {
     }
 }
 
-// A depbar completion and an admission on one counter in one cycle are one
-// calculation, 1 - 1 + 1 = 1; neither is deferred. The lds.uni on sb0
-// completes when its RF write lands: its A-read grant (issue +
-// issue_to_shmem_grant: its queue, collect and serve stages), D + Lb to its
-// word, one cycle to the RF write decision, Wd to the write. `pad` movs put
-// the ldg, which sets sb0 without waiting on it, at that cycle. The lds.uni
-// reads the umov's ur0 at the uniform distance; the ldg's base r0 is never
-// written (0).
+// A depbar completion and an admission on one counter in one cycle: the counter takes both.
+// Padding puts an ldg that sets the depbar in the cycle an lds.uni on the same depbar
+// completes.
 TEST(Stepping, simultaneous_depbar_completion_and_admission) {
     const auto& profile = canonical_profile();
     const uint64_t lds_issue = nanosm::fetch_to_issue + nanosm::issue_to_urf_visible(profile) -
@@ -612,10 +581,7 @@ TEST(Stepping, simultaneous_depbar_completion_and_admission) {
     require_lanes(machine, 3, 0x1234, "the second load's value");
 }
 
-// A full MMA queue (two entries): the third mma.async issues the cycle after
-// the head retires (issue reads the queue's register) and reaches the queue
-// issue_to_dispatch later. The "mma.async" event is the queue's acceptance,
-// at dispatch.
+// A full MMA queue: the next mma.async issues the cycle after the head retires.
 TEST(Stepping, full_queue_issue_after_the_retire_cycle) {
     auto launch = launch_warps(1);
     image_bytes(launch.test_shmem, 4096);
@@ -642,11 +608,8 @@ TEST(Stepping, full_queue_issue_after_the_retire_cycle) {
             ")");
 }
 
-// The same for the TMA queue at one entry (tma.queue_commands = 1): of two
-// tma.load.1d back to back, the second issues the cycle after the first
-// command leaves the queue -- the cycle the RMW engine claims its completion
-// event ("complete_tx (tma)" starts), which is the end of its "tma command"
-// slice less one.
+// The same for a TMA queue of one entry: the second tma.load issues the cycle after the first
+// command leaves the queue, which is the cycle its completion event is claimed.
 TEST(Stepping, full_tma_queue_issue_after_the_retire_cycle) {
     auto profile = canonical_profile();
     profile.tma_queue_commands = 1;
@@ -681,10 +644,8 @@ TEST(Stepping, full_tma_queue_issue_after_the_retire_cycle) {
             "a tma load's word");
 }
 
-// One acc.ld engine: two warps' acc.ld.v8, the second refused ("acc transfer
-// engine busy") until the first transfer's last read has launched, at L
-// (its "acc.ld beat", the tmem sample, at L + tmem.port_depth: Mma.tmem_depths).
-// The engine is empty from L + 1, and the second transfer issues then.
+// The one acc.ld engine and two warps' acc.ld.v8: the second is refused while the engine is
+// busy and issues the cycle after the first transfer's last read has launched.
 TEST(Stepping, busy_acc_engine_issue_after_it_empties) {
     const auto& profile = canonical_profile();
     auto launch = launch_warps(2);

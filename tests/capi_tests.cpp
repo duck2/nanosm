@@ -46,8 +46,7 @@ int main() {
         require(nanosm_mbar_encode(1, 4, 3, 128, &mbar) == NANOSM_OK && mbar != 0, "C API could not encode an mbar");
         require(nanosm_mbar_encode(2, 1, 1, 0, &mbar) == NANOSM_ERROR, "C API accepted an invalid mbar phase");
 
-        // base, element_bytes, d0..d3, s1..s3, tile length, tile rows, row
-        // dimension, layout, transposed.
+        // base, element bytes, d0..d3, s1..s3, tile length, rows, row dimension, layout, transposed
         std::array<uint8_t, 64> descriptor{};
         require(nanosm_tma_descriptor_encode(0x1122334455667788ull, 4, 16, 1, 1, 1, 0, 0, 0, 16, 1, 1,
                     NANOSM_TMA_LAYOUT_DENSE, 0, descriptor.data(), descriptor.size()) == NANOSM_OK,
@@ -65,8 +64,7 @@ int main() {
                     descriptor.data(), descriptor.size()) == NANOSM_ERROR,
             "C API truncated an oversized tile length before validation");
 
-        // The special-function unit's functions on a word: 2^1, 1 / 3 (the
-        // unit's own bits), log2(8), 1 / sqrt(4), and a subnormal as a zero.
+        // The special-function unit's ex2, rcp, lg2 and rsqrt of a word, and rcp of a subnormal.
         require(nanosm_sfu_ex2(0x3f800000u) == 0x40000000u && nanosm_sfu_rcp(0x40400000u) == 0x3eaaaaabu &&
                 nanosm_sfu_lg2(0x41000000u) == 0x40400000u && nanosm_sfu_rsqrt(0x40800000u) == 0x3f000000u &&
                 nanosm_sfu_rcp(0x80400000u) == 0xff800000u,
@@ -81,9 +79,6 @@ int main() {
         auto handle = create("halt\n", state, NANOSM_TRACE_TIMELINE, 1000);
         require(handle != NANOSM_INVALID_HANDLE, "C API could not create qtx session");
         require(nanosm_session_run(handle, 100) == NANOSM_OK, "C API run failed");
-        // The front end (src/timing.hpp): the halt's packet, fetched at c0,
-        // issues at fetch_to_issue (c2), and the machine is done one cycle
-        // later.
         require(nanosm_session_cycle(handle) == 3, "halt kernel took the wrong cycle count");
         require(get_string(nanosm_session_summary, handle).find("instructions issued") != std::string::npos,
             "C API summary is missing");
@@ -100,9 +95,7 @@ int main() {
         require(nanosm_session_run(handle, 100) == NANOSM_OK, "replayed C API run failed");
         require(nanosm_session_destroy(handle) == NANOSM_OK, "replayed C API destroy failed");
 
-        // A kernel with a signature: the host learns it (and the symbols a
-        // test may want) from the kernel, passes arguments by name, and a
-        // missing one is refused by name.
+        // A kernel with a signature: its info, a launch with its argument and one without.
         const std::string signed_qtx = ".warps 1\n.param ptr OUT\n.equ SPOT, 256\nhalt\n";
         const auto info_size = nanosm_qtx_kernel_info(
             profile.data(), profile.size(), signed_qtx.data(), signed_qtx.size(), nullptr, 0);
@@ -119,9 +112,7 @@ int main() {
         handle = create(signed_qtx,
             R"({"format": "nanosm-launch-state-v0", "args": {"OUT": 4096}, "test_shmem": [], "gmem": []})", 0, 0);
         require(handle != NANOSM_INVALID_HANDLE, "C API refused a launch that gives its argument");
-        // The kernel halts at once, but the machine is done only when the
-        // launch copy has brought the argument into shared memory: global
-        // memory's latency (100 cycles) and one sector.
+        // The machine is not done until the launch copy has brought the argument.
         require(nanosm_session_run(handle, 100) != NANOSM_OK, "the launch copy took no time");
         require(nanosm_session_run(handle, 1000) == NANOSM_OK, "C API run with an argument failed");
         require(nanosm_session_destroy(handle) == NANOSM_OK, "C API destroy failed");
@@ -129,9 +120,7 @@ int main() {
         require(handle == NANOSM_INVALID_HANDLE && last_error().find("'OUT' (ptr) is missing") != std::string::npos,
             "C API did not refuse a missing argument by name");
 
-        // The scheduled assembly: its labels and control fields come back;
-        // a buffer one byte short gets the size and is left alone; a compile
-        // error names its line.
+        // The scheduled assembly, a buffer one byte too short, and a compile error's line.
         const std::string looped_qtx = "mov %x, 1\nloop:\nadd %x, %x, %x\nsetp.lt.u32 p0, %x, 8\n@p0 bra.uni loop\nhalt\n";
         const auto asm_size = nanosm_qtx_asm(
             profile.data(), profile.size(), looped_qtx.data(), looped_qtx.size(), nullptr, 0);

@@ -1,9 +1,6 @@
-// qtx's registers (src/qtxc/registers.cpp, docs/qtx.md "Registers"): a register
-// is a name, qtxc picks its number. Smoke tests: names compute, the
-// refusals read well, groups are neighbours, the bank rule is qtxc's (a copy
-// and a warning where it cannot fit), names share a number only when they
-// never hold a value at the same time, and a constant may go where a register
-// does.
+// qtx's registers (src/qtxc/registers.cpp, docs/qtx.md "Registers"): names and the numbers qtxc
+// gives them, groups, the bank rule and its copies, names sharing a number, predicate names, and
+// constants where a register goes.
 #include "test_support.hpp"
 
 using namespace nanosm_test;
@@ -62,10 +59,9 @@ TEST(Registers, refusals) {
         {"expected register, got '%a'"}, "a name in assembly");
 }
 
-// The bank rule is qtxc's business. One register in several slots is one
-// read; two groups read pairwise get different banks (a group has one choice,
-// its base); a value read beside registers of every bank gets a
-// copy just before the read, a warning, and the right answer.
+// The bank rule is qtxc's business: one register in several slots is one read, two groups read
+// pairwise get different banks, and a value read beside registers of every bank gets a copy
+// just before the read, a warning, and the right answer. Also inside loops.
 TEST(Registers, banks_and_copies) {
     const auto& profile = canonical_profile();
     const auto once = nanosm::compile_qtx("mov %x, 3\nadd %x, %x, %x\nhalt\n", profile);
@@ -85,8 +81,7 @@ TEST(Registers, banks_and_copies) {
         require(number_of(paired.register_names, "a" + std::to_string(j)) == a0 + j, "a group's members are not neighbours");
     }
 
-    // %x, %y, %z are read pairwise, so they take one bank each (three banks,
-    // one read port); %v is read beside each of them and has no bank left.
+    // %x, %y, %z are read pairwise and take a bank each: %v, read beside each, has no bank left.
     const std::string source = R"(
         sread  %lane, LANE_ID
         addi   %x, %lane, 1
@@ -128,15 +123,11 @@ C:      add    %r2, %v, %z
     require(kernel.warnings.size() == program.copies, "the kernel lost qtxc's warnings");
     nanosm::Machine machine(profile, kernel, launch_warps(1));
     machine.run();
-    // (Read through %all: a name's register holds its value only until the
-    // last read that needs it.)
+    // Read through %all: a name's register holds its value only until the last read that needs it.
     require_lanes(machine, number_of(kernel.register_names, "all"), [](uint32_t lane) { return 306 + 3 * lane; },
         "the repaired instructions' value");
 
-    // Inside a loop the copy is of a source the loop does not write (%v,
-    // though it comes first), and the warning's advice is that one; when the
-    // loop writes every source of the crowded bank, the warning says the
-    // copy stays.
+    // In a loop: %v is the one source the loop does not write. Then a loop that writes them all.
     const std::string loop = R"(
         sread  %lane, LANE_ID
         addi   %x, %lane, 1
@@ -186,10 +177,7 @@ L:      add    %t0, %x, %y
         "the warning for a loop that writes every source does not say the copy stays: " +
             (stays.warnings.empty() ? std::string("(none)") : stays.warnings.front()));
 
-    // A loop with an early back edge (a `continue`) and its main one: %v is
-    // written only between them, so it is not loop-invariant, and the copy's
-    // advice must not say so. (The stretch to the early edge alone does not
-    // write %v.)
+    // A loop with an early back edge and its main one: %v is written only between the two.
     std::string early = loop;
     early.replace(early.find("@p0     bra.uni L"), std::string("@p0     bra.uni L").size(),
         "@p0     bra.uni L\n        addi   %v, %v, 1\n        usetp.lt.u32 p1, %n, 4\n@p1     bra.uni L");
@@ -205,14 +193,12 @@ L:      add    %t0, %x, %y
     const auto continued_kernel = compile(early, profile);
     nanosm::Machine continued_machine(profile, continued_kernel, launch_warps(1));
     continued_machine.run();
-    // x, y, z gain 100, 100, 101, 102 over the four passes.
     require_lanes(continued_machine, number_of(continued_kernel.register_names, "all"),
         [](uint32_t lane) { return 1215 + 3 * lane; }, "the early-continue loop's value");
 }
 
-// A one-word store's address and data are read one after the other when the
-// register file cannot serve both in a cycle, so a file of one bank and one
-// read port takes sts and stg as written: no refusal, no copy.
+// A register file of one bank and one read port takes sts and stg as written, address and data
+// in the one bank: no refusal, no copy, and the word is stored.
 TEST(Registers, one_bank_store) {
     auto profile = canonical_profile();
     profile.rf_rows_per_bank *= profile.rf_banks;
@@ -234,12 +220,9 @@ TEST(Registers, one_bank_store) {
     }
 }
 
-// One source of a per-lane ALU / FPU instruction may be a uniform register
-// (src/isa.hpp takes_uniform_source). A name in that slot has the file the
-// rest of the kernel gives it, also from a line below; a uniform multiplier
-// of two groups of eight takes no bank, so fma needs no copy (and when its
-// two vector sources share a bank, the copy is of one of them); and what is
-// not allowed is refused with what is.
+// A uniform register as one source of a per-lane ALU / FPU instruction: a name in that slot has
+// the file the rest of the kernel gives it, a uniform multiplicand takes no bank (a bank copy is
+// of a vector source), and what is not allowed is refused with what is.
 TEST(Registers, uniform_source) {
     const auto& profile = canonical_profile();
     // %step is made uniform by a line below its read (the code runs INIT first).
@@ -267,8 +250,7 @@ INIT:   umov %step, 1.5
     const auto& swapped = scaled.instructions.at(scaled.instructions.size() - 2); // the last fma
     require(swapped.src1_uniform && swapped.text.find(", ur") != std::string::npos,
         "the uniform multiplicand written first did not move to the b slot: " + swapped.text);
-    // %a0 beside %b0, %b1 and %b2 (three banks in a row): one of the fma's
-    // shares %a0's bank. The copy is of a vector source; %s stays uniform.
+    // %a0 beside %b0, %b1 and %b2, three banks in a row: one fma's vector sources share a bank.
     const auto crowded = nanosm::compile_qtx(".reg %a<8>, %b<8>\numov %s, 0.5\n"
         "mov %a0, 0\nmov %b0, 0\nmov %b1, 0\nmov %b2, 0\nfma %d0, %a0, %s, %b0\n"
         "fma %d1, %a0, %s, %b1\nfma %d2, %a0, %s, %b2\nhalt\n", profile);
@@ -305,10 +287,9 @@ INIT:   umov %step, 1.5
     qtx_refused("umov %u, 1\nex2 %d, %u\nhalt\n", "is used here as a vector register", "a uniform ex2 source");
 }
 
-// Names share a number only when they never hold a value at the same time.
-// Two warps run two roles with twenty-one uniform names each: forty-three
-// names in a file of thirty-two. And a write under a mask keeps the old
-// value of the lanes it skips, so nothing may take that register meanwhile.
+// Names share a number only when they never hold a value at the same time: two warps' roles
+// with more uniform names between them than the file has registers. And a write under a mask
+// keeps the old value of the lanes it skips, so nothing may take that register meanwhile.
 TEST(Registers, sharing) {
     const auto& profile = canonical_profile();
     require(profile.urf_registers == 32, "this test counts on 32 uniform registers");
@@ -327,15 +308,13 @@ TEST(Registers, sharing) {
     require(machine.read_ureg(0, number_of(kernel.register_names, "sum_b")) == 2210 &&
             machine.read_ureg(1, number_of(kernel.register_names, "sum_a")) == 210,
         "two roles' uniform registers were not kept apart");
-    // Forty at once do not fit.
     std::string crowded;
     for (int k = 0; k < 40; ++k) crowded += "umov %u" + std::to_string(k) + ", 1\n";
     crowded += "uadd %s, %u0, %u1\n";
     for (int k = 2; k < 40; ++k) crowded += "uadd %s, %s, %u" + std::to_string(k) + "\n";
     qtx_refused(crowded + "halt\n", "no uniform register is left for %", "forty uniform values held at once");
 
-    // A small register file (six vector registers for the one warp), so the
-    // dozen temporaries below must share; %x's skipped lanes must survive.
+    // A small register file, so the temporaries below must share: %x's skipped lanes must survive.
     auto small = profile;
     small.rf_rows_per_bank = 2;
     std::string masked = R"(
@@ -349,8 +328,7 @@ TEST(Registers, sharing) {
         masked += "mov %t" + std::to_string(k) + ", " + std::to_string(50 + k) + "\n";
         masked += "addi %t" + std::to_string(k) + ", %t" + std::to_string(k) + ", 1\n";
     }
-    // Between %x's first write and its masked one: %x is not rewritten whole
-    // there, so its register is not free in between.
+    // The masked write does not rewrite %x whole, so %x's register is not free before it.
     masked += "@p0 mov %x, 9\nadd %y, %x, %lane\nhalt\n";
     const auto shared = compile(masked, small);
     require(shared.register_count <= 6, "the temporaries did not share registers");
@@ -361,11 +339,9 @@ TEST(Registers, sharing) {
         "a masked write's skipped lanes beside a shared register");
 }
 
-// A kernel with a divergent part. On six vector registers, a dozen
-// temporaries in the straight-line part share (each is dead after its sum),
-// and around the ssy / bra / sync the lanes that are off keep their values:
-// %w, written whole by the even lanes only, still holds the odd lanes' 3 at
-// the join.
+// A kernel with a divergent part on a small register file: the temporaries of the straight-line
+// part share, and around the ssy / bra / sync the lanes that are off keep their values (%w,
+// written whole by the even lanes only, still holds the odd lanes' value at the join).
 TEST(Registers, sharing_beside_divergence) {
     auto small = canonical_profile();
     small.rf_rows_per_bank = 2;
@@ -401,20 +377,14 @@ JOIN:   add    %s, %x, %w
     require(numbers.size() < 12, "every temporary has a register of its own");
     nanosm::Machine machine(small, kernel, launch_warps(1));
     machine.run();
-    // 678 = 51 + 52 + ... + 62.
     require_lanes(machine, number_of(kernel.register_names, "out"),
         [](uint32_t lane) { return lane % 2 == 1 ? 678u + 207u + 3u : 678u + 107u + 5u; },
         "the sum after the join, beside shared registers");
 }
 
-// Temporaries first written inside a divergent arm hold a register only from
-// their write to their last read, as anywhere else. On six vector registers
-// the even lanes' arm makes eighteen temporaries one after another and sums
-// them; the odd lanes' arm leaves the sum alone. A named predicate is
-// rewritten only by the even lanes and masks an add after the join, and a
-// uniform value is updated once by each arm. `.warps 1`: giving every name a
-// number of its own first ends past the six registers, so qtxc numbers again
-// sharing from the first name, and the count is the one liveness allows.
+// Temporaries first written inside a divergent arm hold a register only from their write to
+// their last read: one arm's many temporaries fit a small register file. A named predicate
+// rewritten by that arm masks an add after the join, and each arm updates a uniform value once.
 TEST(Registers, divergent_arm_temporaries) {
     auto small = canonical_profile();
     small.rf_rows_per_bank = 2;
@@ -459,10 +429,9 @@ TEST(Registers, divergent_arm_temporaries) {
     require_lanes(shmem_lanes(machine, 64), even_step + odd_step, "the uniform value both arms updated");
 }
 
-// A kernel that declares `.warps` and needs more registers than those warps
-// leave each is refused by qtxc, naming the rows it needs, the room and the
-// bank; without `.warps` it compiles and the launch decides. Seven values at
-// once on six vector registers for the one warp.
+// A kernel that declares `.warps` and needs more registers than those warps leave each is
+// refused by qtxc, naming the rows it needs, the room and the bank. Without `.warps` it compiles
+// and the launch decides.
 TEST(Registers, too_many_for_declared_warps) {
     auto small = canonical_profile();
     small.rf_rows_per_bank = 2;
@@ -479,10 +448,9 @@ TEST(Registers, too_many_for_declared_warps) {
         {"RF allocation cannot fit 1 active warps (bank 0)"}, "without .warps the launch refuses");
 }
 
-// A predicate may be a name. %p0 .. %p6 are p0 .. p6 themselves; any other
-// %name in a predicate position gets one of the predicates the kernel does
-// not name by number. A name is a register or a predicate, not both, and
-// only as many predicate values as there are predicates can be held at once.
+// Predicates by name: which predicate a name gets beside those the kernel names by number, masks
+// by a name, a name used as both a register and a predicate, and more predicate values held at
+// once than there are predicates.
 TEST(Registers, predicate_names) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -511,8 +479,7 @@ TEST(Registers, predicate_names) {
     qtx_refused("sread %a, LANE_ID\nsetp.ne.u32 %a, %a, 0\nhalt\n",
         "%a is used here as a predicate and on line 1 as a vector register", "one name as a register and a predicate");
     qtx_refused("mov %p0, 1\nhalt\n", "%p0 is the predicate p0, not a register", "%p0 as a register");
-    // Eight predicate values held at once do not fit seven predicates; eight
-    // names that are each done before the next begins share.
+    // More values held at once than there are predicates, then the same names done one by one.
     std::string crowded = "sread %lane, LANE_ID\nmov %x, 0\n";
     std::string in_turn = crowded;
     for (int k = 0; k < 8; ++k) {
@@ -528,24 +495,21 @@ TEST(Registers, predicate_names) {
     }
 }
 
-// A name is defined at its first write. A read that no path from the start
-// reaches with the name written is refused: a name written nowhere (with a
-// near name it may be a slip of), a read before the name's only write. A read
-// that some paths reach written is not, nor one after a write under @p.
+// A read that no path from the start reaches with the name written is refused: a name written
+// nowhere (qtxc suggests a near name), a read before the name's only write. A read that some
+// paths reach written is accepted, and so is one after a write under @p.
 TEST(Registers, unwritten_reads) {
     qtx_refused("mov %sum, 2\naddi %out, %snum, 1\nhalt\n",
         "line 2: %snum is read here ('addi %out, %snum, 1') and never written; did you mean %sum?", "a misspelt name");
     qtx_refused("sread %lane, LANE_ID\nadd %y, %lane, %x\nmov %x, 1\nhalt\n",
         "line 2: %x is read here ('add %y, %lane, %x') before anything writes it (its first write is line 3 "
         "('mov %x, 1'))", "a read before the only write");
-    // The only write is one no path reaches: the read is refused. With the
-    // branch conditional, the write is reached on one path and the read is not.
+    // The only write is one no path reaches. With the branch conditional, one path reaches it.
     qtx_refused("bra.uni JOIN\nmov %x, 7\nJOIN: addi %out, %x, 1\nhalt\n",
         "line 3: %x is read here ('addi %out, %x, 1') before anything writes it", "a read after an unreached write");
     (void)nanosm::compile_qtx("umov %u, 1\nusetp.eq.u32 p0, %u, 1\n@p0 bra.uni JOIN\nmov %x, 7\n"
         "JOIN: addi %out, %x, 1\nhalt\n", canonical_profile());
-    // Written on one side of a branch, read after the join: the other side's
-    // value is the author's business.
+    // Written on one side of a branch and read after the join: accepted.
     (void)nanosm::compile_qtx("sread %lane, LANE_ID\numov %u, 1\nusetp.eq.u32 p0, %u, 1\n@p0 bra.uni J\n"
         "mov %x, 1\nJ: add %y, %x, %lane\nhalt\n", canonical_profile());
     const auto masked = compile("sread %lane, LANE_ID\nsetp.lt.u32 p0, %lane, 8\n@p0 mov %x, 4\n"
@@ -577,11 +541,9 @@ TEST(Registers, end_of_file_halts) {
     }
 }
 
-// A name first written under @p holds no register before that write: what
-// it held there is nothing a kernel may read. With a masked load as the first
-// write of a group, the names used before it may share the group's
-// registers, so the kernel needs no more registers than with the load
-// unmasked. (No `.warps` and a small file: names share from the start.)
+// A name first written under @p holds no register before that write: with a masked load as the
+// first write of a group, the names used before it may share the group's registers, and the
+// kernel needs no more registers than with the load unmasked.
 TEST(Registers, masked_first_write_holds_nothing_before) {
     auto small = canonical_profile();
     small.rf_rows_per_bank = 2;
@@ -597,13 +559,9 @@ TEST(Registers, masked_first_write_holds_nothing_before) {
     require_eq(masked.register_count, plain.register_count, "registers with the group's first write masked");
 }
 
-// Constants where a register goes (docs/qtx.md "Small print"): an integer
-// becomes the immediate form, either way round where the sources commute; a
-// float literal, or an integer the field does not hold, is loaded into a
-// uniform register of qtxc's by a umov just before (marked by a note, no
-// warning); not, fneg and fabs are bit operations; `//` and `/* */` are
-// comments. Every result is checked lane by lane, and the integer spellings
-// compile to the words of the same kernel written in the explicit forms.
+// Constants where a register goes (docs/qtx.md "Small print"): integers, float literals and
+// wide words, with not, fneg, fabs and the comment forms. Every result is checked lane by lane,
+// and the integer spellings compile to the words of the same kernel in the explicit forms.
 TEST(Registers, constant_operands) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -733,9 +691,7 @@ TEST(Registers, constant_operands) {
     )", profile);
     require(sugared.words == explicit_forms.words, "the integer spellings do not compile to the explicit forms' words");
 
-    // A constant's register is chosen per site, among those free there: 300
-    // literals take no 300 names, and two phases of sixteen live uniform
-    // names, each across a literal, fit a file of 32.
+    // A constant's register is chosen per site, among those free there.
     std::string many = "sread %x, LANE_ID\n";
     for (int k = 0; k < 300; ++k) many += "fmul %x, %x, " + std::to_string(k) + ".5\n";
     (void)compile(many + "halt\n", profile);
@@ -749,8 +705,7 @@ TEST(Registers, constant_operands) {
         phases += "ur2r %" + std::string(phase) + "_out, %" + phase + "0\n";
     }
     (void)compile(phases + "halt\n", profile);
-    // A site no path reaches, with a bank copy between the umov and its fma,
-    // still gets a register (compile() assembles the result).
+    // A site no path reaches, with a bank copy between the umov and its fma, still gets a register.
     (void)compile(".reg %v<8>\nmov %v0, 1.0\nmov %v3, 2.0\nbra.uni END\nfma %res, %v0, 1.5, %v3\nEND:\nhalt\n", profile);
 
     // A uniform name written further down is swapped out of the first slot.
@@ -773,9 +728,9 @@ INIT:   umov  %u, 7
     }
 }
 
-// What a constant cannot be: the first source where the sources do not
-// commute, fma's addend, beside another constant; and a constant needs a
-// uniform register the file must have room for.
+// What a constant cannot be: the first source where the sources do not commute, fma's addend,
+// beside another constant, a shift count out of range. And a constant needs a uniform register
+// the file must have room for.
 TEST(Registers, constant_operand_refusals) {
     const std::string mov = "; mov puts a constant in a vector register for every other place";
     qtx_refused("sread %x, LANE_ID\nsub %y, 5, %x\nhalt\n",
@@ -792,8 +747,7 @@ TEST(Registers, constant_operand_refusals) {
         "line 2: 'fma %y, %x, %x, 1.0' reads the constant 1.0 as its addend; fma takes a constant only as a "
         "multiplicand", "a float literal as fma's addend");
     qtx_refused("sread %x, LANE_ID\nadd %y, 5, 6\nhalt\n", "reads two constants, 5 and 6", "two constants");
-    // A constant shift count is 0..31 however it is spelt; the register form's
-    // low five bits are the hardware's.
+    // A constant shift count out of range is refused however it is spelt.
     qtx_refused("sread %x, LANE_ID\nshl %y, %x, 32\nhalt\n",
         "line 2: 'shl %y, %x, 32' shifts by 32, and a constant shift count is 0 .. 31", "shl by 32");
     qtx_refused("sread %x, LANE_ID\nshri %y, %x, -1\nhalt\n", "shifts by -1", "shri by -1");
@@ -811,8 +765,7 @@ TEST(Registers, constant_operand_refusals) {
                           canonical_profile()); },
         {"as its first source"}, "a uniform first source in assembly");
     qtx_refused("sread %x, LANE_ID /* never closed\nhalt\n", "line 1: a /* comment has no */", "an open comment");
-    // Thirty-two uniform values live across the line whose constant needs a
-    // thirty-third uniform register.
+    // The uniform file is full across the line whose constant needs one more register.
     std::string full;
     for (int k = 0; k < 32; ++k) full += "umov %k" + std::to_string(k) + ", " + std::to_string(k) + "\n";
     full += "sread %x, LANE_ID\nfmul %y, %x, 1.5\n";
@@ -839,9 +792,8 @@ TEST(Registers, masked_wide_mov) {
         [](uint32_t lane) { return lane < 5 ? nanosm::float_bits(1.5f) : 7u; }, "%m after the masked mov");
 }
 
-// Virtual register and predicate IDs are 32-bit: more than 256 vector names,
-// more than 256 uniform names, and more than 240 predicate names compile and
-// run cleanly whenever live values fit the physical register files.
+// More vector, uniform and predicate names than a register field can number compile and run
+// cleanly when the values held at once fit the register files.
 TEST(Registers, virtual_names_exceed_8bit_cap) {
     const auto& profile = canonical_profile();
     std::string source = "sread %lane, LANE_ID\nmov %sum, 0\numov %usum, 0\n";
@@ -866,8 +818,8 @@ TEST(Registers, virtual_names_exceed_8bit_cap) {
         "sum across 300 virtual uniform names");
 }
 
-// A trailing label after halt stays at instructions.size() even when
-// bank-conflict copies grow the instruction stream.
+// A label after the last halt stays at the end of the program when bank copies add instructions
+// before it.
 TEST(Registers, trailing_label_after_copies) {
     const auto& profile = canonical_profile();
     std::string source = "sread %lane, LANE_ID\nmov %sum, 0\n";

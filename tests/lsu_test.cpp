@@ -124,9 +124,8 @@ void check_edge_widths(const nanosm::Machine& machine, const nanosm::DeviceProfi
     }
 }
 
-// Timelines of single data under an uncontended profile: DRAM = core clock,
-// 8 B beats, gmem latency 4 ticks, pluck 2 (= the bus rate), FIFO latencies
-// as given. Each entry is (stage-to-stage) cycle deltas.
+// Cycle deltas between the stages one datum passes, for each kind of access, under an
+// uncontended profile with the FIFO latencies as given.
 struct Timelines {
     std::vector<int64_t> vector_bus_to_assembly;   // per beat
     std::vector<int64_t> vector_assembly_to_rf;    // per chunk
@@ -157,9 +156,7 @@ Timelines lsu_timelines(uint32_t ingress_latency, uint32_t egress_latency) {
     config.lsu_pluck_words_per_cycle = 2;
     config.lsu_ingress_latency_cycles = ingress_latency;
     config.lsu_egress_latency_cycles = egress_latency;
-    // One group per ldg.v8 (its sixteen sectors pluck straight in, then eight
-    // RF writes); two groups of eight lanes per stg.v8 (so one handoff from a
-    // drained group to the next group's first read beat is in the timeline).
+    // One lane group per ldg.v8 and two per stg.v8, so one handoff between store groups is seen.
     config.lsu_load_group_lanes = 16;
     config.lsu_store_group_lanes = 8;
     Timelines t;
@@ -203,8 +200,7 @@ Timelines lsu_timelines(uint32_t ingress_latency, uint32_t egress_latency) {
         uint64_t group_done = 0; // the group's last word
         for (const auto request : requests) group_done = std::max(group_done, last_word[request]);
         for (uint32_t j = 0; j < 8; ++j) {
-            // Write j (rD + j) is j cycles after the first, which is the
-            // cycle after the group's last word: each entry is 1.
+            // Write j is expected j cycles after the first, so j is taken off.
             t.vector_assembly_to_rf.push_back(
                 static_cast<int64_t>(writes[j].cycle) - static_cast<int64_t>(group_done) - j);
             t.vector_rf_writes.push_back(writes[j].cycle);
@@ -263,7 +259,7 @@ Timelines lsu_timelines(uint32_t ingress_latency, uint32_t egress_latency) {
             require_eq(reads[j].cycle, reads[j - 1].cycle + 1,
                 "stg.v8: read beat " + std::to_string(j) + " (a group's beats are one a cycle)");
         }
-        std::map<uint64_t, std::pair<uint64_t, uint64_t>> slot_span; // slot -> first, last egress write
+        std::map<uint64_t, std::pair<uint64_t, uint64_t>> slot_span; // slot -> first, last write
         for (const auto& event : of(*machine, LsuEdge::egress_write)) {
             auto [it, fresh] = slot_span.emplace(event.id, std::make_pair(event.cycle, event.cycle));
             it->second.second = event.cycle;
@@ -272,8 +268,7 @@ Timelines lsu_timelines(uint32_t ingress_latency, uint32_t egress_latency) {
         for (const auto& [slot, span] : slot_span) slots.push_back(span);
         require_eq(slots.size(), 16, "stg.v8: egress slots");
         for (uint32_t group = 0; group < 2; ++group) {
-            // The group's first egress word against its eighth read beat; the
-            // next group's first read beat against this group's last word.
+            // A group's first egress word after its last read beat, then the handoff to the next.
             t.store_rf_to_egress.push_back(
                 static_cast<int64_t>(slots[8 * group].first) - static_cast<int64_t>(reads[8 * group + 7].cycle));
             if (group != 0)
@@ -311,20 +306,12 @@ bool all_equal(const std::vector<int64_t>& values, int64_t expected) {
     return !values.empty() && std::all_of(values.begin(), values.end(), [&](int64_t v) { return v == expected; });
 }
 
-// The RF-starvation setup of the backpressure test. A stream of movs
-// (latency 1) cannot starve an async writer by booking its bank every cycle:
-// one denial with service owed inhibits new bookings to the bank from the
-// next cycle, so a ready async writer waits at most for the bookings made up
-// to its denial. To hold one for a while, the stream books booking_horizon
-// cycles ahead: fadds whose result reaches the write port that far after
-// their issue (the issue register, Lr and the fadd latency set by
-// with_long_bookings, src/timing.hpp), one per cycle, rotating over
-// booking_horizon destination registers of `bank`. The fadd latency is as
-// long as the five-bit stall field allows at canonical RF depths (window 1,
-// Lr 2, Wd 2: 31 - 2 - 2 - 1 = 26), less a margin.
+// The setup that keeps a register-file bank's write port busy in the backpressure test: a
+// stream of fadds, one a cycle, whose results reach the write port booking_horizon cycles after
+// their issue, rotating over that many destination registers of `bank`.
 constexpr uint32_t booking_latency = 24;
 
-constexpr uint32_t booking_horizon = 1 + 2 + booking_latency; // issue register + canonical Lr + latency
+constexpr uint32_t booking_horizon = 1 + 2 + booking_latency; // issue register + RF read + latency
 
 void with_long_bookings(nanosm::DeviceProfile& config) {
     config.timing.fadd = booking_latency;
@@ -354,13 +341,9 @@ TEST(Lsu, sparse_launch_images) {
     require(machine.read_gmem_u32(0) == 0, "unspecified gmem was not zero");
 }
 
-// ldg.v8 / stg.v8 are per lane: each ACTIVE lane moves the sector at ITS
-// OWN address, and the sector's word j is rD + j (rS + j) at that lane. The
-// reversed-lane check first: memory holds word indices and lane l names the
-// sector at 32 x (15 - l), so r(D + 3) must hold 123, 115, ..., 3 -- a load
-// and a store that shared one wrong lane permutation could not pass it. Then
-// a store to per-lane sectors with guard bytes, and both under a write mask
-// (@p): masked-off lanes make no request and keep their old values.
+// ldg.v8 and stg.v8 move one sector per active lane, at that lane's own address: a load with
+// the lanes' sectors reversed, a store to per-lane sectors between guard bytes, and both under
+// a mask.
 TEST(Lsu, lsu_v8_per_lane_mapping) {
     constexpr uint32_t target = 4096;
     const auto image = [] {
@@ -370,8 +353,7 @@ TEST(Lsu, lsu_v8_per_lane_mapping) {
         std::fill(gmem.begin() + target - 64, gmem.begin() + target + 512 + 64, 0xA5);
         return launch;
     };
-    // r30 = 32 x (15 - lane): the source sectors, reversed; r31 = 4096 + 32 x
-    // lane: the target sectors; r(16 + j) = lane x 256 + a tag for j.
+    // r30: the source sectors, reversed. r31: the target sectors. r16 on: the lane and a tag.
     std::string setup = R"(
         sread r1, LANE_ID
         xori r2, r1, 15
@@ -397,7 +379,6 @@ TEST(Lsu, lsu_v8_per_lane_mapping) {
                     "ldg.v8 r11 lane " + std::to_string(lane) + " is not word 3 of the sector at 32 x (15 - lane)" + what);
             }
             for (uint32_t j = 0; j < 8; ++j) {
-                // Written-out contract, independent of the implementation.
                 require(machine.read_reg(0, lane, 8 + j) == (active ? 8 * (15 - lane) + j : 0u),
                     "ldg.v8 r" + std::to_string(8 + j) + " lane " + std::to_string(lane) +
                         (active ? " is not word j of that lane's sector" : " was written though masked off") + what);
@@ -419,8 +400,8 @@ TEST(Lsu, lsu_v8_per_lane_mapping) {
     }
 }
 
-// A stg.v8's sources are read later, once per lane group: a younger
-// overwrite of one of them waits for the store.
+// A younger overwrite of a stg.v8's source waits until the store has read it, and the store
+// sends the old values.
 TEST(Lsu, lsu_v8_store_source_lifetime) {
     const std::string text = R"(
         sread r1, LANE_ID
@@ -453,15 +434,8 @@ TEST(Lsu, lsu_v8_store_source_lifetime) {
     require(machine.read_reg(0, 3, 8) == 99, "the younger overwrite was lost");
 }
 
-// The read depbar on the global forms: a stg.v8's falls at its last data
-// read, an ldg's and a stg's when their command slot's read of their last
-// register is granted (canonical, with a slot free: the queue at issue + 1,
-// the slot's read at issue + 2, the counter zero from issue + 3). A writer of
-// a source waiting on it issues while the instruction's own depbar is still
-// raised: before the stg.v8 has completed, three cycles after the ldg, and
-// the cycle after the stg's data read (the stg waits in the queue for the
-// store buffer, which the stg.v8's data holds; its address and data sit in
-// different banks and are read in one cycle).
+// The read depbar of a stg.v8, an ldg and a stg: a writer of a source that waits on it issues
+// once the register has been read, while the instruction's own depbar is still raised.
 TEST(Lsu, read_depbar_on_global_forms) {
     const auto& profile = canonical_profile();
     const std::string text = R"(
@@ -536,13 +510,9 @@ TEST(Lsu, stg_two_lanes_on_one_word) {
     require(machine.read_gmem_u32(0) == 0x12345678, "the PANIC came after a write");
 }
 
-// The v8 / uni / scalar contracts, in both builds. A v8 lane's address is
-// sector (32-byte) aligned and a scalar or uni word 4-byte aligned: the
-// machine's PANIC (two lanes of a stg.v8 naming one sector is the
-// sanitizer's; ldg.uni's base is a uniform register). ldg.v8 / stg.v8 need
-// 32-byte sectors (a lane's eight words are one sector): on a profile with
-// other sectors they are refused when compiled and at kernel load, not at
-// dispatch; scalar ldg / stg work there.
+// What the global forms refuse: a v8 address off a sector boundary, a scalar or uniform address
+// off a word boundary, a sector out of bounds, and ldg.v8 / stg.v8 on a profile with other
+// sectors, when compiled and at kernel load. A scalar ldg runs on such a profile.
 TEST(Lsu, lsu_contract_panics) {
     {
         auto profile = canonical_profile();
@@ -561,9 +531,7 @@ TEST(Lsu, lsu_contract_panics) {
     };
     auto sixteen = canonical_profile();
     sixteen.gmem_sector_bytes = 16;
-    // Kernel load: a scalar ldg compiled for 16-byte sectors, its opcode
-    // changed to ldg.v8 (r15 is named so the register count already covers
-    // r8..r15).
+    // For kernel load: a scalar ldg patched into an ldg.v8 (r15 makes the register count fit).
     auto patched = compile("mov r0, 0\nmov r15, 0\nldg r8, [r0]\nhalt\n", sixteen);
     auto word = nanosm::decode(patched.words.at(2));
     require(word.opcode == nanosm::Opcode::ldg, "expected the scalar ldg at pc 16");
@@ -605,12 +573,9 @@ TEST(Lsu, lsu_contract_panics) {
     require_lanes(machine, 1, pattern_word(1), "scalar ldg on 16-byte sectors");
 }
 
-// Gathers: one request per lane, no merging, any lane-address relation;
-// ldg.uni is the declared broadcast (one request). Every LSU read rides ONE
-// ordered stream (lsu.read_streams is 2: the TMA's and this one) because the
-// one load buffer takes data in request order, so every load returns in
-// request order, and two ldg.v8 commands are never interleaved, neither by
-// the FIFO controller nor by the legal interleave hook.
+// Gathers make one request per lane whatever the lanes' addresses, and ldg.uni one request.
+// Loads return in request order, and two ldg.v8 are never interleaved, under the FIFO
+// controller and under the legal interleave hook.
 TEST(Lsu, lsu_gather_requests) {
     const auto gather = [](const std::string& address_code, uint32_t expected_sectors,
                            const std::function<uint32_t(uint32_t)>& word_of_lane) {
@@ -693,8 +658,8 @@ TEST(Lsu, lsu_gather_requests) {
     }
 }
 
-// Scatters: sixteen masked sector writes; byte enables keep every unselected
-// byte, including other lanes' words in a shared sector.
+// Scatters: one masked sector write per lane. Every byte not selected is kept, other lanes'
+// words in a shared sector included.
 TEST(Lsu, lsu_scatter_byte_enables) {
     auto launch = launch_warps(1);
     auto& gmem = image_bytes(launch.gmem_image, 2048);
@@ -733,11 +698,9 @@ TEST(Lsu, lsu_scatter_byte_enables) {
         "each scatter is not sixteen masked sector writes");
 }
 
-// The backpressure chain: RF write port blocked -> load buffer full -> (no
-// vector sector register) ingress FIFO head blocked -> FIFO full ->
-// return-ready low -> the controller holds beats -> queue full ->
-// request-ready low -> both command slots held -> the next ldg waits at the
-// LSU queue's head (issue took it: the queue had room). Nothing is lost.
+// The backpressure chain from a blocked register-file write port back to the LSU queue's head:
+// its links are seen waiting in one cycle together, and no data is lost. A control run with a
+// free write port shows none of it.
 TEST(Lsu, lsu_backpressure_chain) {
     const auto run = [](bool storm) {
         auto config = canonical_profile();
@@ -745,16 +708,12 @@ TEST(Lsu, lsu_backpressure_chain) {
         config.tma_sector_credits = 0;
         config.gmem_queue_sectors = 8;
         config.lsu_ingress_sectors = 2;
-        // The bases are uniform, so every lane of a ldg.v8 loads the same
-        // sector; its lanes pass in four groups of eight RF writes.
+        // The bases are uniform, so every lane of a ldg.v8 loads the same sector.
         with_long_bookings(config);
         auto launch = launch_warps(2);
         auto& gmem = image_bytes(launch.gmem_image, 4096);
         fill_pattern(gmem, 0, 1024, 0);
-        // Warp 1 books RF bank 0 every cycle, booking_horizon cycles ahead
-        // (a ready load buffer then waits out up to that many old bookings
-        // per denial; a mov storm cannot starve it). Its first instruction
-        // waits for its own result, so warp 0's loads issue before the storm.
+        // Warp 1 books bank 0 every cycle. Its first instruction waits, so warp 0's loads go first.
         std::string text = R"(
             usread ur0, WARP_ID
             ur2r r29, ur0
@@ -792,16 +751,9 @@ TEST(Lsu, lsu_backpressure_chain) {
         return std::make_tuple(linked, machine.trace().summary());
     };
     const auto [linked, summary] = run(true);
-    // Each write bound for bank 0 (r0, r3, r6, r9, r12, r15, per group)
-    // waits out at most the bookings made up to the cycle it was denied (from
-    // the next cycle bank 0's inhibit bit refuses warp 1's): blocked, but
-    // never starved.
-    // A group's eight writes follow each other, so only a group's first
-    // bank-0 write meets a full horizon of old bookings; the later ones wait
-    // out only what was booked since.
     require(summary.lsu_rf_write_wait_cycles >= 2 * booking_horizon,
         "the RF write port was never the blocked link (" + std::to_string(summary.lsu_rf_write_wait_cycles) + " wait cycles)");
-    // Twenty-four writes go to bank 0: three per group, four groups a load.
+    // Twenty-four writes go to bank 0, each waiting out at most one horizon of old bookings.
     require(summary.lsu_rf_write_wait_cycles <= 24 * (booking_horizon + 1), "a load group waited past the booking horizon");
     require(summary.lsu_ingress_full_cycles != 0, "return-ready never dropped (ingress FIFO never full)");
     require(summary.lsu_request_wait_cycles != 0, "request-ready never dropped");
@@ -813,14 +765,9 @@ TEST(Lsu, lsu_backpressure_chain) {
         "the control run (free RF write port) still filled the ingress FIFO");
 }
 
-// TMA priority on port A: a returned TMA sector waits only for the SIMT
-// access already in port A, never for one granted after it became ready.
-// Read streams: TMA (ID 0) and vector (ID 1) sectors interleave in the
-// controller's global order at sector granularity; each lands correctly.
-// Also with a read port of three words on eight-byte beats and a bus as fast
-// as the core: the head beat is then left half read, and one cycle's read
-// can end one stream's sector and start the other's; each word still goes to
-// its own stream's oldest read record.
+// A TMA load and an ldg.v8 in flight together: their sectors come back interleaved and each
+// lands where it belongs. Also with a read port that leaves the head beat half read, where one
+// cycle's read ends one stream's sector and starts the other's.
 TEST(Lsu, lsu_tma_and_vector_streams_interleave) {
     for (const bool odd_pluck : {false, true}) {
         auto config = canonical_profile();
@@ -876,13 +823,9 @@ TEST(Lsu, lsu_tma_and_vector_streams_interleave) {
     }
 }
 
-// The boundary tripwire: a controller that returns an ordered ID out of
-// request order is a contract violation the SM refuses, by the sanitizer's
-// PANIC. With both clocks at 1 GHz request 2 comes back ahead of request 1.
-// At two lanes a group that is another group's sector, which the load buffer
-// refuses while group 0 waits for the sector that was skipped: the order is
-// checked before the buffer is asked, so this is the same PANIC and not a
-// hang. At four lanes a group it is group 0's own.
+// A controller that returns a read out of request order is refused by the sanitizer's PANIC,
+// also when the early sector belongs to another lane group than the one being filled: the
+// same PANIC and not a hang.
 TEST(Lsu, lsu_controller_contract_tripwire) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     constexpr std::string_view needle = "contract violation: read stream 1 (vector) returned request";
@@ -907,12 +850,8 @@ TEST(Lsu, lsu_controller_contract_tripwire) {
     }
 }
 
-// A gather writes the RF, and frees its command slot, when its last word is
-// in; the rest of that word's sector is still arriving and its read record
-// lives until the sector's last byte. With a slow DRAM clock the next gather
-// puts sixteen reads in flight from that slot meanwhile, and the third
-// gather takes the first one's slot while that tail still drains: each
-// gather still gets its own data.
+// Three gathers under a slow DRAM clock: a gather's command slot is taken again while the rest
+// of its last sector is still arriving, and each gather still gets its own data.
 TEST(Lsu, lsu_gather_tail_after_retirement) {
     auto config = canonical_profile();
     config.dram_clock_hz = 125000000;
@@ -929,10 +868,8 @@ TEST(Lsu, lsu_gather_tail_after_retirement) {
     }
 }
 
-// The LSU's sizes are in the profile fingerprint, and a profile that breaks
-// the unit's structure is refused: two-sector FIFOs at least, a command
-// slot, and FIFO latencies of 1..64 (a BRAM FIFO is never fall-through).
-// ldg.uni survives qtxc, qtxas, the print and the encoding.
+// The LSU's sizes are in the profile fingerprint, a profile that breaks the unit's structure is
+// refused, and ldg.uni survives qtxc, qtxas, the print and the encoding.
 TEST(Lsu, lsu_profile_and_encoding) {
     const auto& profile = canonical_profile();
     for (const auto& [field, value] : {std::pair{&nanosm::DeviceProfile::lsu_active_commands, 1u},
@@ -967,10 +904,8 @@ TEST(Lsu, lsu_profile_and_encoding) {
     require(nanosm::decode(nanosm::encode(decoded)).opcode == nanosm::Opcode::ldg_uni, "ldg.uni encoding round trip");
 }
 
-// Per-edge widths: the vector path at pluck 1 and 2, gathers, scatters and
-// TMA (load and store) at pluck 1, all under a bus 8-32x faster than the
-// pluck, so that the declared SM widths are the binding ones (and the test
-// requires they are reached, so it is not vacuous).
+// Per-edge widths, under a bus much faster than the pluck so that the unit's own widths bind:
+// the vector path, gathers, scatters and the TMA's load and store. Each width is also reached.
 TEST(Lsu, lsu_edge_widths) {
     for (const uint32_t pluck : {1u, 2u}) {
         const auto config = fast_bus_profile(pluck);
@@ -1041,10 +976,9 @@ TEST(Lsu, lsu_edge_widths) {
     }
 }
 
-// No fall-through: each datum spends exactly one cycle per register stage
-// plus the declared FIFO latency, uncontended. The two FIFO latencies are
-// real stages: raising both from 1 to 3 shifts every timeline that crosses
-// one FIFO by exactly 2 cycles.
+// No fall-through: uncontended, each datum spends one cycle per register stage plus the FIFO's
+// declared latency, and raising both FIFO latencies shifts every timeline that crosses one FIFO
+// by as much.
 TEST(Lsu, lsu_no_fall_through_timelines) {
     const auto t = lsu_timelines(1, 1);
     require(all_equal(t.vector_bus_to_assembly, 1),
@@ -1056,12 +990,8 @@ TEST(Lsu, lsu_no_fall_through_timelines) {
     require(t.uni_bus_to_assembly == 1 && t.uni_assembly_to_rf == 1, "ldg.uni: bus -> assembly -> RF is not 1 + 1");
     require(all_equal(t.gather_bus_to_read, 1) && t.gather_assembly_to_rf == 1,
         "gather: bus -> FIFO read -> RF is not 1 + 1");
-    // The beat sampled at t is at the RF output, filling the assembly
-    // register, at t + Lr; the egress port reads it (Q) one cycle later.
     require(all_equal(t.store_rf_to_egress, canonical_profile().rf_read_latency_cycles + 1),
         "stg.v8: a group's eighth RF read beat -> its first egress word is not Lr + 1 cycles");
-    // The store buffer is refilled in the cycle its last word drained
-    // (its consumer runs first in the tick): a handoff, not a read-through.
     require(all_equal(t.store_drain_to_next_rf, 0),
         "stg.v8: the next group's first read beat is not in the cycle the store buffer drained");
     require(all_equal(t.store_slot_to_request, 1), "stg.v8: complete slot -> write request is not the egress latency (1)");
@@ -1086,11 +1016,9 @@ TEST(Lsu, lsu_no_fall_through_timelines) {
     }
 }
 
-// One write contract. A TMA store and an stg.v8 of the same 512 B under the
-// same (canonical) profile: every write is acknowledged exactly
-// gmem.latency_dram_ticks after its last bus beat; TMA credits are released
-// in the ack's cycle. The LSU's command slot does not wait for any of it: it
-// is released the cycle after the store's last sector request is accepted.
+// One write contract for a TMA store and a stg.v8 of the same bytes: every write is
+// acknowledged gmem.latency_dram_ticks after its last bus beat, the TMA's credits come back in
+// that cycle, and the LSU's command slot is released without waiting for any acknowledgement.
 TEST(Lsu, lsu_one_write_contract) {
     const auto config = canonical_profile();
     const auto ack_lags = [](const nanosm::Machine& machine) {
@@ -1151,7 +1079,7 @@ TEST(Lsu, lsu_one_write_contract) {
         require_eq(released, last_request + 1, "the stg.v8 slot's release (the cycle after its last sector request)");
         require(released < first_ack, "the stg.v8 slot was held until an acknowledgement");
         lsu_lags = ack_lags(machine);
-        for (uint32_t i = 0; i < 128; ++i) // lane i / 8's sector, word i % 8: r(8 + i % 8) at that lane
+        for (uint32_t i = 0; i < 128; ++i) // lane i / 8's sector, word i % 8
             require(machine.read_gmem_u32(1024 + 4 * i) == i / 8 + 16 * (i % 8), "stg.v8 data");
     }
     require(tma_lags.size() == 16 && lsu_lags.size() == 16, "expected sixteen writes per client");
@@ -1159,21 +1087,16 @@ TEST(Lsu, lsu_one_write_contract) {
         "TMA store and stg.v8 acks are not both gmem.latency_dram_ticks after the last beat");
 }
 
-// A store's command slot is its own only until its last sector request is
-// accepted; its acknowledgements are counted in its record. With two command
-// slots, two stg.v8 and then an ldg.v8: the load leaves the LSU queue for a
-// slot (in the cycle a store gives its slot up) while both stores still wait
-// for acknowledgements (their depbars still counted), and each store's
-// depbar counts down the cycle after its own last acknowledgement, not
-// before.
+// Two stg.v8 and then an ldg.v8 on two command slots: the load takes a slot while both stores
+// still wait for acknowledgements, and each store's depbar counts down the cycle after its own
+// last acknowledgement.
 TEST(Lsu, store_slot_freed_at_last_request) {
     const auto config = canonical_profile();
     require(config.lsu_active_commands == 2, "the test is written for two command slots");
     std::string text = "sread r1, LANE_ID\nshli r0, r1, 5\naddi r2, r0, 1024\naddi r3, r0, 2048\n";
     for (uint32_t j = 0; j < 8; ++j) text += "addi r" + std::to_string(8 + j) + ", r1, " + std::to_string(16 * j) + "\n";
     text += "stg.v8 [r2], r8\nstg.v8 [r3], r8\nldg.v8 r16, [r0]\nhalt\n";
-    // Both stores count on one depbar (qtxc reuses it for the same registers):
-    // it reads 2 while both wait, 1 after the first completes, then 0.
+    // Both stores count on one depbar, which steps down once as each completes.
     std::vector<uint8_t> bars;
     for (const auto& inst : qtx_program(text).instructions) {
         if (inst.opcode == nanosm::Opcode::stg_v8) bars.push_back(inst.control.set_depbar);
@@ -1193,7 +1116,8 @@ TEST(Lsu, store_slot_freed_at_last_request) {
         tick_capped(machine);
         require(machine.lsu_commands_in_flight() <= 2, "more than two LSU commands hold slots");
         const auto value = machine.depbar_value(0, bar);
-        if (value < counted) lowered.at(1 - value) = machine.cycle() - 1; // 2 -> 1: the first store; 1 -> 0: the second
+        // A step from 2 to 1 is the first store's, from 1 to 0 the second's.
+        if (value < counted) lowered.at(1 - value) = machine.cycle() - 1;
         counted = value;
     }
     // Each command's trace slice starts in the cycle it takes its slot.
@@ -1216,8 +1140,8 @@ TEST(Lsu, store_slot_freed_at_last_request) {
     }
 }
 
-// The DRAM runs on its own clock: at a core clock four times the DRAM's, an
-// ldg.uni's one sector is two 16-byte bus beats four core cycles apart.
+// The DRAM runs on its own clock: with a core clock several times the DRAM's, one sector's bus
+// beats are that many core cycles apart.
 TEST(Lsu, dram_uses_its_own_clock) {
     auto config = canonical_profile();
     config.core_clock_hz = 4;
@@ -1239,10 +1163,8 @@ TEST(Lsu, dram_uses_its_own_clock) {
 
 // ---- the LSU's queue (src/machine/lsu.cpp: the front end) ----
 
-// One warp's stg and then an ldg of the same words, back to back: the ldg
-// issues while the store is still in flight (its depbar raised), and the
-// queue keeps them in order (requests leave in command order), so the load
-// reads what was stored.
+// One warp's stg and then an ldg of the same words, back to back: the ldg issues while the
+// store is still in flight, and reads what was stored.
 TEST(Lsu, stg_then_ldg_of_one_word_reads_the_store) {
     const auto& profile = canonical_profile();
     auto machine = gmem_debug_machine(profile, R"(
@@ -1267,11 +1189,9 @@ TEST(Lsu, stg_then_ldg_of_one_word_reads_the_store) {
 
 // (A full LSU queue refusing only its warp: FullQueue in shmem_test.cpp.)
 
-// An ldg and a stg.v8 whose lanes are all off (their predicate sampled at
-// issue + 1) take no command slot, no register read and no request, and give
-// back at issue + 1 what they took at issue: the queue entry (one entry: the
-// instruction behind each, refused the cycle after, issues the cycle after
-// that), the depbar and the read depbar (0 from issue + 2).
+// An ldg and a stg.v8 whose lanes are all off take no command slot, no register read and no
+// request, and give back the cycle after their issue what they took at it: the queue entry,
+// the depbar and the read depbar.
 TEST(Lsu, masked_off_entry_gives_back) {
     auto profile = canonical_profile();
     profile.lsu_queue_entries = 1;
@@ -1311,10 +1231,9 @@ TEST(Lsu, masked_off_entry_gives_back) {
     require_lanes(*machine, 4, [](uint32_t lane) { return 5 * (8 * lane + 1) + 2; }, "ldg data");
 }
 
-// qtxc makes a writer of an ldg.v8's address wait on the read depbar alone,
-// which falls when the LSU's command slot has read the address: on the
-// machine the writer issues long before the load's data returns, and the
-// load used the address it was issued with.
+// qtxc makes a writer of an ldg.v8's address wait on the read depbar alone. On the machine the
+// writer issues long before the load's data returns, and the load used the address it was
+// issued with.
 TEST(Lsu, writer_of_an_ldg_v8_address_waits_on_the_read_depbar) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -1351,10 +1270,9 @@ TEST(Lsu, writer_of_an_ldg_v8_address_waits_on_the_read_depbar) {
     }
 }
 
-// A scalar stg's address and data may share a register-file bank (r3 and
-// r6: bank 0). qtxc inserts no copy for it; the machine and the assembler
-// take it. Its command slot reads the address first and the data the cycle
-// after (one read port per bank).
+// A scalar stg whose address and data share a register-file bank: qtxc inserts no copy, the
+// assembler and the machine take it, and the command slot reads the address first and the
+// data the cycle after.
 TEST(Lsu, stg_registers_in_one_bank) {
     const auto& profile = canonical_profile();
     const auto program = qtx_program("stg [r3 + 64], r6\nhalt\n", profile);
@@ -1375,10 +1293,8 @@ TEST(Lsu, stg_registers_in_one_bank) {
     require_lanes(gmem_lanes(*machine, 64), 9, "stg data");
 }
 
-// ldg.uni through the queue: its base is a uniform register sampled at its
-// issue + 1; it leaves the queue for a command slot, planned, once that base
-// is at the URF output (canonical: issue + 2), with no vector register read.
-// Its word goes to every lane.
+// ldg.uni through the queue: it leaves for a command slot once its uniform base is at the
+// uniform register file's output, and its word goes to every lane.
 TEST(Lsu, ldg_uni_through_the_queue) {
     const auto& profile = canonical_profile();
     auto machine = gmem_debug_machine(profile, R"(

@@ -1,10 +1,5 @@
-// The register file: one-round reads, the RF write decision, read / write depth, the read side and 16 warps.
-//
-// Port A's edge convention: a read SAMPLED at S has its operand at S + Lr; a
-// write PRESENTED at the RF write port at W is at the RAM at W + Wd, lands at
-// that edge and is visible to samples from W + Wd + 1 -- no forwarding. The
-// debug trace shows the samples ("RF read") and the presentations ("RF
-// write"); the landing is the cycle whose tick changed the register.
+// The register file: one-round reads, the write decision, read and write depths, async readers and
+// writers under contention, and a launch that fills every warp slot.
 #include "test_support.hpp"
 
 namespace {
@@ -13,8 +8,7 @@ using namespace nanosm_test;
 
 using Slices = std::vector<std::pair<uint64_t, uint64_t>>;
 
-// An lds.uni's result is written to the RF D + Lb + (issue to grant) - 1
-// after its issue.
+// The part of an lds.uni's issue-to-RF-write time that moves with the shmem depths.
 uint32_t lds_shift(const nanosm::DeviceProfile& profile) {
     return profile.shmem_port_a_depth + profile.shmem_read_latency_cycles + issue_to_shmem_grant(profile) - 1;
 }
@@ -31,21 +25,15 @@ void check_read_capacity(const nanosm::Machine& machine, const nanosm::DevicePro
     }
 }
 
-// The RF write-decision scenarios keep their cycles at any shmem depths:
-// every cycle after an lds.uni moves by X = lds_shift (D + Lb + its issue to
-// grant - 1), so the lds.uni's stall is 1 + X, and a fadd booking placed
-// against its result needs latency base + D + Lb + its issue to grant -
-// issue_to_dispatch - 1 (the fadd's booking already moves by
-// issue_to_dispatch). The address register ur1 is zero from launch. The
-// first instruction issues at fetch_to_issue.
+// The fadd latency that keeps a write-decision scenario's fadd bookings against an lds.uni's result
+// at any shmem depths.
 uint8_t shifted_fadd_latency(const nanosm::DeviceProfile& profile, uint32_t base) {
     return static_cast<uint8_t>(base + profile.shmem_port_a_depth + profile.shmem_read_latency_cycles +
         issue_to_shmem_grant(profile) - nanosm::issue_to_dispatch(profile) - 1);
 }
 
-// The RF depths the timing tests run at. r2ur reads its source through the
-// vector RF, so the uniform writers' fixed path to the URF write port
-// (urf.issue_to_port_cycles) must cover the issue register + Lr.
+// The canonical profile at the given RF read latency and write depth, with a uniform write path
+// long enough for the read latency.
 nanosm::DeviceProfile rf_depth_profile(uint32_t lr, uint32_t wd) {
     auto profile = canonical_profile();
     profile.rf_read_latency_cycles = lr;
@@ -80,9 +68,8 @@ uint64_t last_rf_read(const nanosm::Machine& machine, uint8_t reg) {
     return reads.back();
 }
 
-// Every inhibited cycle (a refusal of one cycle) leaves a hole that an async
-// reader takes the next cycle: a bank-0 read of anything but the SIMT
-// stream's r27.
+// Every refusal lasts one cycle and leaves a hole that an async reader takes the next cycle: a read
+// of the stream's bank that is not the stream's own register.
 void require_holes_used(const nanosm::Machine& machine, const Slices& refused) {
     const auto reads = warp0_reads(machine);
     for (const auto& [start, length] : refused) {
@@ -97,11 +84,8 @@ void require_holes_used(const nanosm::Machine& machine, const Slices& refused) {
 
 } // namespace
 
-// One round ends a reader's samples at issue + issue_to_sample, before the
-// earliest any later write of the warp can land (earliest_rf_visible: 7 at
-// canonical). So qtxc buys no WAR stall, neither for a fixed writer nor for
-// an async one, and the reader captures the old value. A counted loop in four
-// warps still drains its fixed reads and predicates at every branch.
+// qtxc puts no stall between a reader and a later writer of its register, fixed or async, and the
+// reader gets the old value. A counted loop in several warps ends with the right count.
 TEST(Rf, rf_one_round_war_and_branch) {
     const auto& profile = canonical_profile();
     require(nanosm::issue_to_sample + 1 < nanosm::earliest_rf_visible(profile), "a younger write could land first");
@@ -132,10 +116,8 @@ TEST(Rf, rf_one_round_war_and_branch) {
     check_read_capacity(loop, profile);
 }
 
-// Seeded random adds and xoris over twelve registers in sixteen warps: every
-// add's sources are one register twice or two registers in different banks
-// (one round, one read port per bank). Every warp ends with the sequential
-// result, and no cycle samples a bank more than its ports allow.
+// Seeded random adds and xoris in every warp at once: each warp ends with the sequential result,
+// and no cycle samples a bank more than its read ports allow.
 TEST(RfSlow, rf_seeded_competing_warps) {
     const auto& profile = canonical_profile();
     const uint32_t warps = 16;
@@ -175,14 +157,8 @@ TEST(RfSlow, rf_seeded_competing_warps) {
     check_read_capacity(machine, profile);
 }
 
-// An lds's issue does not depend on its own addresses. Shmem word 0 is the
-// lane mask the plain lds's addresses are built from: mask 15 is one round
-// (sixteen lanes on sixteen banks), mask 7 two (lanes l and l + 8 share a
-// bank). Both issue in the same cycle; the rounds move only the completion.
-// One round puts the result at the RF port at issue + one_round_port; the
-// fadd's latency books bank 0's port on the two-round result's port cycle,
-// so that result is denied and written one cycle later. Results land Wd
-// after their port.
+// An lds issues in the same cycle whether its addresses take one bank round or two: only its result
+// moves, and a fixed booking of its bank's write port delays the two-round result once more.
 TEST(Rf, lds_issue_ignores_its_rounds) {
     auto profile = canonical_profile();
     const auto one_round_port =
@@ -234,16 +210,9 @@ TEST(Rf, lds_issue_ignores_its_rounds) {
         "two rounds: the result's landing (ready when the fadd's booking holds bank 0: written one cycle later)");
 }
 
-// The RF write decision against fixed bookings. A ready async result denied
-// by a booking of its bank with service owed sets the bank's inhibit bit:
-// from the next cycle through the cycle the result is written, fixed
-// bookings to the bank are refused (a booking made in the denial cycle
-// itself still goes through). With nothing owed, a denied result lets one
-// more booking through; a booking refused for its port changes nothing.
-// Inhibition refuses only fixed bookings to the inhibited bank (a
-// destination of an lds.uni is not a booking), and with no async writer
-// ready nothing is inhibited. Cycles are relative to the first issue s;
-// X = lds_shift.
+// The RF write decision against fixed bookings: an async result denied its bank's port with and
+// without service owed, a booking refused for its port, which instructions an inhibited bank
+// refuses, and a run with no async writer.
 TEST(Rf, rf_owed_inhibits_after_denial) {
     auto profile = canonical_profile();
     const auto x = lds_shift(profile);
@@ -255,8 +224,8 @@ TEST(Rf, rf_owed_inhibits_after_denial) {
         std::string what;
         uint32_t fadd = 0;
         std::string body;
-        std::vector<std::pair<uint32_t, std::vector<uint64_t>>> issues; // instruction index -> its issue cycles
-        std::vector<std::pair<uint32_t, std::vector<uint64_t>>> writes; // register -> the cycles it landed
+        std::vector<std::pair<uint32_t, std::vector<uint64_t>>> issues; // index -> issue cycles
+        std::vector<std::pair<uint32_t, std::vector<uint64_t>>> writes; // register -> landings
         std::optional<Slices> inhibited;                                // "RF write inhibited"
         std::optional<Slices> reserved;                                 // "RF write reservation"
         std::vector<Counter> counters;
@@ -291,8 +260,7 @@ TEST(Rf, rf_owed_inhibits_after_denial) {
         )",
             {{6, {s + 6 + x}}, {7, {s + 7 + x}}, {8, {s + 9 + x}}}, {{3, {s + 5 + x + wd}}, {12, {s + 8 + x + wd}}},
             Slices{{s + 8 + x, 1}}, std::nullopt, {}},
-        // The add's booking is only issue_to_dispatch + alu ahead of its
-        // issue: latency 5 + X puts the fadd's port on the add's.
+        // This fadd latency puts the fadd's write port cycle on the add's.
         {"a booking refused for its port", static_cast<uint32_t>(5 + x), R"(
             mov r61, 0
             fadd r6, r4, r4
@@ -303,9 +271,7 @@ TEST(Rf, rf_owed_inhibits_after_denial) {
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )",
             {}, {}, std::nullopt, Slices{{s + 5 + x, 1}}, {}},
-        // Bank 0's inhibit bit is set at s + 6 + X and s + 7 + X: the lds.uni
-        // and the bank-1 mov issued then are not refused. The second
-        // lds.uni's result meets fadd r12's booking: X later too.
+        // The second lds.uni and the bank-1 mov after it issue while bank 0 is inhibited.
         {"inhibition is bank- and booking-local", shifted_fadd_latency(profile, 4), R"(
             mov r61, 0
             fadd r6, r4, r4
@@ -364,8 +330,8 @@ TEST(Rf, rf_owed_inhibits_after_denial) {
     }
 }
 
-// The round-robin choice itself (one bank): scan from the cursor, skip holders
-// not ready, grant up to the free ports, move past the last one granted.
+// The round-robin grant function alone, for one bank: where it starts, whom it skips, how many it
+// grants and where it leaves the cursor.
 TEST(Rf, round_robin_grant) {
     using RoundRobin = nanosm::RoundRobinGrant;
     const auto grant = [](std::vector<uint8_t> ready, uint32_t cursor, uint32_t ports) {
@@ -380,7 +346,6 @@ TEST(Rf, round_robin_grant) {
     require(same(grant({1, 0, 1, 0}, 2, 0), {}, 2), "no free port: nobody granted, the cursor stays");
     require(same(grant({0, 0, 0, 0}, 2, 1), {}, 2), "nobody ready: the cursor stays");
     require(same(grant({1, 1, 1, 0}, 1, 2), {1, 2}, 3), "two ports: two grants, past the last");
-    // Two holders that stay ready alternate.
     uint32_t cursor = 0;
     std::vector<uint32_t> turns;
     for (int i = 0; i < 6; ++i) {
@@ -391,24 +356,15 @@ TEST(Rf, round_robin_grant) {
     require(turns == std::vector<uint32_t>{1, 3, 1, 3, 1, 3}, "two persistently ready holders did not alternate");
 }
 
-// The acc.ld transfer pipeline freezes and resumes. Beat 0 (r16, bank 1) is
-// first at the pipeline's output at P = A + issue_to_dispatch + 1 + Dt + Lt
-// (A the acc.ld's issue). Six fadds book bank 1 for P .. P + 5: the whole
-// pipeline holds -- no tmem read launches or samples, the depbar stays set,
-// done() is false -- while the add r46 that wants bank 1 is held, first by
-// its own booked port, then (P + 2 .. P + 6) by the inhibit bit (set from
-// the cycle after beat 0's first denial through its grant). Beats 0-5 are
-// written at P + 6 .. P + 11 with no refill bubble; beat 6 (bank 1) meets
-// r43's booking at P + 12 and goes at P + 13, beat 7 at P + 14; the
-// depbar clears as the last beat lands. A calibration run (fadd latency 1)
-// measures A and the first fadd's issue, from which the fadd latency that
-// puts the bookings on P follows.
+// An acc.ld whose first beat is denied its bank's write port by fixed bookings: the whole transfer
+// pipeline holds and then resumes with no bubble, a later beat is denied once more, and the depbar
+// clears as the last beat lands.
 TEST(Rf, acc_ld_pipeline_freeze) {
     auto profile = canonical_profile();
     const auto t = nanosm::issue_to_dispatch(profile);
     const auto dt = profile.tmem_port_depth;
     const auto lt = profile.tmem_read_latency_cycles;
-    // P - A = t + 1 + Dt + Lt; the add r46 issues at P - 3.
+    // The acc.ld's stall: the add r46 issues shortly before beat 0 is at the pipeline's output.
     const auto r46_after = t + 1 + dt + lt - 3;
     const std::string body = R"(
         sread r0, LANE_ID
@@ -462,7 +418,7 @@ TEST(Rf, acc_ld_pipeline_freeze) {
     const auto log = " | issues" + issue_log(*machine);
     require_eq(issued_at(*machine, 19 * 8), std::vector<uint64_t>{acc_ld_issue},
         "acc.ld's issue (the calibration: it does not move with the fadd latency)");
-    // Beats 0 .. Lt - 1 sampled tmem before P; beat Lt samples at P itself.
+    // The first Lt beats sample tmem before the hold, and the next one as it begins.
     require_eq(seen.at(p - 1).tmem_reads, lt, "tmem samples before the hold");
     for (uint64_t cycle = p - 1; cycle <= p + 5; ++cycle) {
         const auto& at = seen.at(cycle);
@@ -490,18 +446,9 @@ TEST(Rf, acc_ld_pipeline_freeze) {
         "beats launched or written more than once");
 }
 
-// The write-back buffer (shmem.writeback_entries = 2). Two lds.uni hold both
-// entries, their words back and waiting for the RF (eight fadds keep bank 0
-// booked over them); a third lds.uni waits in the read side's serve stage --
-// it is not an A-read requester -- until the cycle after the RF write
-// decision grants entry 0 (an entry is free in Q from then). Meanwhile port
-// A serves a store. Relative to the first lds.uni at L0 (canonical): its
-// round is granted at L0 + 3 and its word written at the RF port at
-// L0 + 8; the second's one cycle later. Entry 0's write is granted at G0,
-// which the fadds hold off; the third load's round is granted at G0 + 1.
-// The sts issues after the second load's round is granted (its warp's
-// unserviced read) and reaches the RAM while both results wait; the third
-// lds.uni issues after the sts's round is granted.
+// Loads' words fill the write-back buffer while fixed bookings hold their bank's RF write port: the
+// next load's round is granted the cycle after an entry's RF write, and port A serves a store
+// meanwhile.
 TEST(Rf, writeback_buffer) {
     auto profile = canonical_profile();
     const auto wd = profile.rf_write_depth_cycles;
@@ -524,7 +471,7 @@ TEST(Rf, writeback_buffer) {
         lds.uni r9, [ur1 + 8] {pred=PT, stall=0, set=sb3, wait=-}
         halt {pred=PT, stall=0, set=-, wait=sb0|sb1|sb2|sb3}
     )");
-    std::optional<uint64_t> store_cycle; // the cycle whose edge put the store's lane-0 word in the RAM
+    std::optional<uint64_t> store_cycle; // the cycle whose edge put lane 0's stored word in the RAM
     const auto written = watch_registers(*machine, {3, 6, 9}, [&](uint64_t cycle) {
         if (!store_cycle.has_value() && machine->read_shmem_u32(1024) == 7) store_cycle = cycle;
     });
@@ -540,31 +487,9 @@ TEST(Rf, writeback_buffer) {
 }
 
 
-// The helper contract: for an add, an fadd, an SFU op, an lds, an sts and
-// an acc.ld, the cycles the trace shows -- the samples, the port, the RAM
-// (the register's landing edge), the visibility (a depbar waiter's issue) --
-// are src/timing.hpp's, relative to each instruction's accepted issue i, at
-// Lr/Wd 1/1, 2/2 and 3/1 (t = issue_to_dispatch; g = issue_to_shmem_grant
-// of an lds / sts, 3 + Lr):
-//   fixed:  samples i + issue_to_sample, port i + issue_to_port, RAM port +
-//           Wd;
-//   lds:    in its queue at i + 1, its collect stage at i + 2, which samples
-//           its address; A-read grant i + g; the words at port A's output
-//           D + Lb later; the RF port the cycle after; RAM + Wd; its depbar
-//           clears at the visibility, when the waiting add issues (the
-//           counter is 1 through the RAM cycle, 0 from RAM + 1);
-//   sts:    address and data sampled by its collect stage at i + 2; A-write
-//           grant i + g, the word at the shmem RAM D later;
-//   acc.ld: its tmem pointer (a uniform register) sampled from the URF at i + 1,
-//           no RF read; tmem read (beat 0) at i + t + 1 + Dt; RF port Lt
-//           later; RAM + Wd; the waiting add at RAM + 1.
-// An async write's visibility is at least earliest_rf_visible after its
-// issue. The shli's stall lets every fixed result reach the RAM before the
-// async section, and the acc.ld goes before the lds (its waiter first), so
-// no write port or issue slot is contested: the uncontended pipeline.
-// Then a predicate-only read: setp p0, r0, r0 reads r0 once, at its issue +
-// issue_to_sample, and the halt behind it waits for the predicate to reach
-// the file (its port cycle, issue + 1 + Lr + alu).
+// The cycles the trace shows for an add, an fadd, an SFU op, an lds, an sts and an acc.ld are those
+// of src/timing.hpp, at several RF depths, with no port or issue slot contested. Then a compare of
+// a register with itself: one read, and the halt behind it waits for the predicate.
 TEST(Rf, helper_contract) {
     for (const auto& [lr, wd] : rf_depths) {
         const auto profile = rf_depth_profile(lr, wd);
@@ -609,7 +534,7 @@ TEST(Rf, helper_contract) {
             return std::count(samples.begin(), samples.end(), cycle) == 1;
         };
 
-        // Fixed results: the add (sources in banks 0 and 1), the fadd, the ex2.
+        // Fixed results: the add, the fadd and the ex2, as (instruction, destination, sources).
         for (const auto& [index, dst, sources] : std::vector<std::tuple<uint32_t, uint8_t, std::vector<uint8_t>>>{
                  {7, 3, {0, 1}}, {8, 4, {2}}, {9, 5, {2}}}) {
             const auto i = issue(index);
@@ -625,7 +550,7 @@ TEST(Rf, helper_contract) {
             require_eq(landed.at(dst), std::vector<uint64_t>{port + wd}, name + "landed (port + Wd)");
         }
 
-        // lds r7, [r6 + 256]: one round; its depbar waiter is the add r12.
+        // lds r7, [r6 + 256]: one round. Its depbar waiter is the add r12.
         {
             const auto i = issue(12);
             const auto name = what + "lds: ";
@@ -655,12 +580,11 @@ TEST(Rf, helper_contract) {
             require_eq(stored, writes[0].cycle + profile.shmem_port_a_depth, name + "the word reached the RAM (D after the grant)");
         }
 
-        // acc.ld r11, [ur8, 64]: one beat; its depbar waiter is the add r14.
+        // acc.ld r11, [ur8, 64]: one beat. Its depbar waiter is the add r14.
         {
             const auto i = issue(11);
             const auto name = what + "acc.ld: ";
-            // Its coordinates are uniform registers: its read round samples
-            // no RF bank (nothing else reads in that cycle).
+            // Nothing else reads in that cycle, so an RF read there would be the acc.ld's.
             for (const auto& event : machine->trace().events()) {
                 if (event.name == "RF read" && event.start_cycle == i + nanosm::issue_register_stages) {
                     require(false, name + "the read round sampled the RF (r" + std::to_string(event.id) + ")" + log);
@@ -672,7 +596,7 @@ TEST(Rf, helper_contract) {
             require_eq(beats, std::vector<uint64_t>{launch + profile.tmem_port_depth},
                 name + "the tmem sample (the launch, dispatch + 1, + tmem port depth)");
             const auto port = launch + profile.tmem_port_depth + profile.tmem_read_latency_cycles;
-            const auto presented = rf_events(*machine, "RF write", 11); // the mov's 77, then the beat
+            const auto presented = rf_events(*machine, "RF write", 11); // the mov, then the beat
             require(presented.size() == 2 && presented.back() == port,
                 name + "not presented at the RF port after the pipeline stage" + log);
             require(landed.at(11).size() == 2 && landed.at(11).back() == port + wd,
@@ -697,13 +621,8 @@ TEST(Rf, helper_contract) {
         "the repeated operand was not one RF read at issue + issue_to_sample");
 }
 
-// The qtxc distance for a dependent add -> add is issue_to_visible -
-// issue_register_stages (the consumer samples one cycle after its issue);
-// hand assembly with exactly that stall runs and reads the new value. One
-// cycle less puts the consumer's sample at the producer's RAM cycle W + Wd:
-// the sanitizer PANICs (RF RAW); without it the machine is quiet and the
-// sample sees the OLD word -- the write lands at that edge, after every read
-// of the cycle (READ_FIRST, no forwarding).
+// A dependent add at qtxc's distance from its producer reads the new value, at several RF depths.
+// One cycle earlier the sanitizer panics, and without the sanitizer the add reads the old value.
 TEST(Rf, dependent_add_distance) {
     for (const auto& [lr, wd] : rf_depths) {
         const auto profile = rf_depth_profile(lr, wd);
@@ -734,13 +653,9 @@ TEST(Rf, dependent_add_distance) {
     }
 }
 
-// WAW: an add after an fadd to the same register must land after it. qtxc
-// stalls the fadd fadd - alu + 1 cycles (the younger's landing one past the
-// older's); then r3 holds the add's value. Two cycles less the add lands
-// first: the sanitizer PANICs (RF WAW); without it the older fadd's value
-// lands last and stays. (One cycle less the two results meet at one write
-// port in one cycle and the add is refused for the port: structurally
-// safe.)
+// An add after an fadd to the same register, at several RF depths: qtxc's stall makes the younger
+// write land last. With a shorter stall the sanitizer panics, and without the sanitizer the older
+// value stays.
 TEST(Rf, waw_order) {
     for (const auto& [lr, wd] : rf_depths) {
         const auto profile = rf_depth_profile(lr, wd);
@@ -748,8 +663,7 @@ TEST(Rf, waw_order) {
         const auto scheduled = qtx_program("fadd r3, r1, r1\nadd r3, r2, r2\nhalt\n", profile);
         const uint64_t stall = profile.timing.fadd - profile.timing.alu + 1;
         require_eq(scheduled.instructions[0].control.stall, stall, what + "qtxc's WAW stall");
-        // r1 = 1.0f (0x3f8 << 20), r2 = 3; each mov / shli stalls its full
-        // distance (assembled as written: the stalls under test are not raised).
+        // assemble_asm takes the stalls as written: the one under test is not raised.
         const auto run = [&](uint64_t fadd_stall) {
             const auto distance = std::to_string(alu_distance(profile));
             const auto text = hand_asm(profile, "mov r1, 0x3f8 {pred=PT, stall=" + distance + ", set=-, wait=-}\n"
@@ -771,12 +685,8 @@ TEST(Rf, waw_order) {
     }
 }
 
-// An async writer against a fixed booking: an lds.uni's result reaches the
-// RF write port at P (issue + lds_shift + 2) in bank 0, where an add
-// accepted earlier (at P - issue_to_port) booked bank 0's one port. The
-// booking wins; the lds's write is denied (one wait), granted at P + 1 and
-// lands Wd later; the add's is presented at P. (The lds.uni issues at
-// fetch_to_issue; its stall places the add.)
+// An lds.uni's result and an earlier add's booking meet at one bank's write port, at several RF
+// depths: the booking keeps its cycle and the load's result is written the cycle after.
 TEST(Rf, async_writer_vs_fixed_booking) {
     for (const auto& [lr, wd] : rf_depths) {
         const auto profile = rf_depth_profile(lr, wd);
@@ -800,41 +710,38 @@ TEST(Rf, async_writer_vs_fixed_booking) {
     }
 }
 
-// The longest fixed dependency must fit the five-bit stall field
-// (src/profile.cpp): Lr + E + Wd + 1 <= 31, E the longest fixed execution.
-// (A longer Lr also needs the uniform writers' path urf.issue_to_port_cycles
-// >= 1 + Lr: r2ur reads the vector RF.)
+// A profile whose longest fixed dependency just fits the stall field is accepted, and one cycle
+// more is refused.
 TEST(Rf, profile_fields) {
     auto profile = canonical_profile();
     profile.rf_read_latency_cycles = 8;
     profile.rf_write_depth_cycles = 8;
     profile.urf_issue_to_port_cycles = 1 + 8;
-    profile.timing.sfu = static_cast<uint8_t>(31 - (8 + 8 + 1)); // exactly 31
+    profile.timing.sfu = static_cast<uint8_t>(31 - (8 + 8 + 1));
     nanosm::validate_device_profile(profile);
-    ++profile.timing.sfu; // 32
+    ++profile.timing.sfu;
     expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(profile); }, {"five-bit stall field"},
         "a fixed dependency longer than the stall field");
 }
 
-// The ALU's, FPU's and SFU's fixed write delays (canonical issue + 4, 7, 14)
-// may be equal or two or more apart, never exactly one (src/profile.cpp): the
-// refusal names the two units, their profile fields and values.
+// Two of the ALU's, FPU's and SFU's fixed write delays may be equal or two or more apart, never
+// exactly one: the refusal names the two units, their profile fields and values.
 TEST(Rf, write_delays_one_apart_are_refused) {
     auto equal = canonical_profile();
-    equal.timing.fadd = equal.timing.alu; // 4 and 4
+    equal.timing.fadd = equal.timing.alu;
     nanosm::validate_device_profile(equal);
     auto two_apart = canonical_profile();
-    two_apart.timing.fadd = static_cast<uint8_t>(two_apart.timing.sfu - 2); // 12 and 14
+    two_apart.timing.fadd = static_cast<uint8_t>(two_apart.timing.sfu - 2);
     nanosm::validate_device_profile(two_apart);
     auto fpu = canonical_profile();
-    fpu.timing.fadd = static_cast<uint8_t>(fpu.timing.alu + 1); // 4 and 5
+    fpu.timing.fadd = static_cast<uint8_t>(fpu.timing.alu + 1);
     expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(fpu); },
         {"the ALU's and the FPU's fixed RF write delays differ by exactly one cycle",
             "issue + 4 from core.alu_latency_cycles = 1", "issue + 5 from core.fadd_latency_cycles = 2",
             "equal or at least two cycles apart"},
         "an FPU one cycle behind the ALU");
     auto sfu = canonical_profile();
-    sfu.timing.fadd = static_cast<uint8_t>(sfu.timing.sfu + 1); // 15 and 14
+    sfu.timing.fadd = static_cast<uint8_t>(sfu.timing.sfu + 1);
     expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(sfu); },
         {"the FPU's and the special-function unit's fixed RF write delays differ by exactly one cycle",
             "issue + 15 from core.fadd_latency_cycles = 12",
@@ -842,9 +749,8 @@ TEST(Rf, write_delays_one_apart_are_refused) {
         "an FPU one cycle behind the SFU");
 }
 
-// Back-to-back same-bank reads: independent instructions that read RF bank 0
-// issue in consecutive cycles with no refusal, each sampled the cycle after,
-// among memory instructions that read later. One warp, then four.
+// Independent instructions that read one RF bank issue in consecutive cycles with no refusal, each
+// sampled the cycle after, among memory instructions that read later. One warp, then several.
 TEST(Rf, back_to_back_same_bank_reads) {
     const std::string setup = R"(
         sread r9, LANE_ID
@@ -860,7 +766,7 @@ TEST(Rf, back_to_back_same_bank_reads) {
         mov r1, 100
         mov r2, 200
     )";
-    // The run, from pc 96: (each instruction's distinct vector sources).
+    // Each instruction's distinct vector sources, for the run that follows the setup.
     const std::vector<std::vector<uint32_t>> mixed_sources{
         {0, 1}, {3, 2}, {6}, {9}, {}, {}, {6}, {}, {9}};
     const std::string mixed = setup + R"(
@@ -893,7 +799,7 @@ TEST(Rf, back_to_back_same_bank_reads) {
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
         require_eq(machine->trace().summary().rf_simt_read_inhibited, 0, what + "reads inhibited");
-        std::set<uint64_t> bank0_rounds;            // the read rounds of run instructions that read bank 0
+        std::set<uint64_t> bank0_rounds;            // read rounds of instructions that read bank 0
         std::map<uint64_t, uint32_t> bank0_samples; // SIMT samples of bank 0 by cycle
         for (const auto& event : machine->trace().events()) {
             if (event.name == "RF read" && event.value == 0) ++bank0_samples[event.start_cycle];
@@ -912,7 +818,6 @@ TEST(Rf, back_to_back_same_bank_reads) {
                         [&](uint32_t reg) { return reg % profile.rf_banks == 0; })) {
                     bank0_rounds.insert(cycle + 1);
                 }
-                // Its sources, sampled at its issue + 1, in their banks.
                 for (const auto reg : sources[index]) {
                     uint32_t samples = 0;
                     for (const auto& event : machine->trace().events()) {
@@ -931,10 +836,7 @@ TEST(Rf, back_to_back_same_bank_reads) {
             }
             // The stg's command slot reads r9 in the lds's round.
             if (warps == 1) bank0_rounds.insert(issues[7] + 1);
-            // Full sampling rate: from the run's first issue to its last, an
-            // instruction is accepted every cycle and bank 0 is sampled in
-            // every following cycle, once -- but in the lds.uni's round
-            // (uniform base only), where it is not sampled at all.
+            // Bank 0 is sampled once a cycle through the run, but not in the lds.uni's round.
             for (auto cycle = issues.front() + 1; cycle <= issues.back() + 1; ++cycle) {
                 const auto expected = static_cast<uint32_t>(bank0_rounds.count(cycle));
                 require_eq(bank0_samples[cycle], expected, what + "bank 0 samples at c" + std::to_string(cycle), log);
@@ -957,18 +859,9 @@ TEST(Rf, back_to_back_same_bank_reads) {
     }
 }
 
-// Two DISTINCT source registers of one instruction in one RF bank (one read
-// round, one read port per bank): qtxc repairs it with a copy of one source
-// into another bank and a warning; the hand assembler and kernel load refuse
-// it, in both builds, naming the instruction and the registers. The rows
-// cover two- and three-source arithmetic and setp. (An sts's base and value
-// are read by its collect stage, one after the other when they share a bank:
-// Shmem.sts_registers_in_one_bank.)
-// The assembler and kernel-load cases carry words a looser profile (more
-// read ports) produced, restamped for the profile under test. The atomic, the
-// mbar register forms and mma.async's two addresses take uniform registers,
-// which are no RF reads: those forms cannot conflict (nor an acc.st's
-// uniform tmem pointer beside its vector data).
+// Distinct sources of one instruction in one RF bank: qtxc repairs it with a copy and a warning,
+// the assembler and kernel load refuse it and name the instruction and the registers. Uniform
+// operands and one register in several operand slots are accepted.
 TEST(Rf, same_bank_sources_are_malformed) {
     const auto& profile = canonical_profile();
     const std::vector<std::pair<std::string, std::string>> cases{
@@ -993,7 +886,7 @@ TEST(Rf, same_bank_sources_are_malformed) {
             "qtxc's repair of '" + line + "': " +
                 (repaired.warnings.empty() ? std::string("no warning") : repaired.warnings.front()));
         (void)nanosm::assemble_asm(nanosm::emit_asm(repaired), profile);
-        // The same line through a looser profile (one read port per source).
+        // The same line compiled for a looser profile and restamped for this one.
         auto loose = profile;
         loose.rf_read_ports_per_bank = 3;
         auto program = qtx_program(source, loose);
@@ -1007,16 +900,13 @@ TEST(Rf, same_bank_sources_are_malformed) {
             [&] { nanosm::Machine machine(profile, kernel, launch_warps(1)); }, "kernel load of '" + line + "'");
         require(mentions(load, "kernel pc 0", registers), "kernel load's refusal of '" + line + "': " + load);
     }
-    // Uniform operands are no RF reads: with register numbers that would
-    // share an RF bank (3 and 6; ur0 beside r3), qtxc and the assembler
-    // accept these forms.
+    // Uniform operands are no RF reads: these numbers would share a bank as vector registers.
     for (const std::string line : {"atom.add.uni r1, [ur3], ur6", "mbar.init [ur3], ur6",
              "mbar.arrive.expect_tx [ur3], ur6", "mbar.test_wait p0, [ur3], ur6", "mbar.try_wait p0, [ur3], ur6",
              "mma.async.m64n64k8 [ur0], [ur3], [ur6]", "acc.st [ur0, 64], r3"}) {
         (void)nanosm::assemble_asm(nanosm::emit_asm(qtx_program(line + "\nhalt\n", profile)), profile);
     }
-    // The same register in several operand slots is one read: qtxc, the
-    // assembler and kernel load accept it, and it computes.
+    // The same register in several operand slots is one read.
     auto launch = launch_warps(1);
     image_bytes(launch.test_shmem, 256);
     nanosm::Machine machine(profile, compile(R"(
@@ -1037,9 +927,9 @@ TEST(Rf, same_bank_sources_are_malformed) {
     check_read_capacity(machine, profile);
 }
 
-// An acc.st beat under SIMT reads of its bank every cycle: the beat is denied,
-// the bank's read inhibit refuses one issue and the beat takes that hole.
-// With three warps the inhibited cycle goes to a warp reading another bank.
+// An acc.st beat under a warp's reads of its bank every cycle: the beat is denied, the bank's read
+// inhibit refuses one issue and the beat takes that hole. With several warps the inhibited cycle
+// goes to a warp that reads another bank.
 TEST(Rf, async_reader_gets_the_hole) {
     const auto& profile = canonical_profile();
     {
@@ -1086,9 +976,7 @@ TEST(Rf, async_reader_gets_the_hole) {
         for (uint32_t i = 0; i < 24; ++i) bank0 += "addi r2, r27, 2\n";
         std::string bank1;
         for (uint32_t i = 0; i < 48; ++i) bank1 += "addi r4, r28, 3\n";
-        // Warp 2's bank-0 stream is its own copy: a branch to warp 1's would
-        // drain the acc.st's depbar first. The stall counts hold warps 1 and 0
-        // at the heads of their streams until warp 2 issues every cycle.
+        // Warp 2 has its own copy of the bank-0 stream. Stalls hold warps 1 and 0 until it runs.
         auto machine = debug_machine(profile, R"(
             usread ur1, WARP_ID
             ur2r r50, ur1
@@ -1144,20 +1032,9 @@ TEST(Rf, async_reader_gets_the_hole) {
     }
 }
 
-// The two async readers of one bank -- the acc.st engine's beat (holder 0)
-// and an stg.v8's store-data beats (the LSU, holder 1) -- take the holes in
-// a stream of addis reading r27 (bank 0) in round-robin order. First the
-// order: the acc.st (a) wants r0 from a + 4, the stg.v8 (a + 1) its r18 from
-// a + 4; the issue register's addi owns bank 0 there and at a + 5 (the addi
-// accepted at a + 4, before the inhibit bit is set), so both are denied
-// (refusal at a + 5); the hole at a + 6 goes to the acc.st; the
-// LSU is denied again at a + 6 and a + 7 (refusal at a + 8) and takes the
-// hole at a + 9. Then persistent pressure (60 addis) against acc.st.v8 and
-// stg.v8, both coming back to bank 0 every third register: no accepted read
-// is ever stopped, every acc.st beat is granted within 2 x 3 - 1 = 5 cycles
-// of wanting its bank (in bank 0 one hole per three cycles, the other reader
-// at most ahead of it). In both, every inhibited cycle's hole goes to an
-// async reader the next cycle, and the data (tmem read back, gmem) are right.
+// Two async readers of one bank, an acc.st's beat and an stg.v8's store data, take the holes in a
+// stream of reads of that bank in round-robin order. Then a long stream against acc.st.v8 and
+// stg.v8: no accepted read is stopped and every acc.st beat's wait is bounded.
 TEST(Rf, async_readers_round_robin) {
     const auto stg_data = [](const nanosm::Machine& machine) {
         for (uint32_t j = 0; j < 8; ++j) {
@@ -1225,17 +1102,15 @@ TEST(Rf, async_readers_round_robin) {
         )");
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
-        const uint32_t acc_st = 28; // after two umovs, 25 setup instructions and the mov r27
+        const uint32_t acc_st = 28; // the acc.st.v8's instruction index
         const auto a = issued_at(*machine, acc_st * 8).at(0);
         const auto t = nanosm::issue_to_dispatch(profile);
-        // Accepted reads are never stopped.
         std::set<uint64_t> expected_r27;
         for (uint32_t i = 0; i < 60; ++i) expected_r27.insert(issued_at(*machine, (acc_st + 2 + i) * 8).at(0) + 1);
         const auto r27 = rf_events(*machine, "RF read", 27);
         require(std::set<uint64_t>(r27.begin(), r27.end()) == expected_r27 && r27.size() == 60,
             "an accepted addi was not sampled at its issue + 1" + log);
-        // Bounded waits of the acc.st beats: beat j wants its bank from its
-        // transfer's dispatch + 1 (beat 0) or the cycle after beat j - 1's grant.
+        // Beat 0 wants its bank from dispatch + 1, beat j from the cycle after beat j - 1's grant.
         uint32_t longest = 0;
         auto ready = a + t + 1;
         for (uint32_t j = 0; j < 8; ++j) {
@@ -1255,14 +1130,9 @@ TEST(Rf, async_readers_round_robin) {
     }
 }
 
-// Contention, write side: a stream of movs books RF bank 0's one write port
-// every cycle, D = issue_to_port(mov) ahead (4 at canonical), and an
-// lds.uni's result (r3, bank 0) reaches the port at P amid it. It is denied
-// at P with service owed, so bank 0's inhibit bit refuses the stream's
-// bookings from P + 1 (one cycle late: the mov accepted at P still books
-// P + D). The bookings made up to P hold the port through P + D, so the
-// result is written within D + 1 cycles of P: the bound. The stream goes on
-// after the write.
+// An lds.uni's result reaches a bank's write port amid a stream of movs that book it every cycle:
+// the stream is refused from the cycle after the denial, the result's wait is bounded, and the
+// stream goes on after the write.
 TEST(Rf, async_writer_under_a_booking_stream) {
     const auto& profile = canonical_profile();
     nanosm::Instruction mov;
@@ -1288,13 +1158,8 @@ TEST(Rf, async_writer_under_a_booking_stream) {
     require(machine->read_reg(0, 0, 3) == 0x100 && machine->read_reg(0, 0, 6 + 3 * (39 % 8)) == 39, "data");
 }
 
-// Contention, read side: addis read r27 (RF bank 0's one read port) every
-// cycle while an acc.st.v8 reads r0 .. r7 beat by beat (r0, r3, r6 in bank
-// 0). A bank-0 beat that wants its bank at w is denied at w (the issue
-// register's addi) and at w + 1 (the addi accepted at w, before bank 0's
-// inhibit bit, set from the denial at w, refuses the next one at w + 1), and
-// takes the hole at w + 2: the bound, 2 cycles for one reader. No accepted
-// read is stopped, and the data read back from tmem are right.
+// An acc.st.v8's beats under a stream of addis that read one of its banks every cycle: a beat's
+// wait for that bank is bounded, no accepted read is stopped, and the data read back are right.
 TEST(Rf, async_reader_under_a_read_stream) {
     const auto& profile = canonical_profile();
     std::string setup = "sread r0, LANE_ID\n";
@@ -1313,15 +1178,14 @@ TEST(Rf, async_reader_under_a_read_stream) {
     )");
     machine->run();
     const auto log = " | issues" + issue_log(*machine);
-    const uint32_t acc_st = 11; // after two umovs, 8 setup instructions and the mov r27
+    const uint32_t acc_st = 11; // the acc.st.v8's instruction index
     const auto a = issued_at(*machine, acc_st * 8).at(0);
     std::set<uint64_t> expected_r27;
     for (uint32_t i = 0; i < 40; ++i) expected_r27.insert(issued_at(*machine, (acc_st + 1 + i) * 8).at(0) + 1);
     const auto r27 = rf_events(*machine, "RF read", 27);
     require(std::set<uint64_t>(r27.begin(), r27.end()) == expected_r27 && r27.size() == 40,
         "an accepted addi was not sampled at its issue + 1" + log);
-    // Beat j wants its bank from its transfer's dispatch + 1 (beat 0) or the
-    // cycle after beat j - 1's grant.
+    // Beat 0 wants its bank from dispatch + 1, beat j from the cycle after beat j - 1's grant.
     uint32_t longest = 0;
     auto ready = a + nanosm::issue_to_dispatch(profile) + 1;
     for (uint32_t j = 0; j < 8; ++j) {
@@ -1339,11 +1203,9 @@ TEST(Rf, async_reader_under_a_read_stream) {
     check_read_capacity(*machine, profile);
 }
 
-// 16 warps, each touching its own state: its RF rows and predicates, its
-// uniform registers (WARP_ID through usread, the mbar address), WARP_ID /
-// THREAD_ID, a depbar (lds), its shmem order (lds behind its own sts), the
-// stall count, an mbar arrival and a try_wait on a barrier all 16 arrive at
-// (each in its own wait slot), and its trace track.
+// Every warp slot in use, each warp touching its own state: its vector and uniform registers and
+// predicates, a depbar, its shmem order, the stall count, an arrival and a try_wait on one barrier
+// that all of them arrive at, and its trace track.
 TEST(Rf, sixteen_warps) {
     const auto& profile = canonical_profile();
     auto launch = launch_warps(16);

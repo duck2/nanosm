@@ -1,14 +1,13 @@
-// The race sanitizer's ownership checks: shared memory and tmem owned by TMA
-// commands, MMA commands and accumulator transfers; row spacing.
+// The race sanitizer's ownership checks: shared memory and tmem owned by TMA commands, MMA
+// commands and accumulator transfers, and row spacing.
 #include "test_support.hpp"
 
 using namespace nanosm_test;
 
 namespace {
 
-// A TMA command's setup: a descriptor at 4096 for 1 KiB at gmem 0 (words
-// 5 i + 2), completion mbars at 4160 and 4168 expecting it, shmem words
-// 0..255 holding 3 i + 1, a commit mbar at 8192, and `mbars` written over them.
+// A TMA command's setup: a descriptor for a plain tile of global memory, two completion mbars
+// that expect it, a commit mbar, patterned shmem and gmem words, and `mbars` written over them.
 nanosm::Launch tma_launch(const std::vector<std::pair<uint32_t, nanosm::MbarState>>& mbars = {}) {
     auto launch = launch_warps(1);
     auto& shmem = image_bytes(launch.test_shmem, 8200);
@@ -25,12 +24,8 @@ nanosm::Launch tma_launch(const std::vector<std::pair<uint32_t, nanosm::MbarStat
     return launch;
 }
 
-// A swizzle64 TMA store checks the row spacing of the words it READS, at its
-// source rounds' grants, not its whole tile (a clipped store reads only part
-// of it). A 2-row fp32 tile of 64-byte stored rows at shmem 1024 is stored to
-// a tensor one row tall; a swizzle64 load with 32-byte rows wrote `load_at`
-// (64 bytes) before it. Store coordinate y = 0 reads row 0 (1024..1087)
-// only; y = 1 reads nothing.
+// The setup of a clipped swizzle64 store: a two-row source tile stored to a tensor one row
+// tall, and a swizzle64 load with another row spacing to write into the source before it.
 nanosm::Launch tma_store_spacing_launch() {
     auto launch = launch_warps(1);
     auto& shmem = image_bytes(launch.test_shmem, 1152);
@@ -38,14 +33,14 @@ nanosm::Launch tma_store_spacing_launch() {
     std::fill(shmem.begin() + 1024, shmem.end(), 0x61);
     std::fill(gmem.begin(), gmem.begin() + 64, 0x34);
     std::fill(gmem.begin() + 256, gmem.end(), 0xcc);
-    nanosm::TmaDescriptor spaced; // 2 rows of 8 fp32: 32-byte stored rows
+    nanosm::TmaDescriptor spaced; // the load's: rows half as long as the store's
     spaced.dimensions = {8, 2, 1, 1};
     spaced.strides = {8, 0, 0};
     spaced.tile_length = 8;
     spaced.tile_rows = 2;
     spaced.layout = nanosm::TileLayout::swizzle64;
     write_tma_descriptor(shmem, 0, spaced);
-    nanosm::TmaDescriptor clipped; // a 2-row tile of 16 fp32 (64-byte rows) of a 1-row tensor
+    nanosm::TmaDescriptor clipped; // the store's: a two-row tile of a one-row tensor
     clipped.base = 256;
     clipped.dimensions = {16, 1, 1, 1};
     clipped.strides = {16, 0, 0};
@@ -73,14 +68,9 @@ uint32_t number_after(const std::string& text, const std::string& key) {
 
 } // namespace
 
-// Who owns a shared-memory range from its acceptance, and who may not touch
-// it meanwhile: a TMA store read-owns its source until its last source read;
-// a TMA load write-owns its destination until its last shmem write commits;
-// an MMA command, queued or fetching, read-owns its operands until its final
-// operand read. A write into a read-owned range, or any access to a
-// write-owned one, PANICs when the accessor is accepted, whatever the port
-// timing; two readers never conflict; waiting on the owner's completion
-// orders the access.
+// Shared-memory ranges owned by a TMA store, a TMA load and an MMA command: a conflicting
+// access PANICs when it is accepted, two readers do not conflict, and a wait on the owner's
+// completion orders the access.
 TEST(Sanitizer, sanitizer_tma_and_mma_accept_conflicts) {
     const auto& profile = canonical_profile();
     const std::string store_source = tma_operands_asm(10, 0, 4, 4160, 8) + "tma.store.1d [4096, ur8], [ur10], [ur4]\n";
@@ -89,7 +79,7 @@ TEST(Sanitizer, sanitizer_tma_and_mma_accept_conflicts) {
         "sread r20, LANE_ID\nshli r20, r20, 2\ntma.load.1d [ur10], [4096, ur8], [ur4]\n";
     const std::string mma_header = "umov ur0, 0\numov ur1, 1024\numov ur2, 0\n";
 #if NANOSM_SANITIZER
-    // Queue depth 4 lets a command wait behind an unfired commit.
+    // A deeper queue lets a command wait behind an unfired commit.
     auto deep_queue = canonical_profile();
     deep_queue.mma_queue_commands = 4;
     nanosm::validate_device_profile(deep_queue);
@@ -162,13 +152,9 @@ TEST(Sanitizer, sanitizer_tma_and_mma_accept_conflicts) {
     readers.run(20000);
 }
 
-// An engine command is accepted a few cycles after its issue (issue_to_dispatch,
-// issue_to_tma_command), and its warp issues on meanwhile. A shared-memory
-// access issued after the command, still on its way to the RAM at the accept,
-// touches bytes the command owns from then on: the PANIC names the access and
-// the command, and the wait that orders them, as for an access issued after
-// the accept (fence.sh would not order them). An access issued before the
-// command and not at the RAM yet wants fence.sh between them.
+// A shared-memory access issued after an engine command and still on its way to the RAM at
+// the command's accept: the PANIC names both and the wait that orders them, not fence.sh. An
+// access issued before the command and not at the RAM yet is told to use fence.sh.
 TEST(Sanitizer, an_access_issued_after_an_engine_command) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -213,15 +199,9 @@ TEST(Sanitizer, an_access_issued_after_an_engine_command) {
         "between them inst='mma.async.init.m64n64k8"}, "the earlier sts");
 }
 
-// Two TMA commands over one buffer, the second accepted while the first
-// still owns it. The TMA walks one command at a time, oldest first, so a
-// tma.store's source reads all sample shared memory before a later tma.load
-// over it places anything: the pair runs, and the store takes the old words.
-// A tma.load after a tma.load is no such pair: a zero fill of the later one
-// is placed at once, ahead of the earlier one's data still on its way from
-// global memory. That, a tma.store of a tma.load's destination (the store
-// reads before the load lands), and a swizzle64 store's source (it checks its
-// words' row spacing as it reads them) stay races.
+// Two TMA commands over one buffer, the second accepted while the first still owns it: a
+// tma.load after a tma.store runs, and the store takes the old words. A load after a load, a
+// store after a load, and a load after a swizzle64 store are races.
 TEST(Sanitizer, tma_after_tma_over_one_buffer) {
     const auto& profile = canonical_profile();
     const auto launch = [] {
@@ -232,7 +212,7 @@ TEST(Sanitizer, tma_after_tma_over_one_buffer) {
         write_tma_descriptor(shmem, 4224, plain_tma_1d(256, 1024));
         return result;
     };
-    // ur4: the first command's barrier (4160), ur5 the second's (4168).
+    // ur4 is the first command's barrier, ur5 the second's.
     const auto pair = [](const std::string& first, const std::string& second) {
         return tma_operands_asm(10, 0, 4, 4160, 8) + "umov ur5, 4168\n" + first + "\n" + second + "\n" +
             wait_on("ur4", "FIRST") + wait_on("ur5", "SECOND") + "halt\n";
@@ -276,12 +256,9 @@ TEST(Sanitizer, tma_after_tma_over_one_buffer) {
 #endif
 }
 
-// A barrier the warp has just made with mbar.init must be at the RAM before a
-// TMA command or an mma.commit uses it: write fence.sh between them. Without
-// it the command PANICs at its accept, whatever the barrier's bytes were
-// before (`stale`, low bit 0 or 1: the accept-time peek of a TMA's barrier
-// sees only writes already granted). An arrival still on its way at the
-// accept is no error: mbar.arrive.expect_tx right before the tma.load is.
+// A barrier just made with mbar.init and used by a TMA command or an mma.commit with no
+// fence.sh between them: a PANIC at the command's accept, whatever the barrier's bytes were
+// before. With the fence both run, an arrival still on its way at the accept included.
 TEST(Sanitizer, a_barrier_made_before_an_engine_command) {
     const auto& profile = canonical_profile();
     const auto launch = [](uint64_t stale) {
@@ -311,9 +288,7 @@ TEST(Sanitizer, a_barrier_made_before_an_engine_command) {
         nanosm::Machine loaded(profile, compile(tma(true), profile), launch(stale), nanosm::TraceOptions{.timeline = true});
         loaded.run(20000);
         require_lanes(shmem_lanes(loaded, 0), [](uint32_t lane) { return 5 * lane + 2; }, "the fenced load" + with);
-        // The RMWs: the init, the arrival, the load's complete_tx. The
-        // arrival's write is granted at its slice's end - 1, at or after the
-        // load's accept: it reaches the RAM after it.
+        // The RMWs in order: the init, the arrival, the load's complete_tx.
         const auto rmws = events_named(loaded, "mbar RMW");
         const auto commands = events_named(loaded, "tma command");
         require(rmws.size() == 3 && commands.size() == 1 &&
@@ -324,9 +299,9 @@ TEST(Sanitizer, a_barrier_made_before_an_engine_command) {
     }
 }
 
-// An mbar RMW inside an owned range is an access too: a SIMT arrive whose
-// mbar sits in a pending TMA load's destination, and an engine RMW (a TMA's
-// complete_tx) whose mbar sits in an operand stage two queued MMAs still read.
+// A barrier's read-modify-write inside an owned range is an access too: a warp's arrive on a
+// barrier in a pending TMA load's destination, and a TMA's completion on a barrier in an
+// operand that two queued matmuls still read.
 TEST(Sanitizer, sanitizer_mbar_rmw_into_owned_range) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -352,15 +327,9 @@ TEST(Sanitizer, sanitizer_mbar_rmw_into_owned_range) {
         "read-owner of its A operand [0, 1024)", "source=engine"}, "engine RMW ownership race");
 }
 
-// tmem ownership is by the words touched (pointers, src/layout.hpp: ur8 rows
-// 0..15 and ur10 rows 16..31 of a region of 64-word rows at 0, ur9 the
-// matmul's result, 64x64 at 0). An MMA accepted while an acc.st on its result
-// still writes tmem, or while an acc.ld still reads it (until its final tmem
-// read, the last beat's sample, not its final RF write), races it; so does a
-// transfer over accepted MMA work. The acc.ld and acc.st engines run side by
-// side and nothing orders them, so an overlapping pair is a race too (qtxc
-// orders one warp's transfers by depbar; hand assembly without the wait shows
-// the diagnosis); disjoint rows run concurrently and exactly.
+// tmem ownership in both directions: a matmul accepted over an acc.st or an acc.ld still at
+// its result, a transfer over accepted matmul work, and an overlapping acc.ld and acc.st pair
+// (hand assembly, no wait) each race. Transfers of disjoint rows run side by side.
 TEST(Sanitizer, sanitizer_tmem_ownership_both_directions) {
     const auto& profile = canonical_profile();
     const std::string hand_header = R"(
@@ -409,8 +378,7 @@ TEST(Sanitizer, sanitizer_tmem_ownership_both_directions) {
     require_mentions(message, {"tmem race: acc.st writes tmem 0 (64 words per row) rows [0, 16) cols [0, 8)",
         "overlapping acc.ld #0"}, "acc.st vs acc.ld");
 #endif
-    // Disjoint rows: the store writes rows 16..31 while the load reads the
-    // untouched rows 0..15.
+    // Disjoint rows: the store writes some while the load reads others, never written.
     nanosm::Machine disjoint(profile, hand_assemble(hand_asm(profile, hand_header + R"(
         mov r16, 41
         acc.st.v8 [ur10, 64], r16 {pred=PT, stall=0, set=sb0, wait=-}
@@ -426,11 +394,8 @@ TEST(Sanitizer, sanitizer_tmem_ownership_both_directions) {
     }, 41, "the concurrent acc.st's row 16 + lane");
 }
 
-// Pointers alias: an m32n64 matmul writes rows 32..63 of a 64-row view at 0
-// (its pointer 2048). A transfer through a DIFFERENT pointer that names some
-// of those words races it (an acc.ld at row 48, pointer 3072); one at rows
-// 0..15 (pointer 0) and one at rows 16..31 (1024) touch none of its words
-// and run concurrently, reading what the matmul does not write.
+// tmem pointers alias: a transfer through another pointer that names some of a running
+// matmul's words races it, and transfers that touch none of its words run beside it.
 TEST(Sanitizer, sanitizer_tmem_race_by_words) {
     const auto& profile = canonical_profile();
     const auto launch = [] {
@@ -472,11 +437,9 @@ TEST(Sanitizer, sanitizer_tmem_race_by_words) {
     }
 }
 
-// Row spacing (src/machine/sanitizer.hpp record_mma_row_spacing): a reader
-// states the row spacing its region's writer used. Shared memory: a TMA load
-// lands a swizzle64 tile of 64 rows of 128 bytes at 0; a matmul reading it as
-// A with [ur0, 64] PANICs, with [ur0, 128] runs clean; sts over the words it
-// reads makes the tile hand-written, and [ur0, 64] is clean again.
+// Row spacing in shared memory: a matmul that reads a TMA-loaded swizzle64 tile with another
+// row spacing than the load's PANICs. With the load's it runs, and so it does with the other
+// one after sts over the words it reads.
 TEST(Sanitizer, sanitizer_row_spacing_shmem) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -522,8 +485,8 @@ TEST(Sanitizer, sanitizer_row_spacing_shmem) {
     }
 }
 
-// Tensor-core memory: acc.st with rows 64 words apart, acc.ld of the same
-// pointer with 32 PANICs; with 64 it reads back what was stored.
+// Row spacing in tensor memory: an acc.ld with another row length than the acc.st that wrote
+// its words PANICs, and with the same one it reads back what was stored.
 TEST(Sanitizer, sanitizer_row_spacing_tmem) {
     const auto& profile = canonical_profile();
     const auto program = [](uint32_t spacing) {
@@ -541,11 +504,9 @@ TEST(Sanitizer, sanitizer_row_spacing_tmem) {
     require_lanes(machine, 24, [](uint32_t lane) { return lane; }, "acc.ld with the acc.st's spacing");
 }
 
-// A swizzle64 TMA store is not checked on rows it does not read: the clipped
-// store (row 1, 1088..1151, has the load's 32-byte spacing) and a wholly
-// out-of-range one run clean and write what they should. A mismatch in the
-// row the store reads still PANICs: the 32-byte-row load lands at 1024, row 0
-// of the store.
+// A swizzle64 TMA store is not checked on rows it does not read: a clipped store and a wholly
+// out-of-range one run clean and write what they should. A mismatch in the row the store
+// reads still PANICs.
 TEST(Sanitizer, sanitizer_tma_store_spacing_unread_rows) {
     const auto& profile = canonical_profile();
     for (const int32_t y : {0, 1}) {
@@ -566,9 +527,9 @@ TEST(Sanitizer, sanitizer_tma_store_spacing_unread_rows) {
 #endif
 }
 
-// The sanitizer's MMA operand spans come from the command's shape: an m32
-// command on A at 0 read-owns [0, 512), so an sts into the other half of a
-// 64-row object ([512, 1024)) is quiet while one inside its span PANICs.
+// The sanitizer's MMA operand spans come from the command's shape: an sts into the rows of a
+// taller object that a half-height command does not read is quiet, and one inside its span
+// PANICs.
 TEST(Sanitizer, operand_span_follows_the_shape) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -586,9 +547,8 @@ TEST(Sanitizer, operand_span_follows_the_shape) {
     require_mentions(message, {"mma.async #1", "A operand [0, 512)"}, "m32 operand span");
 }
 
-// The tmem pointer rule (src/layout.hpp) is the sanitizer's PANIC: a pointer
-// whose row is not a multiple of 4, an acc.ld.v8 whose eight columns leave the
-// row, a matmul result not at column 0.
+// The tmem pointer rule is the sanitizer's PANIC: a pointer at a row the rule does not allow,
+// a vector transfer whose columns leave the row, a matmul result not at column 0.
 TEST(Sanitizer, tmem_pointer_rule_panics) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -602,14 +562,9 @@ TEST(Sanitizer, tmem_pointer_rule_panics) {
     expect_panic(result, {"tmem pointer 32 with 64 words per row is row 0 column 32"}, "a matmul result at column 32");
 }
 
-// An acc.ld's tmem read-ownership ends at its FINAL TMEM READ (its values are
-// then in its pipeline), while its destination registers stay not-ready
-// until each beat's RF write. Here the acc.ld.v8's last beat (r23, bank 2) is
-// denied the RF write port by four fadds booked on bank 2, so it is written a
-// few cycles after its tmem read. An mma.async.init on the accumulator
-// accepted (at its dispatch, issue_to_dispatch after its issue) after the last
-// tmem read but before that RF write is legal, and the acc.ld still returns
-// the old values; one accepted before the last tmem read is a tmem race.
+// An acc.ld read-owns its tmem words until its final tmem read, not its final RF write (held
+// back here by fadds booked on its bank): a matmul on the accumulator accepted between the two
+// is legal and the acc.ld returns the old values. One accepted before the read is a tmem race.
 TEST(Sanitizer, acc_ld_read_ownership) {
     auto profile = canonical_profile();
     profile.timing.fadd = 16;
@@ -620,7 +575,7 @@ TEST(Sanitizer, acc_ld_read_ownership) {
             umov ur9, 0
             umov ur1, 0
             umov ur2, 1024
-        )"; // ur8: the acc.ld's tmem pointer, ur9 the matmul's (both 0)
+        )";
         body += "mov r23, 77\n"; // nonzero: the acc.ld's write of the old (zero) tmem value shows
         for (uint32_t i = 0; i < 6; ++i) body += "setp.eq.u32 p" + std::to_string(5 + i % 2) + ", r0, 0\n";
         body += R"(
@@ -633,10 +588,7 @@ TEST(Sanitizer, acc_ld_read_ownership) {
             setp.eq.u32 p5, r0, 0
             acc.ld.v8 r16, [ur8, 64] {pred=PT, stall=0, set=sb0, wait=-}
         )";
-        // One filler per cycle: they rotate over six predicates (a setp
-        // waits until the previous write of its predicate is in the file,
-        // issue_to_predicate_visible after it, so two alternating predicates
-        // would issue in pairs five cycles apart).
+        // One filler a cycle: a setp waits for the last write of its predicate, so they rotate.
         for (uint32_t i = 0; i < gap; ++i) body += "setp.eq.u32 p" + std::to_string(1 + i % 6) + ", r0, 0\n";
         body += R"(
             mma.async.init.m64n64k8 [ur9], [ur1], [ur2] {pred=PT, stall=0, set=-, wait=-}
@@ -651,8 +603,8 @@ TEST(Sanitizer, acc_ld_read_ownership) {
         return std::make_unique<nanosm::Machine>(profile, hand_assemble(hand_asm(profile, program(gap)), profile),
             std::move(launch), nanosm::TraceOptions{.timeline = true});
     };
-    constexpr uint32_t acc_ld_pc = 19 * 8; // the acc.ld is the 20th instruction
-    // Reference: the MMA long after; the final tmem read and final RF write.
+    constexpr uint32_t acc_ld_pc = 19 * 8;
+    // The reference run: the matmul long after, for the final tmem read and the final RF write.
     auto reference = machine_for(24);
     const auto written = watch_registers(*reference, {23});
     const auto beats = events_named(*reference, "acc.ld beat");

@@ -1,16 +1,6 @@
-// The TMA's commands: swizzle64 placement and its census against the MMA's
-// operand addressing, the limits of swizzle64 tiles, out-of-range handling,
-// the walker's runs, the sector accounting and the store's sector registers.
-// The descriptor (64 bytes in shared memory, src/tma_descriptor.hpp) holds
-// the global tensor, the tile's shape and its shared-memory layout (dense, or
-// swizzle64 and whether it is transposed; the rules are src/layout.hpp's,
-// which the MMA reads its operands with). The instruction holds the
-// descriptor's shared address as a constant and everything else in uniform
-// registers: the buffer's shared address, the tile's coordinates (one
-// register per dimension, from urC on) and the completion barrier's shared
-// address:
-//     tma.load.Nd  [urS], [DESC, urC], [urM]
-//     tma.store.Nd [DESC, urC], [urS], [urM]
+// The TMA's commands: where a swizzle64 tile's elements land and that the tensor core finds
+// them there, which tiles are refused, tiles partly or wholly outside the tensor, the sector
+// accounting, and a tma.store's sector registers and depbar.
 #include "test_support.hpp"
 
 namespace {
@@ -45,9 +35,9 @@ uint32_t tile_bytes(const nanosm::TmaDescriptor& descriptor) {
 
 using TmaFill = std::function<void(std::vector<uint8_t>& shmem, std::vector<uint8_t>& gmem)>;
 
-// One warp; `shmem_bytes` of shared and `gmem_bytes` of global memory, zero
-// until `fill` writes them; then `descriptor` at shmem 0 and at `mbar` the
-// barrier expecting `tx_bytes`.
+// One warp. `shmem_bytes` of shared and `gmem_bytes` of global memory, zero until `fill` writes
+// them, then `descriptor` at the start of shared memory and at `mbar` the barrier expecting
+// `tx_bytes`.
 nanosm::Launch tma_launch(const nanosm::TmaDescriptor& descriptor, uint32_t tx_bytes, uint32_t shmem_bytes,
     uint32_t gmem_bytes, const TmaFill& fill = {}, uint32_t mbar = tma_mbar) {
     auto launch = launch_warps(1);
@@ -73,8 +63,7 @@ std::string one_tma(bool store, uint32_t buffer, const std::vector<int32_t>& coo
         wait_on("ur3") + "halt\n";
 }
 
-// That kernel over tma_launch's images, the barrier expecting the tile's
-// bytes; not yet run.
+// That kernel over tma_launch's images, the barrier expecting the tile's bytes. Not yet run.
 std::unique_ptr<nanosm::Machine> tma_machine(const nanosm::TmaDescriptor& descriptor, bool store, uint32_t buffer,
     const std::vector<int32_t>& coordinates, uint32_t shmem_bytes, uint32_t gmem_bytes, const TmaFill& fill = {},
     const nanosm::DeviceProfile& profile = canonical_profile()) {
@@ -87,7 +76,7 @@ void require_completed(const nanosm::Machine& machine, const std::string& what) 
     require(state.phase && state.tx_bytes == 0, what + ": the barrier did not complete with the tile's bytes");
 }
 
-// The pins of one run's TMA counters; an unset one is not checked.
+// The values expected of one run's TMA counters. An unset one is not checked.
 struct TmaCounters {
     std::optional<uint64_t> commands, completions, logical, useful, sector, requests, rounds;
 };
@@ -126,9 +115,8 @@ uint32_t tile_address(const nanosm::TmaDescriptor& descriptor, uint32_t buffer, 
                                  : reference_swizzle64(buffer, spacing, y, bytes * x);
 }
 
-// A tile of a two-dimensional tensor (fp16 or fp32; a one-dimensional one
-// has one coordinate) at `origin`, its buffer at `buffer`, and the pins of
-// the load's and the store's counters.
+// A tile of a two-dimensional tensor at `origin` (a one-dimensional tensor has one coordinate),
+// its buffer at `buffer`, and the values expected of the load's and the store's counters.
 struct TileCase {
     std::string what;
     nanosm::TmaDescriptor descriptor;
@@ -138,10 +126,9 @@ struct TileCase {
     TmaCounters store{};
 };
 
-// A load of the tile places every element where the layout rule puts it,
-// zero outside the tensor, and writes nothing past the tile; a store writes
-// exactly the tile's elements inside the tensor and leaves every other gmem
-// byte alone. Both complete their barrier.
+// A load of the tile puts every element where the layout rule says, zero outside the tensor,
+// and writes nothing past the tile. A store writes only the tile's elements inside the tensor.
+// Both complete their barrier.
 void check_tile_case(const TileCase& c) {
     const auto& d = c.descriptor;
     const uint32_t bytes = d.element_bytes;
@@ -151,8 +138,7 @@ void check_tile_case(const TileCase& c) {
     const uint32_t shmem_bytes = c.buffer + tile_bytes(d) + 64;
     const int64_t origin_x = c.origin[0];
     const int64_t origin_y = c.origin.size() > 1 ? c.origin[1] : 0;
-    // Tensor element i holds value(i), the store's tile element k tag(k):
-    // distinct, nonzero, and never 0x5a5a.
+    // Tensor element i holds value(i), the store's tile element k tag(k): distinct from the fills.
     const uint32_t high = bytes == 2 ? 0x8000u : 0x80000000u;
     const auto value = [&](uint32_t i) { return high | i; };
     const auto tag = [&](uint32_t k) { return (high >> 1) | k; };
@@ -204,10 +190,9 @@ void check_tile_case(const TileCase& c) {
     }
 }
 
-// `commands` loads of 8192 / commands bytes each, one descriptor, the tile's
-// coordinates in ur8, ur9 (set by the caller, moved on by `step` between
-// commands): command i's buffer (ur4) starts at tile + (8192 / commands) x
-// i. Every command completes into the mbar in ur3, which the wait reads.
+// `commands` loads on one descriptor that together fill one buffer at `tile`, piece after
+// piece. `step` moves the coordinates on between commands. Every command completes into the
+// barrier at `mbar`, which the kernel then waits on.
 std::string tile_piece_loads(uint32_t commands, uint32_t tile, uint32_t mbar, const std::string& step) {
     std::string source = "umov ur3, " + std::to_string(mbar) + "\n";
     for (uint32_t i = 0; i < commands; ++i) {
@@ -217,7 +202,7 @@ std::string tile_piece_loads(uint32_t commands, uint32_t tile, uint32_t mbar, co
     return source + wait_on("ur3") + "halt\n";
 }
 
-// The cycle a command's completion flips the mbar at `mbar` (Q, between ticks).
+// The cycle in which a command's completion flips the barrier at `mbar`.
 uint64_t tick_until_phase(nanosm::Machine& machine, uint32_t mbar) {
     while (!machine.read_mbar_state(mbar).phase) {
         require(!machine.done() && machine.cycle() < 50000, "the tma command never completed its barrier");
@@ -226,11 +211,9 @@ uint64_t tick_until_phase(nanosm::Machine& machine, uint32_t mbar) {
     return machine.cycle();
 }
 
-// A plain TMA store of `sectors` sectors (32 B each) under `config`: the
-// cycles its source rounds' words returned (edge probe tma_store_round), in
-// order, and the run's length. The warp halts instead of polling the mbar: a
-// try_wait probe would share A-read's round-robin with the store reads
-// (legal contention, not what is measured).
+// A plain TMA store of `sectors` sectors under `config`: the cycles its source rounds' words
+// returned, in order, and the run's length. The warp halts without polling the barrier, so no
+// probe competes with the store's reads.
 std::pair<std::vector<uint64_t>, uint64_t> tma_store_returns(const nanosm::DeviceProfile& config, uint32_t sectors) {
     const uint32_t bytes = 32 * sectors;
     auto launch = launch_warps(1);
@@ -254,10 +237,9 @@ std::pair<std::vector<uint64_t>, uint64_t> tma_store_returns(const nanosm::Devic
 
 } // namespace
 
-// Swizzle64 tiles loaded and stored, every element where the rule written
-// out puts it: fp16 16-byte stored rows, not transposed and transposed, at
-// (3, 2) of a tensor of row stride 83; and a 64 x 64 fp32 tile of 256-byte
-// rows, the whole tensor, at gmem 512.
+// Swizzle64 tiles loaded and stored, every element where the rule written out puts it: fp16
+// tiles, not transposed and transposed, inside a tensor with a wider row stride, and an fp32
+// tile that is its whole tensor.
 TEST(Tma, tma_swizzle64_transposed_load_store) {
     const std::vector<TileCase> cases = {
         {"fp16, 16-byte stored rows", tile_2d(16, 69, 83, 8, 64, 2, swizzle64), {3, 2}},
@@ -267,11 +249,9 @@ TEST(Tma, tma_swizzle64_transposed_load_store) {
     for (const auto& c : cases) check_tile_case(c);
 }
 
-// Out of range: a load zero-fills what lies outside the tensor (one fill per
-// row-side band, at most a sector each), a store leaves it alone, and the
-// sectors a command touches are whole ones.
+// Tiles partly outside their tensor: a load zero-fills what lies outside, a store leaves it
+// alone, and the counters show the fills and the whole sectors a command moves.
 TEST(Tma, tma_out_of_range_bands) {
-    // A tile of 8 at -4 of a tensor of 4: half outside.
     auto rank1 = plain_tma_1d(4);
     rank1.tile_length = 8;
     const std::vector<TileCase> cases = {
@@ -279,8 +259,6 @@ TEST(Tma, tma_out_of_range_bands) {
             {.commands = 1, .completions = 1, .logical = 32, .useful = 16, .sector = 32}},
         // 16 bytes in the middle of one sector: the sector's other bytes stay.
         {"4 fp32 at gmem 12", plain_tma_1d(4, 12), {0}, 256, {}, {.logical = 16, .useful = 16, .sector = 32}},
-        // 16 x 10 at (-4, -2) of 8 x 6: four columns out on each side, two
-        // rows above and below: 4 rows x 2 + 6 rows x 2 = 20 fills, 6 sectors.
         {"bands on every side", tile_2d(8, 6, 8, 16, 10), {-4, -2}, 1024,
             {.useful = 192, .sector = 192, .requests = 26}},
         // 64 stored rows of 16 positions (32-byte rows) at (-8, -2) of 40 x 20.
@@ -289,10 +267,9 @@ TEST(Tma, tma_out_of_range_bands) {
     for (const auto& c : cases) check_tile_case(c);
 }
 
-// A store whose tile is entirely outside its tensor (its rows, its columns,
-// or a dimension it does not walk) writes nothing and completes its barrier
-// with the tile's bytes; the walker skips one row per cycle, so a tile of 33
-// rows completes exactly 32 cycles after a tile of 1.
+// A store whose tile is entirely outside its tensor (its rows, its columns, or a dimension it
+// does not walk) writes nothing and completes its barrier with the tile's bytes. A taller
+// tile completes one cycle later per row.
 TEST(Tma, tma_store_entirely_out_of_range) {
     constexpr uint32_t tile_address = 1024;
     struct Case { std::string what; std::vector<int32_t> coordinates; };
@@ -324,13 +301,8 @@ TEST(Tma, tma_store_entirely_out_of_range) {
     }
 }
 
-// The TMA's sector and port accounting for whole tiles. A 64 x 64 fp16 tile
-// of 128-byte rows reads each sector once; cut into eight tiles of 16-byte
-// rows each 32-byte sector is fetched twice, half used each time. A 32-byte
-// sector is eight fp32 of one row (two 16-byte pieces the shuffle keeps in
-// different slots) or, transposed, sixteen fp16 of neighbouring stored rows
-// (spread over sixteen banks): one port-A round per sector either way, as
-// dense placement.
+// The sector and port counters for whole tiles: one tile against the same bytes cut into
+// narrower tiles, and fp32, dense and transposed tiles, loaded and stored.
 TEST(TmaSlow, tma_swizzle64_sector_economics) {
     struct Row {
         std::string what;
@@ -370,15 +342,9 @@ TEST(TmaSlow, tma_swizzle64_sector_economics) {
     }
 }
 
-// The census, for whole rows: for stored-row counts R (4 .. 128) and fp16 K
-// extents 8, 16, 32, 64 (rows of 16, 32, 64, 128 bytes), a TMA load of a
-// swizzle64 R x K tile writes exactly what an MMA with m = R (as A) or n = R
-// (as B), k = K and row spacing 2K reads: every element where the MMA's own
-// operand addressing (nanosm::mma_operand_address) looks for it, and no byte
-// outside the tile's R x K x 2 bytes. A's global is m rows of K; B's is K
-// rows of n (transposed). The buffer is a multiple of every spacing here
-// (128) but not of 16 rows of any of them, so the tile's row 0 is not row 0
-// of the shuffle.
+// For a range of row counts and row lengths, a TMA load of a swizzle64 tile writes exactly what
+// a matmul reading it as A or as B looks for, by the tensor core's own operand addressing, and
+// no byte outside the tile. The tile's row 0 is not row 0 of the shuffle.
 TEST(TmaSlow, tma_swizzle64_census_against_mma) {
     const auto& profile = canonical_profile();
     constexpr uint32_t base = 1152;
@@ -393,8 +359,7 @@ TEST(TmaSlow, tma_swizzle64_census_against_mma) {
             for (const uint32_t k_extent : {8u, 16u, 32u, 64u}) {
                 const auto what = std::string(a_role ? "A" : "B") + ", " + std::to_string(rows) + " rows, K " +
                     std::to_string(k_extent);
-                // Row-major global, the tile the whole tensor: A is rows x K
-                // (K along the row), B is K x n (K across the rows).
+                // Row-major in global memory: A is rows x K, B is K x n and is loaded transposed.
                 const uint32_t length = a_role ? k_extent : rows;
                 const uint32_t height = a_role ? rows : k_extent;
                 const auto descriptor = tile_2d(length, height, length, length, height, 2, swizzle64, !a_role);
@@ -436,18 +401,16 @@ TEST(TmaSlow, tma_swizzle64_census_against_mma) {
     }
 }
 
-// A swizzle64 tile's stored row (the tile length, or the rows when
-// transposed, times the element bytes) is a power of two bytes, 16 or more;
-// it may have any number of stored rows (the other extent), 1 included; its
-// elements are 2 or 4 bytes. A dense tile cannot be transposed. A tile whose
-// packed span ends past shmem is the machine's PANIC.
+// Which swizzle64 descriptors are accepted: the stored row's length, any number of stored
+// rows, the element sizes. A transposed dense tile is refused, and a tile that ends past
+// shared memory is the machine's PANIC.
 TEST(Tma, tma_swizzle64_validation) {
     struct Row {
         uint8_t element_bytes;
         bool transposed;
         uint32_t length;
         uint32_t rows;
-        const char* refusal; // nullptr: accepted; "": refused, any message
+        const char* refusal; // nullptr: accepted. "": refused with any message
     };
     std::vector<Row> rows;
     for (const uint32_t elements : {1u, 4u, 8u, 12u, 16u, 24u, 32u, 40u, 64u, 96u, 128u, 255u, 256u}) {
@@ -460,7 +423,7 @@ TEST(Tma, tma_swizzle64_validation) {
         rows.push_back({2, false, 8, stored_rows, nullptr});
         rows.push_back({2, true, stored_rows, 16, nullptr});
     }
-    // fp32: 4 (16 B), 8 (32 B), 16, 32, 64 ... elements per stored row.
+    // fp32 tiles, then element sizes that are refused.
     for (const Row row : {Row{4, false, 64, 64, nullptr}, Row{4, true, 64, 64, nullptr}, Row{4, false, 4, 64, nullptr},
              Row{4, false, 8, 64, nullptr}, Row{4, false, 128, 64, nullptr}, Row{4, false, 64, 48, nullptr},
              Row{4, true, 32, 8, nullptr}, Row{4, false, 64, 1, nullptr}, Row{8, false, 64, 64, ""},
@@ -494,21 +457,14 @@ TEST(Tma, tma_swizzle64_validation) {
     expect_error<nanosm::SimError>([&] { (void)nanosm::encode_tma_descriptor(transposed_dense); },
         {"dense tiles cannot be transposed"}, "a transposed dense tile");
 
-    // The span is the packed tile, 64 x 64 x 2 = 8192 bytes: at 61440 it
-    // ends past the 64 KiB shmem.
+    // The span is the packed tile's bytes: at this buffer it ends past shared memory.
     auto oversized = tma_machine(tile_2d(128, 128, 128, 64, 64, 2, swizzle64), false, 61440, {0, 0}, 4096, 65536);
     expect_panic(*oversized, {"does not fit in shmem"}, "an oversized swizzle64 span");
 }
 
-// The shuffle's row number is the address's, so pieces of a tile land
-// anywhere: 16 loads of 4 stored rows, or 64 loads of ONE stored row, each
-// landed right after the last, build exactly the 64-row tile one load makes:
-// fp16, 128-byte stored rows, not transposed (the pieces step along the
-// global rows) and transposed (they step along dimension 0, whose positions
-// are the stored rows). The tile is at 0x4080, so its row 0 is row 1 of the
-// shuffle (the one-row gather case): its first logical byte is stored at
-// 0x4090 and its logical byte 16 at 0x4080, which a reader or writer still
-// counting rows from the tile would miss.
+// A tile built by many loads of a few stored rows, or of one stored row, each landing right
+// after the last, is byte for byte the tile one load makes, transposed or not. The tile does
+// not start at row 0 of the shuffle.
 TEST(TmaSlow, tma_swizzle64_pieces_land_anywhere) {
     constexpr uint32_t tile_address = 0x4080;
     constexpr uint32_t stride = 83;
@@ -538,8 +494,7 @@ TEST(TmaSlow, tma_swizzle64_pieces_land_anywhere) {
         require(whole == run_span(16), "one 64-row swizzle64 load disagreed with sixteen 4-row loads");
         require(whole == run_span(64), "one 64-row swizzle64 load disagreed with 64 one-row loads");
         const auto halfword = [&](uint32_t address) { return element_at(whole, address - tile_address, 2); };
-        // Stored row 0's logical bytes 0 and 16, at their physical addresses
-        // written out by hand: element (0, 0), and (8, 0) or transposed (0, 8).
+        // Stored row 0's logical bytes 0 and 16, at physical addresses written out by hand.
         require(halfword(0x4090) == value(0, 0) && halfword(0x4080) == (transposed ? value(0, 8) : value(8, 0)),
             "stored row 0's logical bytes 0 and 16 are not at 0x4090 and 0x4080");
         for (uint32_t y = 0; y < 64; ++y) {
@@ -554,16 +509,9 @@ TEST(TmaSlow, tma_swizzle64_pieces_land_anywhere) {
     }
 }
 
-// The layout function (src/layout.hpp) against the rule written out
-// (reference_swizzle64) for spacings 16 .. 512, at base 0 and at a legal base
-// 17 x max(spacing, 64) that is not a multiple of 16 rows: the same address
-// for every byte, every row keeps exactly its own bytes [base + row x
-// spacing, base + (row + 1) x spacing), and the shuffle is a permutation.
-// Keyed by address: a piece of the tile that starts at row j (base + j x
-// spacing, any j) puts every byte where the tile does. The tensor core's
-// operand pointer is a logical position: logical byte 16 of row 1 at spacing
-// 128 is stored at 128 (its piece slot XORed with 1), not 16 past where byte
-// 0 is. The legal spacings are the powers of two from 16.
+// The layout function (src/layout.hpp) against the rule written out (reference_swizzle64): the
+// same address for every byte, each row keeps its own bytes, the shuffle is a permutation, and
+// a piece of a tile puts every byte where the whole tile does. Then which spacings are legal.
 TEST(Tma, swizzle64_layout_matches_the_rule) {
     for (const uint32_t spacing : {16u, 32u, 64u, 128u, 256u, 512u}) {
         for (const uint32_t base : {0u, 17 * std::max(spacing, 64u)}) {
@@ -597,12 +545,8 @@ TEST(Tma, swizzle64_layout_matches_the_rule) {
     }
 }
 
-// The base rule (src/layout.hpp): a swizzle64 tile's buffer is a multiple of
-// its spacing and of 64, and a tensor-core operand's row 0 lies in one row
-// whose line is. The machine shuffles by address and checks neither; the
-// sanitizer PANICs: a one-row tile of 128-byte rows at 1088 (a multiple of
-// 64, not of 128), and an m64n64k8 A operand of 16-byte rows at 1040 (row
-// 1 of a tile at 1024: the 64 rule).
+// A swizzle64 tile's buffer and a tensor-core operand's row 0 that break the base rule
+// (src/layout.hpp): the machine checks neither, and the sanitizer PANICs.
 TEST(Tma, swizzle64_base_rule_panics) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     auto tile = tma_machine(tile_2d(64, 1, 64, 64, 1, 2, swizzle64), false, 1088, {0, 0}, 4096, 128);
@@ -618,9 +562,8 @@ TEST(Tma, swizzle64_base_rule_panics) {
 
 namespace {
 
-// A(m, k) and B(k, n): small integers (exact sums), different in every
-// 16-byte piece of a row (k and k + 8 differ by 24 = 4 mod 5 and 16 = 1 mod
-// 3), so a command that reads the wrong piece is caught. Values 0..4 as fp16.
+// A(m, k) and B(k, n): small integers, so that sums are exact, which differ between the pieces
+// of a row, so that a command reading the wrong piece is caught. whole_rows_fp16: as fp16.
 uint16_t whole_rows_fp16(uint32_t value) {
     static constexpr std::array<uint16_t, 5> bits{0x0000, 0x3c00, 0x4000, 0x4200, 0x4400};
     return bits.at(value);
@@ -632,16 +575,9 @@ uint32_t whole_rows_b(uint32_t k, uint32_t n) { return (2 * k + n) % 3; }
 
 } // namespace
 
-// The tensor core reads TMA tiles of 128-byte rows. A (64 x 64 fp16) and B
-// (64 rows of 64 fp16: B's n rows of k, as a K cache) land whole, one load
-// each. Eight m64n64k8 commands step both operand pointers by one 16-byte
-// piece with row spacing 128 (FA's QK^T); eight m32n64k8 commands read A's
-// bottom half, the pointer at row 32 (+ 32 x 128), and eight more read rows
-// 21..52 (+ 21 x 128: an operand may start at any row, the shuffle keyed by
-// address). A at 0x4080 starts at row 1 of the shuffle and B at 0x180 at
-// row 3 (multiples of 128, not of 2048): a reader counting rows from the
-// tile would read the wrong pieces. Bank rounds as with 16-byte rows: 17
-// per A block and B sweep, and one TMA round per sector.
+// The tensor core reads tiles the TMA loaded whole: matmuls that step through the pieces of
+// both tiles, and others whose A operand starts at a row inside its tile. Neither tile starts
+// at row 0 of the shuffle. The bank rounds of both units are counted.
 TEST(TmaSlow, swizzle64_mma_reads_a_tma_tile) {
     constexpr uint32_t a_tile = 0x4080;
     constexpr uint32_t b_tile = 0x180;
@@ -673,7 +609,7 @@ TEST(TmaSlow, swizzle64_mma_reads_a_tma_tile) {
         }
     }
     source += "umov ur4, 136\nmma.commit [ur4]\n" + wait_on("ur4", "committed") +
-        // C row 0 / row 48 column 56; H and G row 16 column 8 (4096 + 1024 + 8, 6144 + 1024 + 8).
+        // C's row 0 and its row 48 from column 56. H's and G's row 16 from column 8.
         "acc.ld.v8 r20, [ur20, 64]\numov ur12, 3128\nacc.ld.v8 r28, [ur12, 64]\n"
         "umov ur14, 5128\numov ur15, 7176\nacc.ld.v8 r36, [ur14, 64]\nacc.ld.v8 r44, [ur15, 64]\nhalt\n";
     nanosm::Machine machine(canonical_profile(), compile(source), std::move(launch));
@@ -701,11 +637,8 @@ TEST(TmaSlow, swizzle64_mma_reads_a_tma_tile) {
         "the TMA did not place one sector per port-A round");
 }
 
-// A dense tile of 1-byte elements: the longest runs (32 elements, a whole
-// sector) and crooked ones. 3 rows of 96 at (5, 1) of a 200-byte-row tensor:
-// rows start at 205, 405, 605, so each row is 4 runs (19 + 32 + 32 + 13,
-// 11 + 32 + 32 + 21, 3 + 32 + 32 + 29) and every placement, its shared and
-// global offsets differing mod 4, takes at most two rounds.
+// A dense tile of 1-byte elements, loaded and stored: runs of a whole sector and crooked ones,
+// from rows that start off a word boundary, and the rounds a placement then takes.
 TEST(Tma, tma_byte_tile_longest_run) {
     constexpr uint32_t tile_address = 1024;
     constexpr uint32_t length = 96;
@@ -745,9 +678,8 @@ TEST(Tma, tma_byte_tile_longest_run) {
     }
 }
 
-// The walker's start stages (tma.walker_start_cycles, 0..8): a lone 2 x 16
-// fp32 load at (-4, 0) (zero fills and sectors) makes its first placement
-// exactly one cycle later per stage, with the same bytes.
+// The walker's start stages (tma.walker_start_cycles): a lone load with zero fills and sectors
+// makes its first placement one cycle later per stage, with the same bytes.
 TEST(Tma, tma_walker_start_stages) {
     constexpr uint32_t tile_address = 1024;
     const auto descriptor = tile_2d(12, 2, 12, 16, 2);
@@ -764,9 +696,7 @@ TEST(Tma, tma_walker_start_stages) {
             profile);
         machine->enable_edge_probe();
         machine->run(50000);
-        // The first placement round: the zero fill of x = 0..3, the walk's
-        // first step (core cycles only; the end-to-end time also moves by
-        // DRAM-tick alignment).
+        // The first placement is compared: the run's length also moves with DRAM-tick alignment.
         const auto& events = machine->edge_events();
         const auto first = std::find_if(events.begin(), events.end(),
             [](const auto& event) { return event.edge == LsuEdge::tma_place_round; });
@@ -789,17 +719,9 @@ TEST(Tma, tma_walker_start_stages) {
     }
 }
 
-// With L = D + Lb and d = ceil(8 / pluck): a store-source read releases
-// A-read at its (one) round's grant and its words carry their register's
-// index back; a register turns over every L + d cycles (reserved at the
-// read's grant, complete L + 1 later, drained in d cycles, reusable in its
-// last drain cycle). So N registers and a fast bus give N sectors per
-// max(L + d, N d) cycles in steady state: min(N x 32 / (L + d), 32 / d) bytes
-// per cycle. Checked exactly, for every steady-state sector, at N = 1..3 and
-// pluck 1, 2, 8; and the canonical cases by name (D = Lb = 2): N = 1, pluck
-// 2 -> one sector every 8 cycles; N = 2, pluck 2 -> egress-bound, one every
-// 4. With N = ceil((L + d) / d) registers a 16 KiB store is pluck-bound again
-// (the egress bound).
+// How fast a tma.store's sector registers turn over: the cycles between sectors in steady
+// state for several register counts and pluck widths, the canonical cases by name, and a long
+// store with enough registers to be bound by the egress port alone.
 TEST(TmaSlow, tma_store_sector_registers) {
     const auto& canonical = canonical_profile();
     const uint64_t l = canonical.shmem_port_a_depth + canonical.shmem_read_latency_cycles;
@@ -843,12 +765,7 @@ TEST(TmaSlow, tma_store_sector_registers) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// A tma.store's depbar: raised at its issue, lowered when memory has
-// acknowledged the store's last write. Its record (the warp and depbar,
-// the writes owed, whether the walk is over) outlives its command's slot;
-// tma.queue_commands of them, and a tma.store waits at issue for one.
-// ---------------------------------------------------------------------------
+// ---- a tma.store's depbar ----
 
 namespace {
 
@@ -880,13 +797,9 @@ std::vector<uint64_t> write_acks(const nanosm::Machine& machine) {
     return acks;
 }
 
-// Warp 0 stores lanes 0..7's words (1000 + lane) from shmem 1024 into gmem
-// store_dst with one tma.store.1d (descriptor at 0, barrier at tma_mbar),
-// waits on its barrier, [`after_barrier`: `wait` or `fence.g`,] loads the
-// words back with ldg and stores what it read at store_res. Warp 1 fills the
-// egress FIFO: two ldg.v8 put 32 read sectors into the controller's queue,
-// then a stg.v8 puts 16 sectors behind them. `pad` dependent uaddi before the
-// store move it against that.
+// Warp 0 stores a few words at store_dst with one tma.store, waits on its barrier, runs
+// `after_barrier` (`wait`, `fence.g` or nothing), loads the words back with ldg and stores what
+// it read at store_res. Warp 1 fills the egress FIFO. `pad` uaddi move the store against that.
 std::string egress_full_store(uint32_t pad, const std::string& after_barrier) {
     std::string source = R"(
         usread ur0, WARP_ID
@@ -952,8 +865,8 @@ std::vector<uint32_t> egress_full_reads(uint32_t pad, const std::string& after_b
     return reads;
 }
 
-// One warp: `body` between the operands of the descriptor at 0 (buffer 1024
-// in ur4, the barrier tma_mbar in ur3, coordinates from ur8) and halt.
+// One warp: `body` between the operands of the descriptor at 0 (the buffer in ur4, the barrier
+// tma_mbar in ur3, the coordinates from ur8) and halt.
 nanosm::Kernel store_kernel(const std::string& body, const std::vector<int32_t>& coordinates = {0}) {
     return compile(tma_operands_asm(4, 1024, 3, tma_mbar, 8, coordinates) + body + "halt\n", canonical_profile());
 }
@@ -969,10 +882,9 @@ nanosm::Launch store_launch(const nanosm::TmaDescriptor& descriptor, uint32_t wa
     return launch;
 }
 
-// egress_full_store's two warps, warp 0 with an ldg kept in flight across
-// the store: lane l loads the word at kept_src + 32 l (its own sector) before
-// the tma.store, `fence` (`fence.g` or `wait`) follows the barrier, then the
-// reader, and last the kept word is stored at store_res + 256 + 4 l.
+// egress_full_store's two warps, warp 0 keeping an ldg in flight across the store: each lane
+// loads a word of its own sector at kept_src before the tma.store, `fence` (`fence.g` or
+// `wait`) follows the barrier, and the kept word is stored last.
 constexpr uint32_t kept_src = 0x3000;
 
 std::string kept_load_store(uint32_t pad, const std::string& fence) {
@@ -985,8 +897,8 @@ std::string kept_load_store(uint32_t pad, const std::string& fence) {
 }
 
 struct KeptLoadRun {
-    std::vector<uint32_t> reads;    // the reader's eight words
-    std::vector<uint32_t> kept;     // the kept load's 16 words
+    std::vector<uint32_t> reads;    // the reader's words
+    std::vector<uint32_t> kept;     // the kept load's words
     uint64_t landed = 0;            // the kept load's depbar down
     uint64_t acknowledged = 0;      // the tma.store's depbar down
     uint64_t fence_issued = 0;      // warp 0's nop
@@ -1046,13 +958,9 @@ KeptLoadRun run_kept_load(uint32_t pad, const std::string& fence) {
 
 } // namespace
 
-// The audit's case: another warp has filled the egress FIFO, so the store's
-// sector waits in its store register after its barrier completed. Read back
-// after the barrier alone, the bytes can be the old ones (the barrier says
-// only that the tile has left shared memory); after the barrier and `wait`
-// they are the new ones, whatever the store's offset against the noise; and
-// after the barrier and `fence.g` at every offset where the barrier alone
-// reads old bytes.
+// A tma.store behind a full egress FIFO, at many offsets against the other warp: read back
+// after the barrier alone the bytes can be the old ones, after the barrier and `wait` they
+// are the new ones, and after `fence.g` too wherever the barrier alone reads old bytes.
 TEST(TmaSlow, tma_store_wait_then_ldg_behind_a_full_egress) {
     uint32_t stale_without_wait = 0;
     for (uint32_t pad = 0; pad < 120; ++pad) {
@@ -1070,15 +978,12 @@ TEST(TmaSlow, tma_store_wait_then_ldg_behind_a_full_egress) {
                 std::to_string(i) + " read " + std::to_string(with_fence[i]));
         }
     }
-    // The hazard is real here: without `wait` some offset reads old bytes.
     require(stale_without_wait > 0, "no offset read the old bytes without wait: the case no longer tests anything");
 }
 
-// The same two warps, warp 0 keeping an ldg of 16 sectors in flight across
-// its tma.store, barrier and fence. Behind the full egress, the reader after
-// `fence.g` reads the new bytes at every offset, and where the store is
-// acknowledged before the kept load lands, fence.g lets the warp go on before
-// the landing; `wait` in its place holds it until the load has landed too.
+// The same two warps, warp 0 keeping an ldg in flight across its tma.store, barrier and fence.
+// Where the store is acknowledged before the load lands, `fence.g` lets the warp go on before
+// the landing and `wait` holds it until then. The reader sees the new bytes either way.
 TEST(Tma, fence_g_after_a_tma_store_does_not_wait_for_a_load) {
     uint32_t acknowledged_first = 0;
     for (uint32_t pad = 0; pad < 120; pad += 8) {
@@ -1109,8 +1014,8 @@ TEST(Tma, fence_g_after_a_tma_store_does_not_wait_for_a_load) {
         "the case no longer tests anything");
 }
 
-// A store clipped to nothing makes no write and still lowers its depbar
-// once: its record is walked with none owed. `wait` returns, the run ends.
+// A store clipped to nothing makes no write and still lowers its depbar once: `wait` returns
+// and the run ends.
 TEST(Tma, tma_store_clipped_to_nothing_lowers_its_depbar) {
     const auto kernel = store_kernel("tma.store.1d [0, ur8], [ur4], [ur3]\nwait\n", {100});
     const auto stores = tma_stores_of(kernel);
@@ -1140,10 +1045,8 @@ TEST(Tma, tma_store_clipped_to_nothing_lowers_its_depbar) {
     require_completed(machine, "a clipped store");
 }
 
-// A partial tile: one element in range, then 1023 rows outside, which the
-// walker skips one a cycle. The one write is acknowledged hundreds of cycles
-// before the walk ends; the depbar comes down once, when the walk has ended
-// (before the barrier, which the walk's end starts, completes).
+// A store with one element in range and many rows outside: its one write is acknowledged long
+// before the walk ends, and the depbar comes down once, when the walk has ended.
 TEST(Tma, tma_store_partial_tile_acknowledged_before_its_walk_ends) {
     const auto descriptor = tile_2d(1, 1, 1, 1, 1024, 4, dense, false, store_dst);
     const auto kernel = store_kernel(tma_command(true, 2) + wait_on("ur3") + "wait\n", {0, 0});
@@ -1171,9 +1074,8 @@ TEST(Tma, tma_store_partial_tile_acknowledged_before_its_walk_ends) {
     require(machine.read_gmem_u32(store_dst + 4) == 0x5a5a5a5a, "an element out of range was written");
 }
 
-// Two warps, one store each. Warp 1 stores once warp 0's barrier has
-// completed: warp 0's command has left the queue and warp 1's takes its slot
-// while warp 0's write is still unacknowledged. Each depbar comes down for
+// Two warps, one store each. Warp 1 stores once warp 0's barrier has completed: its command
+// takes the queue while warp 0's write is still unacknowledged, and each depbar comes down for
 // its own store's acknowledgement only.
 TEST(Tma, tma_store_records_outlive_the_command_slot) {
     const auto kernel = compile(R"(
@@ -1235,9 +1137,8 @@ SECOND:
     }
 }
 
-// The bound: tma.queue_commands records. Six one-sector stores in a row: the
-// fifth waits at issue for a record (the queue has room again before a record
-// is free), and everything completes.
+// More one-sector stores in a row than may be unacknowledged at once (tma.queue_commands): one
+// waits at issue for a record, and everything completes.
 TEST(Tma, tma_store_waits_at_issue_for_a_record) {
     std::string body;
     for (int i = 0; i < 6; ++i) body += "tma.store.1d [0, ur8], [ur4], [ur3]\n";
@@ -1257,11 +1158,9 @@ TEST(Tma, tma_store_waits_at_issue_for_a_record) {
     for (uint32_t i = 0; i < 8; ++i) require(machine.read_gmem_u32(store_dst + 4 * i) == 0x5000 + 256 + i, "the bytes");
 }
 
-// An arrival right after a tma.store does not wait for it (the
-// double-buffered loop arms its next tma.load's barrier there): the arrive
-// issues a fixed few cycles after the store, long before the store's write
-// is acknowledged. `halt` right after a tma.store waits for it, and the
-// bytes are in memory when it issues.
+// An arrival right after a tma.store does not wait for it: it issues long before the store's
+// write is acknowledged. `halt` right after a tma.store waits for it, and the bytes are in
+// memory when it issues.
 TEST(Tma, tma_store_depbar_arrive_does_not_wait_halt_does) {
     {
         const auto kernel = store_kernel("umov ur5, 136\ntma.store.1d [0, ur8], [ur4], [ur3]\nmbar.arrive [ur5]\n" +
@@ -1304,11 +1203,9 @@ TEST(Tma, tma_store_depbar_arrive_does_not_wait_halt_does) {
 
 namespace {
 
-// The audit's g11a: warp 0 loads its word of X (store_dst, 16 words of 7)
-// with ldg behind two ldg.v8 of filler, then `arrival` on FREE (shmem 192)
-// says X may be overwritten, then stores what it loaded at store_res. Warp 1
-// waits on FREE and overwrites X with one tma.store of 1000 + i from shmem
-// 1024. Returns the 16 words warp 0 loaded.
+// Warp 0 loads its word of X (at store_dst) with ldg behind some filler loads, makes `arrival`
+// on the barrier FREE to say X may be overwritten, and stores what it loaded. Warp 1 waits on
+// FREE and overwrites X with one tma.store. Returns the words warp 0 loaded.
 std::vector<uint32_t> load_then_free(const std::string& arrival) {
     const auto source = R"(
         usread ur0, WARP_ID
@@ -1363,12 +1260,9 @@ WRITER:
 
 } // namespace
 
-// A warp loads a buffer with ldg and arrives to say it is done reading; the
-// warp it wakes overwrites the buffer with a tma.store, which no queue orders
-// behind the load. The bare arrival (a release) waits for the load: every
-// lane has the old 7, and so with `.release`. A relaxed arrival does not: the
-// overwrite reaches X before the load reads it, and every lane loads the new
-// word.
+// A warp loads a buffer with ldg and arrives to say it is done reading, and the warp it wakes
+// overwrites the buffer with a tma.store. A bare or `.release` arrival waits for the load,
+// which reads the old words. A `.relaxed` one does not, and the load reads the new words.
 TEST(Tma, a_release_arrival_keeps_a_global_load_ahead_of_the_overwrite_it_allows) {
     for (const std::string arrival : {"mbar.arrive", "mbar.arrive.release"}) {
         const auto loaded = load_then_free(arrival);

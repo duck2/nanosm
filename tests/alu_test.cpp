@@ -7,9 +7,8 @@ using namespace nanosm_test;
 
 namespace {
 
-// The FPU / SFU menu on one warp: lane l reads a[l], b[l], c[l] from shmem 0,
-// 64 and 128 and writes fmul r5, fadd r6, fsub r13, fmax r7, fma r8,
-// cvt.pack r14, ex2 r10, rcp r11.
+// The FPU and special-function menu on one warp: each lane reads its a, b and c from shmem
+// and writes one register per instruction.
 const char* const fpu_menu = R"(
     sread r0, LANE_ID
     shli r0, r0, 2
@@ -44,7 +43,7 @@ std::unique_ptr<nanosm::Machine> run_fpu_menu(
 } // namespace
 
 TEST(Alu, integer_alu_menu) {
-    // Toolchain round trip for the eight integer ALU ops.
+    // The toolchain's round trip of the integer ALU instructions.
     const auto program = qtx_program(R"(
         sread r0, LANE_ID
         lds r1, [r0]
@@ -70,8 +69,7 @@ TEST(Alu, integer_alu_menu) {
         require(seen.count(opcode) == 1, "an integer ALU opcode did not survive the toolchain");
     }
 
-    // Per-lane numeric vectors. B holds register shift amounts including 32
-    // and 45: the 5-bit shifter uses amount mod 32, so 32 acts as 0 and 45 as 13.
+    // Per-lane vectors: b holds shift counts past 31, of which a shift takes the low five bits.
     const std::array<uint32_t, 16> a{
         0xffffffffu, 0x80000000u, 0xdeadbeefu, 0x00000001u,
         0x12345678u, 0xa5a5a5a5u, 0x0f0f0f0fu, 0xfffffffeu,
@@ -80,8 +78,8 @@ TEST(Alu, integer_alu_menu) {
     const std::array<uint32_t, 16> b{
         0, 31, 1, 31,
         4, 8, 16, 1,
-        13, 30, 32, 45,   // 32 -> 0, 45 -> 13 under the 5-bit shifter
-        2, 62, 33, 95};   // 62 -> 30, 33 -> 1, 95 -> 31
+        13, 30, 32, 45,
+        2, 62, 33, 95};
     auto launch = launch_warps(1);
     auto& image = image_bytes(launch.test_shmem, 128);
     for (uint32_t lane = 0; lane < 16; ++lane) {
@@ -117,8 +115,7 @@ TEST(Alu, integer_alu_menu) {
     require_lanes(machine, 16, [&](uint32_t lane) { return a[lane]; }, "shri by 0 changed the value");
     require_lanes(machine, 17, [&](uint32_t lane) { return a[lane] >> 31; }, "shri by 31");
 
-    // An immediate shift outside 0..31 is qtxc's refusal; hand assembly takes
-    // it, and it PANICs when it runs.
+    // Hand assembly takes an immediate shift count that qtxc refuses, and it PANICs when it runs.
     const auto& profile = canonical_profile();
     nanosm::Machine bad(profile, hand_assemble(hand_asm(profile, "mov r0, 1\nshri r2, r0, 32\nhalt"), profile),
         launch_warps(1));
@@ -126,14 +123,13 @@ TEST(Alu, integer_alu_menu) {
 }
 
 TEST(Alu, half_conversion_and_pack_vectors) {
-    // Every half value round-trips through fp32 exactly: finite and infinite
-    // by value, NaNs by preserved payload (<<13 then >>13).
+    // Every half value survives the round trip through fp32, a NaN's payload included.
     for (uint32_t h = 0; h < 0x10000; ++h) {
         const auto half = static_cast<uint16_t>(h);
         const auto back = nanosm::float_to_half_bits(nanosm::half_to_float_bits(half));
         require(back == half, "half -> float -> half round trip failed");
     }
-    // Directed fp32 -> fp16 pins: RNE ties, overflow, subnormals, NaN, zeros.
+    // Directed fp32 -> fp16 values: ties, overflow, subnormals, NaN, zeros.
     const std::array<std::pair<uint32_t, uint16_t>, 12> pins{{
         {0x3f800000u, 0x3c00}, // 1.0
         {0x3f801000u, 0x3c00}, // 1 + 2^-11: tie to even (down)
@@ -153,15 +149,9 @@ TEST(Alu, half_conversion_and_pack_vectors) {
     }
 }
 
-// The FPU and SFU menu: encodings, the toolchain round trip, and two vector
-// sets through one kernel. The first set recomputes the FPU's algorithms
-// locally and holds the special-function unit's two to the unit's own
-// functions and near the exact value (its marked lanes also pin literal
-// result bits). The second is the subnormal rule: no
-// subnormals in the FPU and the SFU, a subnormal input is read as zero of its
-// sign and a subnormal result delivered as zero of its sign; fma rounds once
-// (its product is not flushed); normal values, zeros and NaNs pass; cvt.pack
-// keeps a half's subnormal.
+// The FPU and special-function menu: encodings, the toolchain's round trip, and two sets of
+// vectors through one kernel. The first holds each result to a local reference or to the
+// unit's own functions, the second is the subnormal rule of the float units.
 TEST(Alu, fa_menu_numeric_vectors) {
     nanosm::Instruction fma;
     fma.opcode = nanosm::Opcode::fma;
@@ -201,17 +191,16 @@ TEST(Alu, fa_menu_numeric_vectors) {
             0x40200000u, 0xc30c0000u, 0xc3160000u, 0x3f800001u}; // 2.5, -140, -150, 1+2^-23
         const std::array<uint32_t, 16> b{
             0x40000000u, 0xc0400000u, 0x3f000000u, 0xbf000000u,
-            0x3fc00000u, 0x3f800000u, 0x42000000u, 0x80000000u, // ... fmax(+0, -0)
-            0x00000000u, nan, 0xc0000000u, 0x40a00000u,          // fmax(NaN, 5) = 5
+            0x3fc00000u, 0x3f800000u, 0x42000000u, 0x80000000u,
+            0x00000000u, nan, 0xc0000000u, 0x40a00000u,
             0xbf000000u, 0x3f800000u, 0x3f800000u, 0x3f800001u};
         const std::array<uint32_t, 16> c{
             0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u,
             0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u,
             0x3f800000u, 0x3f800000u, 0x3f800000u, 0x3f800000u,
-            0x3f800000u, 0x3f800000u, 0x3f800000u, 0xbf800002u}; // fma single-rounding case
+            0x3f800000u, 0x3f800000u, 0x3f800000u, 0xbf800002u};
         const auto machine = run_fpu_menu(a, b, c);
-        // NaN canonical; a subnormal result flushed to zero of its sign (no
-        // input here is subnormal).
+        // The FPU's NaN, and a subnormal result as a zero of its sign (no input here is subnormal).
         const auto canonical = [](float value) {
             const uint32_t bits = nanosm::float_bits(value);
             return std::isnan(value) ? nan : (bits & 0x7f800000u) == 0 ? bits & 0x80000000u : bits;
@@ -232,9 +221,7 @@ TEST(Alu, fa_menu_numeric_vectors) {
             const uint32_t expected_pack = static_cast<uint32_t>(nanosm::float_to_half_bits(a[lane])) |
                 static_cast<uint32_t>(nanosm::float_to_half_bits(b[lane])) << 16;
             require(machine->read_reg(0, lane, 14) == expected_pack, "cvt.pack vector mismatch");
-            // The special-function unit's two are its own table's (sfu.hpp),
-            // within two floats of the correctly rounded value where that
-            // value is an ordinary number.
+            // ex2 and rcp are the unit's own functions, near the exact value where it is ordinary.
             require(machine->read_reg(0, lane, 10) == nanosm::sfu_ex2(a[lane]), "ex2 vector mismatch");
             require(machine->read_reg(0, lane, 11) == nanosm::sfu_rcp(a[lane]), "rcp vector mismatch");
             if (!std::isnan(fa)) {
@@ -280,8 +267,8 @@ TEST(Alu, fa_menu_numeric_vectors) {
         0x40000000u, 0x80000000u, 0x3f800000u, 0x3f800000u, // 2, -0, 1, 1
         0x3f800000u, 0x7f000000u, 0x3f800000u, 0x35800000u}; // 1, 2^127, 1, 2^-20
     std::array<uint32_t, 16> c{};
-    c[6] = 0x00800000u; // 2^-70 x 2^-70 + 2^-126
-    c[8] = 0x3f800000u; // 1.5 x 2 + 1
+    c[6] = 0x00800000u;
+    c[8] = 0x3f800000u;
     const auto machine = run_fpu_menu(a, b, c);
     struct Pin {
         uint32_t lane, reg, bits;
@@ -317,11 +304,9 @@ TEST(Alu, fa_menu_numeric_vectors) {
     }
 }
 
-// fma is a x b + c rounded once, nearest even, by the simulator's own
-// arithmetic. The expected bits were derived independently: the exact value
-// with Python's fractions.Fraction, rounded to binary32 by hand (gradual
-// underflow), then the machine's rule (a subnormal result is zero of its
-// sign). The last three rows are IEEE's special cases.
+// fma is a x b + c rounded once, to nearest even: rows whose expected bits were derived
+// outside the simulator from the exact value, with the machine's rule for a subnormal result,
+// and IEEE's special cases.
 TEST(Alu, fma_rounds_once) {
     struct Row {
         uint32_t a, b, c, expected;
@@ -367,11 +352,8 @@ TEST(Alu, fma_rounds_once) {
     }
 }
 
-// One source from a uniform register (src/isa.hpp takes_uniform_source):
-// the U bit round-trips through encode, decode, the text and hex; the
-// values of fadd, fsub, fmul, fma (the multiplicand written first or
-// second), shl, setp and cvt.pack with a uniform second source, masked and
-// not.
+// One source from a uniform register: the U bit through encode, decode, the text and hex, and
+// the values of each kind of instruction that takes one, masked and not.
 TEST(Alu, uniform_second_source) {
     const auto& profile = canonical_profile();
     nanosm::Instruction fma;
@@ -452,12 +434,9 @@ TEST(Alu, uniform_second_source) {
     }
 }
 
-// The float compare (setp.f32, on the FPU), fmin, mul24 and sub in one
-// kernel. Each setp.f32 is followed at once by a mov under its predicate, so
-// the reader waits for the FPU's latency, not the ALU's. Then an FPU setp and
-// an ALU setp three issues later present their predicates in the same cycle
-// (checked from the issue cycles), each landing in its own predicate. The
-// expected compare bits and fmin words are written out by hand.
+// The float compare, fmin, mul24 and sub in one kernel, each compare read at once by a mov
+// under its predicate. An FPU compare and an ALU compare that present their predicates in one
+// cycle each land in their own.
 TEST(Alu, float_compare_fmin_mul24_sub) {
     const auto& profile = canonical_profile();
     const std::array<uint32_t, 16> a{
@@ -549,8 +528,7 @@ TEST(Alu, float_compare_fmin_mul24_sub) {
     require_eq(machine.read_reg(0, 13, 19), 0xff800000u, "mul24 0x7fffff x 0x800000: the low word of 46 bits");
     require_eq(machine.read_reg(0, 15, 19), 0u, "mul24 0x800000 x 0x800000 = 2^46: its low word is 0");
 
-    // The FPU's setp.gt.f32 p0 and the ALU's setp.lt.u32 p1 reached the
-    // predicate file's input in one cycle.
+    // The FPU's setp of p0 and the ALU's setp of p1 reach the predicate file in one cycle.
     std::optional<uint64_t> fpu_port, alu_port;
     for (std::size_t index = 0; index < kernel.words.size(); ++index) {
         const auto inst = nanosm::decode(kernel.words[index]);
@@ -565,19 +543,16 @@ TEST(Alu, float_compare_fmin_mul24_sub) {
     require(fpu_port.has_value() && alu_port.has_value(), "the two setps' issues are not in the trace");
     require_eq(*fpu_port, *alu_port, "the FPU's and the ALU's setp presented in one cycle");
 
-    // No immediate float compare; no uniform one.
+    // There is no immediate float compare and no uniform one.
     expect_error([&] { (void)compile("sread r0, LANE_ID\nsetp.lt.f32 p0, r0, 1\nhalt\n", profile); },
         {"compares two registers"}, "setp.f32 with an immediate");
     expect_error([&] { (void)compile("umov ur1, 1\nusetp.lt.f32 p0, ur1, ur1\nhalt\n", profile); },
         {"the uniform ALU has no float compare"}, "usetp.f32");
 }
 
-// The special-function unit's four functions through one kernel: lane l reads
-// a[l] from shmem 0 and writes ex2 r2, rcp r3, lg2 r4, rsqrt r5. The special
-// cases of each (zeros, infinities, NaN, a negative argument, subnormals in
-// and out, the exact results at powers of two), then a handful of ordinary
-// values pinned bit for bit. lg2 and rsqrt go through the toolchain's round
-// trip and are scheduled as ex2 is (one unit, one timing).
+// The special-function unit's four functions through one kernel: the special cases of each,
+// then ordinary values pinned bit for bit. They go through the toolchain's round trip and are
+// scheduled alike.
 TEST(Alu, sfu_values) {
     const auto& profile = canonical_profile();
     const char* const source = R"(
@@ -628,42 +603,37 @@ TEST(Alu, sfu_values) {
         }
     };
     constexpr uint32_t nan = 0x7fc00000u, inf = 0x7f800000u, minus_inf = 0xff800000u, minus_zero = 0x80000000u;
-    // +0, -0, +inf, -inf, NaN, -1, 2^-127 and -2^-127 (subnormal: a zero of
-    // its sign), 1, 2, 4, 0.5, 2^126, 2^127, 128, -126.
+    // +0, -0, +inf, -inf, NaN, -1, 2^-127, -2^-127, 1, 2, 4, 0.5, 2^126, 2^127, 128, -126
     expect({0x00000000u, minus_zero, inf, minus_inf, nan, 0xbf800000u, 0x00400000u, 0x80400000u,
                0x3f800000u, 0x40000000u, 0x40800000u, 0x3f000000u, 0x7e800000u, 0x7f000000u, 0x43000000u, 0xc2fc0000u},
-        // ex2: 1 at a zero, +0 at -inf, exact at whole numbers, +inf from 128 up, 2^-126 the smallest result
+        // ex2: 1 at a zero, +0 at -inf, exact at whole numbers, +inf from 128 up
         {0x3f800000u, 0x3f800000u, inf, 0x00000000u, nan, 0x3f000000u, 0x3f800000u, 0x3f800000u,
             0x40000000u, 0x40800000u, 0x41800000u, 0x3fb504f3u, inf, inf, inf, 0x00800000u},
-        // rcp: an infinity of the zero's sign, a zero of the infinity's, exact at powers of two, 1 / 2^127 flushed to +0
+        // rcp: an infinity of the zero's sign, a zero of the infinity's, exact at powers of two
         {inf, minus_inf, 0x00000000u, minus_zero, nan, 0xbf800000u, inf, minus_inf,
             0x3f800000u, 0x3f000000u, 0x3e800000u, 0x40000000u, 0x00800000u, 0x00000000u, 0x3c000000u, 0xbc020821u},
         // lg2: -inf at either zero, NaN below zero, +0 at 1, the exponent at a power of two
         {minus_inf, minus_inf, inf, nan, nan, nan, minus_inf, minus_inf,
             0x00000000u, 0x3f800000u, 0x40000000u, 0xbf800000u, 0x42fc0000u, 0x42fe0000u, 0x40e00000u, nan},
-        // rsqrt: an infinity of the zero's sign, NaN below zero, +0 at +inf, exact at powers of four
+        // rsqrt: an infinity at a zero, NaN below zero, +0 at +inf, exact at powers of four
         {inf, minus_inf, 0x00000000u, nan, nan, nan, inf, minus_inf,
             0x3f800000u, 0x3f3504f4u, 0x3f000000u, 0x3fb504f4u, 0x20000000u, 0x1fb504f4u, 0x3db504f4u, nan});
-    // 3, 10, 0.1, 1.5, 0.75, 7, 100, 1 + 2^-23, 1 - 2^-24, 2^-24, -0.5, -150,
-    // 1e10, 1e-10, 2.5, 0.3 (each the nearest float).
+    // 3, 10, 0.1, 1.5, 0.75, 7, 100, 1 + 2^-23, 1 - 2^-24, 2^-24, -0.5, -150, 1e10, 1e-10, 2.5, 0.3
     expect({0x40400000u, 0x41200000u, 0x3dcccccdu, 0x3fc00000u, 0x3f400000u, 0x40e00000u, 0x42c80000u, 0x3f800001u,
                0x3f7fffffu, 0x33800000u, 0xbf000000u, 0xc3160000u, 0x501502f9u, 0x2edbe6ffu, 0x40200000u, 0x3e99999au},
         {0x41000000u, 0x44800000u, 0x3f892fe0u, 0x403504f3u, 0x3fd744fdu, 0x43000000u, 0x71800000u, 0x40000001u,
             0x40000000u, 0x3f800001u, 0x3f3504f3u, 0x00000000u, inf, 0x3f800000u, 0x40b504f3u, 0x3f9d9624u},
         {0x3eaaaaabu, 0x3dcccccdu, 0x41200000u, 0x3f2aaaabu, 0x3faaaaabu, 0x3e124925u, 0x3c23d70au, 0x3f7ffffeu,
             0x3f800001u, 0x4b800000u, 0xc0000000u, 0xbbda740du, 0x2edbe6ffu, 0x501502f9u, 0x3ecccccdu, 0x40555555u},
-        // lg2(1 + 2^-23) and lg2(1 - 2^-24) are near zero, where the unit's error is absolute:
-        // the correctly rounded values are 0x3438aa3a and 0xb3b8aa3c.
+        // lg2 next to 1 is near zero, where the unit's error is absolute: not the rounded values.
         {0x3fcae00eu, 0x40549a78u, 0xc0549a78u, 0x3f15c01bu, 0xbed47fcau, 0x4033abb4u, 0x40d49a78u, 0x3438a900u,
             0xb3973600u, 0xc1c00000u, nan, nan, 0x4204e08bu, 0xc204e08bu, 0x3fa934f1u, 0xbfde54e3u},
         {0x3f13cd3au, 0x3ea1e89bu, 0x404a62c2u, 0x3f5105ecu, 0x3f93cd3au, 0x3ec18490u, 0x3dcccccdu, 0x3f7fffffu,
             0x3f800000u, 0x45800000u, nan, nan, 0x3727c5acu, 0x47c35000u, 0x3f21e89bu, 0x3fe9b1e8u});
 }
 
-// src/machine/sfu_tables.inc is what scripts/gen_sfu_tables.py writes: the
-// file's checksum (FNV-1a of its bytes without carriage returns) is the one
-// the script prints. After a change to the script, run it and put its
-// checksum here.
+// src/machine/sfu_tables.inc is what scripts/gen_sfu_tables.py writes: the file's checksum is
+// the one the script prints.
 TEST(Alu, sfu_tables_are_the_scripts) {
     std::ifstream input("src/machine/sfu_tables.inc", std::ios::binary);
     require(static_cast<bool>(input), "cannot open src/machine/sfu_tables.inc");
@@ -675,10 +645,9 @@ TEST(Alu, sfu_tables_are_the_scripts) {
         "src/machine/sfu_tables.inc is not the file scripts/gen_sfu_tables.py wrote");
 }
 
-// The SFU: 4 lanes, so an ex2 or rcp of 16 lanes takes 4 passes and the unit
-// takes a new op every 4 cycles; qtxc schedules its effective latency
-// (occupancy 3 + latency 8 = 11). Two warps' four ex2 are admitted exactly 4
-// cycles apart, while an independent ALU op issues beside the busy unit.
+// The special-function unit serves a few lanes a cycle: qtxc schedules its latency with that
+// occupancy, two warps' instructions are admitted one occupancy apart, and an independent ALU
+// instruction issues beside the busy unit.
 TEST(Alu, sfu_unit_timing) {
     const auto& profile = canonical_profile();
     require_eq(profile.timing.sfu, 11, "canonical effective SFU latency (3 + 8)");
@@ -688,8 +657,7 @@ TEST(Alu, sfu_unit_timing) {
         fadd r4, r2, r2
         halt
     )", profile);
-    // The ex2's result feeds the very next fadd: its whole distance
-    // (src/timing.hpp), the effective SFU latency inside it.
+    // The ex2's result feeds the next fadd, so its stall is its whole distance.
     require(scheduled.instructions[1].control.stall ==
             nanosm::issue_to_visible(scheduled.instructions[1], profile) - nanosm::issue_register_stages,
         "qtxc did not schedule the effective SFU latency");
@@ -738,9 +706,7 @@ TEST(Alu, sfu_profile_validation) {
         (void)refused("lanes", value);
     for (const auto& value : {nlohmann::json(0), nlohmann::json(25), nlohmann::json(1.5)})
         (void)refused("latency_cycles", value);
-    // A required integer out of its type's range (or negative, or a
-    // fraction) is refused by name, never narrowed (alu_latency_cycles is 8
-    // bits: 257 would read as 1).
+    // A required integer out of its type's range is refused by name, never narrowed.
     for (const auto& [section, name, value] : std::vector<std::tuple<std::string, std::string, nlohmann::json>>{
              {"core", "alu_latency_cycles", 257}, {"lsu", "active_commands", 4294967297ull},
              {"shmem", "banks", -16}, {"mma", "queue_commands", 2.5}}) {

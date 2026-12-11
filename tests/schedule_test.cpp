@@ -1,13 +1,13 @@
-// CFG scheduling across branches (src/qtxc/schedule.cpp): bra and bra.uni wait
-// only for their predicate; depbar and fixed-latency state flows along edges;
-// loop-entry edges pay their fixed latency before entering the loop.
+// qtxc's scheduling (src/qtxc/schedule.cpp): what a branch waits for, loads and fixed-latency
+// results in flight across branches and into loops, and what an arrival, `wait` and fence.g
+// wait for.
 #include "test_support.hpp"
 
 using namespace nanosm_test;
 
-// Load -> bra.uni -> ten dependent addi on another accumulator -> add -> sts.
-// The wait sits on the consuming add, not on bra.uni, overlapping the ten
-// dependent ALU ops with the global load (263 cycles vs 327 drained).
+// A global load, a bra.uni, then a chain of addi on another register before the add that reads
+// the load: the wait sits on the add, not on the bra.uni, so the chain runs while the load is in
+// flight. Compared with the same schedule with the wait on the branch.
 TEST(Schedule, astra_load_across_bra_uni) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -55,7 +55,7 @@ WORK:
     machine.run();
     require_lanes(shmem_lanes(machine, 0), [](uint32_t lane) { return 110 + lane; }, "stored sums");
 
-    // Compare against the drained schedule (wait moved back onto bra.uni).
+    // The same schedule with the wait moved onto the bra.uni.
     auto drained = program;
     const auto bra_idx = static_cast<std::size_t>(bra - program.instructions.begin());
     const auto add_idx = static_cast<std::size_t>(add - program.instructions.begin());
@@ -69,7 +69,6 @@ WORK:
         "overlapping the ten addi across bra.uni did not save the expected 64 cycles");
 
 #if NANOSM_SANITIZER
-    // Negative control: dropping the consumer wait too triggers a sanitizer RAW panic.
     {
         auto missing = program;
         missing.instructions[add_idx].control.wait_mask = 0;
@@ -131,9 +130,9 @@ WAIT:
     require_lanes(gmem_lanes(machine, 64), [](uint32_t lane) { return 501 + lane; }, "load across barrier retry loop");
 }
 
-// A loop keeping a load in flight round its back edge, two registers in turn:
-// prologue and loop loads of the same register share one counter, the other
-// register takes a different counter, and the back-edge branch waits for neither.
+// A loop keeping a load in flight round its back edge, two registers in turn: the loads of one
+// register before and inside the loop share one counter, the other register takes another, and
+// the branch back waits for neither.
 TEST(Schedule, pipelined_loop_two_registers_in_turn) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -192,7 +191,7 @@ LOOP:
     pipelined.run();
     require_lanes(gmem_lanes(pipelined, 512), [](uint32_t lane) { return 360 + 8 * lane; }, "pipelined loop sums");
 
-    // Drained baseline: force the back-edge branch to wait on %a's live depbar.
+    // For comparison, the branch back made to wait for %a's load.
     auto drained = program;
     drained.instructions[back_edge].control.wait_mask |= static_cast<uint8_t>(1u << bar_a_loop);
     nanosm::Machine drained_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(drained), profile), launch);
@@ -203,10 +202,9 @@ LOOP:
             std::to_string(pipelined.cycle()) + " vs " + std::to_string(drained_machine.cycle()));
 }
 
-// A slow ex2 before a loop, read by the loop's second instruction, pays its
-// stall before the loop (both when falling into the head and when jumping into
-// a loop body), leaving zero stall on its account inside the loop. Also covers
-// a pre-loop ex2 read right after a one-trip loop.
+// An ex2 before a loop, read by the loop's second instruction: its stall sits before the loop
+// and none inside, when the loop is entered at its head and when it is entered by a jump to its
+// test. Also an ex2 read right after a one-trip loop.
 TEST(Schedule, pre_loop_ex2_paid_outside_loop) {
     const auto& profile = canonical_profile();
     const auto find_op = [](const nanosm::AssemblyProgram& prog, nanosm::Opcode op) {
@@ -216,9 +214,7 @@ TEST(Schedule, pre_loop_ex2_paid_outside_loop) {
         return it;
     };
 
-    // Fall-through loop entry: LOOP's first instruction is independent (stall=0),
-    // and its second reads %scale. ex2 pays its full remaining distance before
-    // the loop (ex2_dist - 1 = 15 on canonical), leaving zero stall on LOOP[0].
+    // Entered at its head: the loop's first instruction is independent, its second reads %scale.
     {
         const std::string source = R"(
             mov    %in, 1.0
@@ -250,9 +246,7 @@ TEST(Schedule, pre_loop_ex2_paid_outside_loop) {
             "fall-through pre-loop ex2 result");
     }
 
-    // Jump into loop test (same loop-entry shape as kernels/diverge.qtx):
-    // TEST+1 reads %scale before the loop's own latency covers ex2, so the
-    // entry branch bra.uni TEST pays the stall and TEST[0] stays at stall=0.
+    // Entered by a jump to its test, as kernels/diverge.qtx is: the entering bra.uni has the stall.
     {
         const std::string source = R"(
             mov    %in, 1.0
@@ -290,7 +284,7 @@ TEST(Schedule, pre_loop_ex2_paid_outside_loop) {
             "jump-into-loop pre-loop ex2 result");
     }
 
-    // Pre-loop ex2 unused inside a one-trip loop, read immediately after exit.
+    // An ex2 the one-trip loop does not read, read right after the loop.
     {
         const std::string source = R"(
             mov    %in, 1.0
@@ -318,12 +312,12 @@ TEST(Schedule, pre_loop_ex2_paid_outside_loop) {
     }
 }
 
-// Forced register reuse on a 6-register profile: a register rewritten across
-// bra.uni while (a) a load to it is in flight, and (b) a store reading it is
-// in flight. Right answers and zero sanitizer panic.
+// Forced register reuse on a small register file: a register rewritten across bra.uni while
+// (a) a load to it is in flight, and (b) a store reading it is in flight. Right answers and no
+// sanitizer PANIC.
 TEST(Schedule, forced_register_reuse_across_bra_uni) {
     auto small = canonical_profile();
-    small.rf_rows_per_bank = 2; // 6 vector registers for 1 warp
+    small.rf_rows_per_bank = 2;
 
     // (a) Load destination reused across bra.uni while load is in flight.
     {
@@ -421,16 +415,12 @@ TEST(Schedule, forced_register_reuse_across_bra_uni) {
     }
 }
 
-// @p0 bra.uni NEXT with NEXT immediately following: one CFG edge carries both
-// the fall-through (2-cycle) and taken (4-cycle) outcomes, so the scheduler
-// counts down by the smaller interval (2). Both outcomes run clean under the
-// sanitizer with exact results.
+// A conditional bra.uni to the next instruction: taken or not, the same instruction follows,
+// sooner when not taken, and the branch's stall counts the shorter way. Both outcomes run clean
+// under the sanitizer with exact results.
 TEST(Schedule, conditional_bra_uni_to_next_instruction) {
     const auto& profile = canonical_profile();
-    // add produces %x (visible +7), followed by two independent movs so at
-    // @p0 bra.uni NEXT the remaining visibility of %x is 4 cycles: a wrong
-    // 4-cycle countdown would leave stall=0 and panic on the not-taken path
-    // (2 cycles); the 2-cycle minimum sets stall=3.
+    // %x is still on its way at the branch, so the branch's stall has to cover its reader.
     const std::string source = R"(
         .param u32 TAKE
         sread  %lane, LANE_ID
@@ -468,8 +458,7 @@ TEST(Schedule, conditional_bra_uni_to_next_instruction) {
     }
 
 #if NANOSM_SANITIZER
-    // Dropping the branch stall to 0 (what a 4-cycle taken countdown would emit)
-    // passes on TAKE=1 (4 cycles) and panics on TAKE=0 (2 cycles).
+    // With the branch's stall dropped, the taken outcome still passes and the other panics.
     auto under_stalled = program;
     const auto bra_idx = static_cast<std::size_t>(bra - program.instructions.begin());
     under_stalled.instructions[bra_idx].control.stall = 0;
@@ -508,9 +497,8 @@ TEST(Schedule, both_arrivals_wait_for_the_warps_stores) {
     }
 }
 
-// A tma.store's counter is a class of its own: a warp's tma.stores share one,
-// not the counter of its stg. `wait` and `halt` wait for it; an arrival (either
-// spelling) and a branch do not.
+// A warp's tma.stores share one counter of their own, not the counter of its stg. `wait` and
+// `halt` wait for it. An arrival (either spelling) and a branch do not.
 TEST(Schedule, tma_store_counter_class) {
     const auto& profile = canonical_profile();
     const std::string head = R"(
@@ -555,11 +543,9 @@ NEXT:
     check("halt\n", nanosm::Opcode::halt);
 }
 
-// fence.g is a nop that waits for the store counter (sts / stg) and the
-// tma.store counter live there, and for nothing else: not a global load's
-// counter, nor its late-read counter. After it those counters are known down:
-// an arrival does not wait for the store again, nor `halt`. A global load is
-// waited for by the arrival after it (a release).
+// fence.g is a nop that waits for the store counter (sts / stg) and the tma.store counter live
+// there, and for nothing else: not a global load's counter, nor its late-read counter. After it
+// neither an arrival nor `halt` waits for the stores again, and the arrival waits for the load.
 TEST(Schedule, fence_g_waits_for_the_store_counters) {
     struct Scheduled {
         nanosm::AssemblyProgram program;
@@ -603,8 +589,7 @@ TEST(Schedule, fence_g_waits_for_the_store_counters) {
     };
     using nanosm::Opcode;
 
-    // After an stg, with a global load in flight: the store's counter, not the
-    // load's nor the late reads'; the arrival waits for the load.
+    // After an stg, with a global load in flight: the store's counter only.
     {
         const auto s = schedule("ldg r2, [r0 + 64]\nstg [r0], r1\n");
         require(s.set(Opcode::ldg) != s.set(Opcode::stg) && s.at(Opcode::ldg).control.read_depbar < 6,
@@ -662,7 +647,7 @@ uint8_t arrival_wait(const nanosm::AssemblyProgram& program) {
         {Opcode::mbar_arrive, Opcode::mbar_arrive_expect_tx_i, Opcode::mbar_arrive_expect_tx_r})].control.wait_mask;
 }
 
-// `body`, then `arrival` on the barrier at 64 (ur0; ur3 holds 0), then halt.
+// `body`, then `arrival` on the barrier ur0 names (ur2 and ur3 hold zero), then halt.
 nanosm::AssemblyProgram arrival_after(const std::string& body, const std::string& arrival) {
     return qtx_program(R"(
             umov ur0, 64
@@ -685,11 +670,9 @@ std::string spelled(const std::string& arrival, const std::string& suffix) {
 
 } // namespace
 
-// An arrival is a release: as well as the warp's stores it waits for its
-// global and accumulator loads still to land, so whoever it wakes may
-// overwrite what they read: ldg, ldg.v8, ldg.uni, acc.ld, acc.ld.v8. Not for
-// an lds or lds.uni, neither its result nor its late read (the machine takes a
-// warp's shared reads before its arrival). Every form of the arrival alike.
+// A bare arrival waits, beside the warp's stores, for its global and accumulator loads still to
+// land (ldg, ldg.v8, ldg.uni, acc.ld, acc.ld.v8). Not for an lds or lds.uni, neither its result
+// nor its late read. Every form of the arrival alike.
 TEST(Schedule, a_release_arrival_waits_for_the_warps_global_and_accumulator_loads) {
     using nanosm::Opcode;
     const std::vector<std::pair<std::string, Opcode>> loads = {
@@ -708,14 +691,13 @@ TEST(Schedule, a_release_arrival_waits_for_the_warps_global_and_accumulator_load
             require_eq(arrival_wait(program), uint8_t{0}, arrival + " after " + opcode_name(opcode) + " only: its wait");
             require(set_bit_of(program, opcode) != 0, opcode_name(opcode) + " sets no counter");
         }
-        // Stores as before: the stg's counter.
         const auto program = arrival_after("stg [r0], r1\n", arrival);
         require((arrival_wait(program) & set_bit_of(program, Opcode::stg)) != 0, arrival + ": does not wait for the stg");
     }
 }
 
-// `.release` spelled out is the bare arrival word for word; `.relaxed` after
-// an stg and an ldg waits for neither, and halt then waits for both.
+// `.release` spelled out is the bare arrival word for word. `.relaxed` after an stg and an ldg
+// waits for neither, and halt then waits for both.
 TEST(Schedule, release_is_the_bare_arrival_and_relaxed_waits_for_no_stores_or_loads) {
     using nanosm::Opcode;
     for (const auto& arrival : bare_arrivals) {
@@ -729,8 +711,7 @@ TEST(Schedule, release_is_the_bare_arrival_and_relaxed_waits_for_no_stores_or_lo
         const auto both = static_cast<uint8_t>(set_bit_of(relaxed, Opcode::ldg) | set_bit_of(relaxed, Opcode::stg));
         const auto halt = relaxed.instructions[first_of(relaxed, {Opcode::halt})].control.wait_mask;
         require_eq(static_cast<uint8_t>(halt & both), both, spelled(arrival, ".relaxed") + ": halt's wait for the two");
-        // The same machine instruction: the relaxed text differs from the
-        // bare one in the arrival's wait only.
+        // The same machine instruction as the bare one: only the arrival's wait differs.
         const auto bare = arrival_after("ldg r2, [r0 + 64]\nstg [r0], r1\n", arrival);
         const auto at = first_of(bare, {Opcode::mbar_arrive, Opcode::mbar_arrive_expect_tx_i, Opcode::mbar_arrive_expect_tx_r});
         require_eq(relaxed.instructions[at].text, bare.instructions[at].text, spelled(arrival, ".relaxed") + ": its text");
@@ -738,10 +719,9 @@ TEST(Schedule, release_is_the_bare_arrival_and_relaxed_waits_for_no_stores_or_lo
     }
 }
 
-// From Astra: a load pending on one path only is waited for at the join. One
-// path issues an ldg.uni, the other branches past it; they join at
-// mbar.arrive.expect_tx, which waits for the load's counter (and the relaxed
-// one does not).
+// A load pending on one path only: one path issues an ldg.uni, the other branches past it, and
+// they join at an mbar.arrive.expect_tx, which waits for the load's counter. The relaxed one
+// does not.
 TEST(Schedule, an_arrival_at_a_join_waits_for_a_load_on_one_path) {
     for (const std::string suffix : {"", ".release", ".relaxed"}) {
         const auto program = qtx_program(R"(
@@ -761,13 +741,9 @@ JOIN:       mbar.arrive.expect_tx)" + suffix + R"( [ur0], 0
     }
 }
 
-// From Astra: `.relaxed` drops the publication waits and nothing else. A
-// relaxed arrival whose line names a launch-made `.mbar` for the first time
-// waits for that barrier's launch flag, as a bare one does. (An arrival's
-// barrier operand is a uniform register, so in qtx it is the umov before it
-// that names the barrier; the arrival's own line can name one only in its
-// byte count, as here.) Once the flag is known landed, the umov that names M
-// and the arrival on M wait for nothing.
+// A relaxed arrival whose line names a `.mbar` for the first time (in its byte count, the only
+// place an arrival's line can) waits for that barrier's launch flag, as a bare one does. After
+// it, the umov that names the barrier and the arrival on the barrier wait for nothing.
 TEST(Schedule, a_relaxed_arrival_still_waits_for_the_launch_flag_it_names) {
     for (const std::string suffix : {"", ".relaxed"}) {
         const auto program = qtx_program(R"(

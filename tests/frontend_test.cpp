@@ -1,12 +1,5 @@
-// The front end: instruction FIFOs, fetch, branch redirect.
-//
-// Per warp an instruction FIFO of core.instruction_buffer_packets fetch
-// packets (2 at canonical; a packet is the two words at an aligned 16-byte
-// address); one instruction-memory read of one packet per cycle, fixed at
-// one cycle; round-robin fetch over the warps with room, counting the read in
-// flight, from registered state only; issuing a packet's second word pops
-// it; a branch resolves in the issue register's cycle and a taken one clears
-// its warp's FIFO and read in flight. The cycles are in src/timing.hpp.
+// The front end: the warps' instruction FIFOs, round-robin fetch, branch redirects, and words
+// that are fetched and never issued.
 #include "test_support.hpp"
 
 namespace {
@@ -24,8 +17,7 @@ std::vector<std::tuple<uint64_t, uint32_t, uint32_t>> fetch_records(const nanosm
     return fetches;
 }
 
-// Hand assembly as written: every stall is the one written (no block-boundary
-// drain on branches), so each scenario's cycles are its own.
+// Hand assembly run as written, with no stall scheduling: every stall is the one in the text.
 std::unique_ptr<nanosm::Machine> machine_as_written(
     const nanosm::DeviceProfile& profile, const std::string& body, uint32_t warps = 1) {
     return debug_machine(profile, nanosm::assemble_asm(hand_asm(profile, body), profile), warps);
@@ -39,15 +31,8 @@ std::string independent_movs(uint32_t count) {
 
 } // namespace
 
-// A lone warp of independent instructions from launch. Its first packet is
-// fetched at c0 and its first word issues at fetch_to_issue. Each FIFO entry
-// is a credit that goes round in fetch_to_issue + 2 cycles carrying two
-// words: fetched at f, its words issued at f + 2 and f + 3 at the earliest,
-// the packet popped at f + 3's edge and its entry seen by fetch at f + 4
-// (fetch reads the registered valid packets, not this cycle's pop). So one
-// entry issues two words in every four cycles, two entries (canonical) one
-// word per cycle, three or four no faster. With C = min(N, 2) credits doing
-// work, instruction k issues at fetch_to_issue + (k / 2C) x 4 + k mod 2C.
+// A lone warp of independent instructions from launch, at several FIFO sizes: the cycle each
+// instruction issues.
 TEST(FrontEnd, lone_warp_issue_rate) {
     for (const uint32_t packets : {1u, 2u, 3u, 4u}) {
         auto profile = canonical_profile();
@@ -120,24 +105,9 @@ TEST(FrontEnd, several_warps_issue_and_fetch) {
     }
 }
 
-// Branches resolve in the issue register's cycle (the predicate is read one
-// cycle after issue). Words: 0 setp, 1..5 movs, 6 bra.uni (packet 48's first
-// half), 7 mov r6, 8 mov r7 and 9 the target mov r8 (packet 64's second
-// half), 10 halt; the bra.uni issues at t. Taken: the FIFO and the packet
-// landing at t + 1 are dropped -- the redirect wins over an old-path landing,
-// although it holds the target -- so the target packet is read again at t + 2
-// and the target issues at t + branch_taken_interval. Not taken: the landing
-// is kept and the fall-through issues at t + branch_not_taken_interval with
-// nothing fetched again. Nothing is fetched while the branch is unresolved.
-//
-// The taken run's supply state: "waiting for instruction" during launch
-// (instruction FIFO empty), at t + 1 (branch unresolved) and at t + 2, t + 3
-// (FIFO empty again): 5 warp-cycles; the FIFO-empty observation 4 (packet 48
-// is cleared at t + 1's edge). Of the 8 fetches (16 words) 9 issue and 7 are
-// discarded.
-//
-// The other branch forms resolve at the same point: bra and bra.uni @PT are
-// taken, bra.uni @!PT is not.
+// A conditional bra.uni, taken and not taken: the cycle the next instruction issues, which
+// packets are fetched again, that no old-path word has an effect, and the trace's supply waits
+// and front-end counters. The other branch forms resolve at the same point.
 TEST(FrontEnd, conditional_branch) {
     const auto& profile = canonical_profile();
     for (const bool taken : {true, false}) {
@@ -155,8 +125,7 @@ TEST(FrontEnd, conditional_branch) {
             halt
         )");
         constexpr uint32_t bra_pc = 6 * 8, target_pc = 9 * 8, target_packet = target_pc / 16 * 16;
-        // The movs keep the warp busy, so the bra.uni issues six cycles after
-        // the setp and samples p0 after the setp wrote it.
+        // The movs keep the warp busy until the bra.uni can sample p0 after the setp wrote it.
         const uint64_t t = nanosm::fetch_to_issue + 6;
         require(t + nanosm::issue_to_predicate_sample >=
                     nanosm::fetch_to_issue + nanosm::issue_to_predicate_visible(
@@ -241,14 +210,8 @@ TEST(FrontEnd, conditional_branch) {
     }
 }
 
-// Fetch runs ahead of issue: past a taken branch, past the kernel's last
-// word. Such words have no effect unless one reaches issue. The kernel's
-// last word is a taken branch: the words after it, past the end, are
-// fetched (the memory reads zeros there) and cleared by its redirect; the
-// halt after `bra skip` is fetched as its fall-through and cleared too (if
-// it had issued, r2 would be 0). A warp that really runs past its last word
-// is reported when that word reaches issue: "fell off kernel", nothing
-// earlier.
+// Words fetched past a taken branch and past the kernel's end have no effect unless one reaches
+// issue. A warp that does run past its last word is reported when that word reaches issue.
 TEST(FrontEnd, words_past_the_end) {
     const auto& profile = canonical_profile();
     auto machine = machine_as_written(profile, R"(
@@ -269,16 +232,12 @@ TEST(FrontEnd, words_past_the_end) {
     auto falls = machine_as_written(profile, "mov r1, 7\nmov r2, 8\n");
     require_mentions(panic_of(*falls, "a warp running past its last word"), {"warp 0 fell off kernel at pc 16"},
         "the fall-off report");
-    // The word past the end was fetched two cycles after the first issue and
-    // would issue two cycles after that: the report comes then, not at its
-    // fetch.
     require(falls->cycle() == nanosm::fetch_to_issue + 2, "the fall-off was not reported as the word reached issue");
 }
 
-// Prefetch goes on while the warp waits: through a stall count, a depbar
-// wait and a refused head the FIFO fills, so when the wait ends the waiting
-// instruction and the next two issue on consecutive cycles, and the warp is
-// never "waiting for instruction" after launch.
+// Fetch goes on while the warp waits on a stall count, a depbar or a refused head: when the
+// wait ends, the waiting instruction and the next two issue on consecutive cycles, and the warp
+// never waits for an instruction after launch.
 TEST(FrontEnd, prefetch_through_waits) {
     const auto check = [](nanosm::Machine& machine, uint32_t waiting_pc, uint64_t release, const std::string& what) {
         machine.run();
@@ -292,14 +251,12 @@ TEST(FrontEnd, prefetch_through_waits) {
             what + ": the warp waited for an instruction after launch");
     };
     const auto& profile = canonical_profile();
-    {   // A stall count of 12 on the first mov.
+    {   // A stall count on the first mov.
         auto machine = machine_as_written(profile, "mov r1, 1 {pred=PT, stall=12, set=-, wait=-}\n" +
             independent_movs(4) + "halt\n");
         check(*machine, 8, nanosm::fetch_to_issue + 12, "stall count");
     }
-    {   // A depbar: the lds.uni completes dispatch + 1 + D + Lb + 1 + Wd after
-        // its issue (its RF write lands); the waiting mov sees the counter at
-        // 0 the cycle after.
+    {   // A depbar: the mov waits for the lds.uni's register write to land.
         auto machine = machine_as_written(profile, R"(
             lds.uni r20, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
             mov r1, 1 {pred=PT, stall=0, set=-, wait=sb0}
@@ -308,11 +265,7 @@ TEST(FrontEnd, prefetch_through_waits) {
             profile.shmem_port_a_depth + profile.shmem_read_latency_cycles + 1 + profile.rf_write_depth_cycles + 1;
         check(*machine, 8, release, "depbar");
     }
-    {   // A refused head: one read queue entry; the second lds.uni is refused
-        // while the first holds it -- the first is in the queue the cycle
-        // after its issue and leaves it then (its uniform operand at the URF
-        // output as its collect stage starts), so the second issues two
-        // cycles after the first.
+    {   // A refused head: with one read queue entry the second lds.uni waits for the first.
         auto one = profile;
         one.shmem_read_queue_entries = 1;
         auto machine = machine_as_written(one, R"(
@@ -323,13 +276,9 @@ TEST(FrontEnd, prefetch_through_waits) {
     }
 }
 
-// setp -> bra.uni (src/timing.hpp): a conditional branch samples its predicate
-// issue_to_predicate_sample after its issue, so it may issue that much
-// before the setp's predicate is in the file: issue_to_predicate_visible -
-// issue_to_predicate_sample after the setp (4 at canonical). qtxc, the hand
-// assembler's stall scheduling and the sanitizer all use that distance. At
-// it, the branch sees the new predicate; one cycle less is a sanitizer PANIC
-// (without the sanitizer the machine quietly reads the old predicate).
+// The distance from a setp to a conditional branch on its predicate: qtxc and the hand
+// assembler's stall scheduling place the branch at it, at it the branch sees the new predicate,
+// and one cycle less is a sanitizer PANIC (without the sanitizer, the old predicate is read).
 TEST(FrontEnd, setp_to_branch_distance) {
     const auto& profile = canonical_profile();
     const auto setp = nanosm::decode(nanosm::assemble_asm(hand_asm(profile, "setp.eq.u32 p0, r0, r0\nhalt"), profile).words[0]);
@@ -361,9 +310,8 @@ TEST(FrontEnd, setp_to_branch_distance) {
 #endif
 }
 
-// core.warps (16 at canonical) declares the SM's warp slots and is enforced
-// at launch, before the RF rows: a one-register kernel launches 16 warps
-// and is refused at 17 and 32 (the RF rows alone would accept both).
+// core.warps is the SM's warp slots and is enforced at launch: a kernel that the register file
+// alone would let launch with more warps is refused past it.
 TEST(FrontEnd, warp_slots_and_profile_fields) {
     const auto& profile = canonical_profile();
     require(profile.core_warps == 16, "the canonical profile does not declare 16 warps");
@@ -376,15 +324,9 @@ TEST(FrontEnd, warp_slots_and_profile_fields) {
     }
 }
 
-// A redirected warp refills behind the warps already asking. Sixteen warps
-// start with 'bra target' (packet 0's first half; the target is packet 16's
-// first half). Fetch round-robin gives warp w its packet 0 at cw; issue gives
-// warp w its branch at fetch_to_issue + w, which resolves the cycle after.
-// Warp 0's redirect makes it ask from the next cycle, but the cursor is past
-// it: warps 4..15, still empty, get their packet 0 first, and the cursor
-// comes back to warp 0 at c16 (its target packet), so its target issues at
-// 16 + fetch_to_issue -- far more than branch_taken_interval after the
-// resolve. No priority: just the round-robin.
+// A redirected warp refills behind the warps already asking for a fetch: with every warp
+// starting on a taken branch, warp 0's target packet is read only when the round-robin comes
+// back to warp 0.
 TEST(FrontEnd, redirect_behind_many_fetchers) {
     const auto& profile = canonical_profile();
     auto machine = machine_as_written(profile, R"(

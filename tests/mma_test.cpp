@@ -6,17 +6,16 @@ using namespace nanosm_test;
 
 namespace {
 
-// The byte address of element (row, k) of a swizzle64 operand object at shmem
-// `base` whose rows are `spacing` bytes apart (reference_swizzle64): A is m
-// rows of k, B is n rows of k.
+// The byte address of element (row, k) of a swizzle64 operand at shmem `base` whose rows are
+// `spacing` bytes apart.
 uint32_t operand_address(uint32_t base, uint32_t row, uint32_t k, uint32_t spacing = 16) {
     return reference_swizzle64(base, spacing, row, 2 * k);
 }
 
 using ShmemFill = std::function<void(std::vector<uint8_t>&)>;
 
-// A machine under a debug trace running `kernel` on `warps` warps, its 8 KiB
-// shmem image written by `fill` (zero without one).
+// A machine under a debug trace running `kernel` on `warps` warps, its shmem image written by
+// `fill` (zero without one).
 std::unique_ptr<nanosm::Machine> mma_machine(
     const nanosm::DeviceProfile& profile, const nanosm::Kernel& kernel, uint32_t warps, const ShmemFill& fill) {
     auto launch = launch_warps(warps);
@@ -32,8 +31,7 @@ std::array<uint16_t, 8> filled(uint16_t value) {
     return values;
 }
 
-// A 64x64x8 swizzle64 tile pair: A at 0 with a[k] in every row, B at 1024
-// with b[k] in every column.
+// A swizzle64 operand pair: a[k] in every row of A, b[k] in every column of B.
 ShmemFill tiles(const std::array<uint16_t, 8>& a, const std::array<uint16_t, 8>& b) {
     return [=](std::vector<uint8_t>& shmem) {
         for (uint32_t row = 0; row < 64; ++row) {
@@ -45,8 +43,7 @@ ShmemFill tiles(const std::array<uint16_t, 8>& a, const std::array<uint16_t, 8>&
     };
 }
 
-// The same in the dense layout (row-major, compact in the shape): A, m rows
-// of 8 at 0; B, 8 rows of n at 1024.
+// The same pair in the dense layout, for a shape of m rows and n columns.
 ShmemFill dense_tiles(uint32_t m, uint32_t n, const std::array<uint16_t, 8>& a, const std::array<uint16_t, 8>& b) {
     return [=](std::vector<uint8_t>& shmem) {
         for (uint32_t k = 0; k < 8; ++k) {
@@ -72,8 +69,7 @@ float product_reference(uint32_t m, uint32_t n, uint32_t depth = 8) {
     return sum;
 }
 
-// A 64-row A object at 0 and a 64-column B object at 2048, from small_a and
-// small_b.
+// An A object and a B object of the tallest canonical shape, from small_a and small_b.
 void write_small_operands(std::vector<uint8_t>& shmem) {
     for (uint32_t row = 0; row < 64; ++row) {
         for (uint32_t k = 0; k < 8; ++k) {
@@ -83,9 +79,7 @@ void write_small_operands(std::vector<uint8_t>& shmem) {
     }
 }
 
-// Element (row, col) of the tmem region at `pointer` whose rows are
-// `row_words` words (src/layout.hpp; tmem_layout_matches_the_rule holds the
-// layout against the rule).
+// Element (row, col) of the tmem region at `pointer` whose rows are `row_words` words.
 uint32_t result_word(const nanosm::Machine& machine, uint32_t pointer, uint32_t row_words, uint32_t row, uint32_t col) {
     return machine.tmem_word(static_cast<uint32_t>(nanosm::tmem_physical_word(pointer + row * row_words + col, row_words)));
 }
@@ -94,16 +88,13 @@ float result_at(const nanosm::Machine& machine, uint32_t pointer, uint32_t row_w
     return nanosm::bits_float(result_word(machine, pointer, row_words, row, col));
 }
 
-// The operand rows of a shape with k fp16 are whole and max(16, 2k) bytes
-// apart (the smallest swizzle64 spacing that holds them; the command names
-// it), so a shape with k > 8 reads consecutive 16-byte pieces of the same rows.
+// The smallest swizzle64 row spacing that holds a row of k fp16.
 uint32_t row_spacing(uint32_t k) {
     return std::max(16u, 2 * k);
 }
 
-// One mma.async.init of `shape` on `profile` (which lists it): A at 0, B at
-// the next 1 KiB boundary, the result at tmem 0, every element checked
-// against the reference. The machine is returned for its trace.
+// One mma.async.init of `shape` on `profile` (which lists it), every element checked against
+// the reference. The machine is returned for its trace.
 std::unique_ptr<nanosm::Machine> run_shape(const nanosm::DeviceProfile& profile, const nanosm::MmaShape& shape) {
     const auto name = nanosm::mma_shape_name(shape);
     const uint32_t spacing = row_spacing(shape.k);
@@ -138,9 +129,9 @@ const std::string acc_ld_r10 = "acc.ld r10, [ur2, 64]\n";
 
 } // namespace
 
-// acc.st.v8 / acc.ld.v8 through qtxc, the hex file and four warps: qtxc does
-// not hold independent arithmetic behind an acc.st; every warp's eight
-// registers come back bit for bit, a NaN's payload too.
+// acc.st.v8 / acc.ld.v8 through qtxc, the hex file and several warps: qtxc does not hold
+// independent arithmetic behind an acc.st, and every warp's registers come back bit for bit,
+// a NaN's payload too.
 TEST(Mma, tmem_profile_metadata_and_round_trip) {
     const auto& profile = canonical_profile();
     const auto scheduled = qtx_program(R"(
@@ -162,7 +153,7 @@ TEST(Mma, tmem_profile_metadata_and_round_trip) {
         add r20, r10, r11
         acc.ld.v8 r40, [ur8, 64]
         halt
-    )", profile); // warp w: rows 16 w .. 16 w + 15 of 64-word rows, pointer 1024 w
+    )", profile); // each warp stores and loads rows of its own
     const auto add = std::find_if(scheduled.instructions.begin(), scheduled.instructions.end(),
         [](const auto& instruction) { return instruction.opcode == nanosm::Opcode::add; });
     require(add != scheduled.instructions.end() && add->control.wait_mask == 0,
@@ -183,10 +174,9 @@ TEST(Mma, tmem_profile_metadata_and_round_trip) {
     }
 }
 
-// qtxc orders one warp's tmem transfers by depbar: two acc.st share one
-// counted depbar, an overwrite of their source waits for both, and a load of
-// stored words samples after the store's final tmem write. Without the
-// overwrite's wait (hand-edited) it is an RF WAR hazard, a sanitizer PANIC.
+// qtxc's order of one warp's tmem transfers: two acc.st on one depbar, an overwrite of their
+// source that waits for both, and a load of stored words that samples after the store's last
+// write. With the overwrite's wait edited out the sanitizer PANICs.
 TEST(Mma, tmem_transfer_ordering_and_store_lifetime) {
     const auto& profile = canonical_profile();
     const auto scheduled = qtx_program(R"(
@@ -241,7 +231,7 @@ TEST(Mma, tmem_transfer_ordering_and_store_lifetime) {
 
 #if NANOSM_SANITIZER
     auto unsafe = nanosm::assemble_asm(nanosm::emit_asm(scheduled), profile);
-    auto unsafe_overwrite = nanosm::decode(unsafe.words[6]); // the overwrite
+    auto unsafe_overwrite = nanosm::decode(unsafe.words[6]);
     unsafe_overwrite.control.wait_mask = 0;
     unsafe.words[6] = nanosm::encode(unsafe_overwrite);
     nanosm::Machine unsafe_machine(profile, std::move(unsafe), launch_warps(1));
@@ -249,11 +239,9 @@ TEST(Mma, tmem_transfer_ordering_and_store_lifetime) {
 #endif
 }
 
-// An acc.st and an older global store of the warp set different completion
-// depbars, so the writer of one of the acc.st's sources (r7, which then
-// addresses an independent load) waits for the acc.st and not for the stg:
-// it issues before the stg's command ends. The stored words, the load and
-// the tmem round trip are right (under the sanitizer in the default build).
+// An acc.st and an older global store of the warp set different depbars: the writer of one of
+// the acc.st's sources waits for the acc.st and not for the stg, and issues before the stg's
+// command ends. The stored words, an independent load and the tmem round trip are right.
 TEST(Mma, acc_store_counter_apart_from_global_stores) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -324,7 +312,7 @@ TEST(Mma, mma_raw_window_numerics) {
     check({0x6c00, 0xec00, 0x3c00, 0}, {0x6c00, 0x6c00, 0x3c00, 0}, 0, 0x3f800000);
     // But alignment can discard a small C before the large products cancel.
     check({0x6c00, 0xec00, 0, 0}, {0x6c00, 0x6c00, 0, 0}, 0x3e800000, 0);
-    // Final truncation, not RNE: 1 + 1.5 * 2^-24 -> 1, for both signs.
+    // The final cut is toward zero, not to nearest: 1 + 1.5 * 2^-24 -> 1, for both signs.
     check({0x3c00, 0x3e00, 0, 0}, {0x3c00, 1, 0, 0}, 0, 0x3f800000);
     check({0xbc00, 0xbe00, 0, 0}, {0x3c00, 1, 0, 0}, 0, 0xbf800000);
     check(zero, zero, 1, 1); // FP32 C subnormals survive when there is no larger term
@@ -342,9 +330,7 @@ TEST(Mma, mma_raw_window_numerics) {
             : nanosm::half_to_float_bits(static_cast<uint16_t>(h));
         check({static_cast<uint16_t>(h), 0, 0, 0}, one, 0, expected);
     }
-    // Frozen raw B200 FP16 K=16 vectors from an upstream tensor-core validation
-    // script (seed 103). These validate the arithmetic helper, not the
-    // machine's smaller fusion boundary.
+    // Raw B200 fp16 vectors of sixteen products from an upstream tensor-core validation script.
     const std::array<uint16_t, 16> a0{0xfaa3,0xb6dc,0x74cf,0xef28,0xb806,0xb24c,0xbc21,0xd179,
         0x3703,0xb067,0x13fa,0xe990,0x9a4d,0xbd38,0x1f36,0xa782};
     const std::array<uint16_t, 16> b0{0x61d9,0x760f,0xe3c3,0x568f,0xdf45,0xacdf,0x1e62,0x7d36,
@@ -356,8 +342,7 @@ TEST(Mma, mma_raw_window_numerics) {
     require(mma_dot_f16(a0, b0, 0x39a59521) == 0x7fffffff, "B200 NaN vector mismatch");
     require(mma_dot_f16(a1, b1, 0x82890b9b) == 0x49776bba, "B200 finite vector mismatch");
 
-    // Compact offline regression against 20,000 pinned upstream oracle words.
-    // xorshift32 order: four A, four B, C; FNV1a over little-endian result bytes.
+    // A digest of pinned upstream oracle words: xorshift32 draws four A, four B, then C.
     uint32_t seed = 0x12345678;
     const auto next = [&]() { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; return seed; };
     uint64_t digest = 14695981039346656037ull;
@@ -371,7 +356,7 @@ TEST(Mma, mma_raw_window_numerics) {
     }
     require(digest == 0xbc4eca1d7a740939ull, "MMA raw-window upstream corpus mismatch");
 
-    // The profile names the arithmetic; a missing or unknown name is refused.
+    // The profile names the arithmetic: a missing or unknown name is refused.
     std::ifstream input("profiles/nanosm-v0.json");
     const auto document = nlohmann::json::parse(input);
     require(document.at("mma").at("numeric_model") == nanosm::mma_numeric_model,
@@ -385,13 +370,11 @@ TEST(Mma, mma_raw_window_numerics) {
     }
 }
 
-// A step is one fused group of core_k products plus C. These eight products
-// tell the groups apart: 4096 x 4096 + 1 x 1 is 2^24 + 1, which a group of
-// four rounds to 2^24 in FP32 before the second group's -2^24 cancels it (0);
-// one group of eight keeps the unit (1.0). In either operand layout.
+// The core fuses core_k products in a step: products whose sum differs between one group of
+// core_k and two groups of half as many, in either operand layout.
 TEST(Mma, mma_fusion_boundaries) {
-    const std::array<uint16_t, 8> a{0x6c00, 0x3c00, 0, 0, 0xec00, 0, 0, 0}; // 4096, 1, 0, 0, -4096, 0...
-    const std::array<uint16_t, 8> b{0x6c00, 0x3c00, 0, 0, 0x6c00, 0, 0, 0}; // 4096, 1, 0, 0, 4096, 0...
+    const std::array<uint16_t, 8> a{0x6c00, 0x3c00, 0, 0, 0xec00, 0, 0, 0}; // 4096, 1, 0, 0, -4096
+    const std::array<uint16_t, 8> b{0x6c00, 0x3c00, 0, 0, 0x6c00, 0, 0, 0};
     const auto eight = nanosm::mma_dot_f16(a, b, 0);
     const auto first_four = nanosm::mma_dot_f16(std::span(a).first(4), std::span(b).first(4), 0);
     const auto two_fours = nanosm::mma_dot_f16(std::span(a).last(4), std::span(b).last(4), first_four);
@@ -441,12 +424,9 @@ TEST(Mma, worker_acc_store_mbar_handoff) {
         "shared worker mbar did not receive exactly one post-store arrival per warp");
 }
 
-// Each mbar engine event, the TMA's complete_tx and the MMA's commit, has its
-// own register: a TMA event pending in the cycle r the commit presents does
-// not hold the commit at the MMA queue's head, so the mma.async queued behind
-// it is accepted and fetches exactly as with no TMA event. The RMW engine
-// serves the events rmw_busy_cycles() apart, alternating TMA, MMA, TMA (T1
-// was served last, so the commit wins the tie at r - 1 + busy).
+// A TMA barrier event pending in the cycle an mma.commit presents its own does not hold the
+// commit at the tensor core queue's head: the matmul queued behind it is accepted and fetches
+// as with no TMA event, and the barrier engine serves the events in turn.
 TEST(Mma, mbar_engine_tma_event_does_not_stall_mma_queue) {
     constexpr uint32_t commit_mbar = 4096;
     constexpr uint32_t tx_mbar = 4104;
@@ -463,7 +443,7 @@ TEST(Mma, mbar_engine_tma_event_does_not_stall_mma_queue) {
         auto launch = launch_warps(1);
         auto& shmem = image_bytes(launch.test_shmem, 8192);
         write_mbar(shmem, commit_mbar, mbar_state(1, 1));
-        write_mbar(shmem, tx_mbar, mbar_state(1, 0, 128)); // arrived; waits for 2 x 64 bytes
+        write_mbar(shmem, tx_mbar, mbar_state(1, 0, 128)); // arrived, its bytes still to come
         return launch;
     };
     // The queued mma.async is command 3 (1 = the init command, 2 = the commit).
@@ -478,10 +458,7 @@ TEST(Mma, mbar_engine_tma_event_does_not_stall_mma_queue) {
         return std::pair{accept, fetch};
     };
 
-    // Reference, no TMA event: the commit presents in r, the cycle its
-    // predecessor retires; the mma.async behind it issues the cycle after
-    // (issue reads the queue's register) and is accepted at its dispatch,
-    // fetching from the next cycle.
+    // The reference run has no TMA event: r is the cycle its commit presents.
     nanosm::Machine reference(canonical_profile(), kernel, make_launch(), {.timeline = true});
     reference.run(5000);
     const auto [accept, fetch] = queued_accept_and_fetch(reference);
@@ -494,7 +471,7 @@ TEST(Mma, mbar_engine_tma_event_does_not_stall_mma_queue) {
     run_until(machine, r - 1);
     machine.complete_mbar_tx(tx_mbar, 64, 0); // T1, pending in r - 1: the engine is free
     machine.tick();
-    machine.complete_mbar_tx(tx_mbar, 64, 0); // T2, pending in r with the commit: the engine is in T1's write
+    machine.complete_mbar_tx(tx_mbar, 64, 0); // T2, pending in r with the commit, during T1's write
     machine.run(5000);
 
     require(queued_accept_and_fetch(machine) == std::pair{accept, fetch},
@@ -512,11 +489,9 @@ TEST(Mma, mbar_engine_tma_event_does_not_stall_mma_queue) {
     require(tx.phase && tx.tx_bytes == 0, "a TMA completion was lost");
 }
 
-// Both engines hold an event at the first free point: the TMA goes first (the
-// last-served bit starts at MMA). Every later tie goes to the engine served
-// less recently: TMA, MMA, TMA, MMA, rmw_busy_cycles() apart, each loser
-// waiting out the winner's whole RMW. complete_mbar_tx into the occupied TMA
-// register PANICs, whatever the MMA's register holds.
+// The TMA and the tensor core both hold a barrier event at once: the TMA's is served first
+// and they alternate from there, each loser waiting out the winner's whole read-modify-write.
+// A second TMA event into its occupied register PANICs.
 TEST(Mma, mbar_engine_events_alternate_tma_first) {
     constexpr uint32_t commit0 = 4096;
     constexpr uint32_t tx_mbar = 4104;
@@ -534,14 +509,14 @@ TEST(Mma, mbar_engine_events_alternate_tma_first) {
         halt
     )"), std::move(launch), {.timeline = true});
 
-    while (!machine.mma_mbar_event_held()) tick_capped(machine); // the first commit presented
+    while (!machine.mma_mbar_event_held()) tick_capped(machine);
     const auto first = machine.cycle(); // the first free point with an engine event
-    machine.complete_mbar_tx(tx_mbar, 64, 0); // accepted although the MMA register is full
+    machine.complete_mbar_tx(tx_mbar, 64, 0);
     expect_error<nanosm::SimError>([&] { machine.complete_mbar_tx(tx_mbar, 64, 0); },
         {"TMA mbar event register is occupied"}, "a second event into the full TMA register");
     machine.tick(); // the tie: the TMA's RMW starts
     machine.tick();
-    machine.complete_mbar_tx(tx_mbar, 64, 0); // pending again from first + 2, before the next free point
+    machine.complete_mbar_tx(tx_mbar, 64, 0); // pending again before the next free point
     machine.run(1000);
 
     const auto busy = rmw_busy_cycles();
@@ -559,10 +534,8 @@ TEST(Mma, mbar_engine_events_alternate_tma_first) {
     require(tx.phase && tx.tx_bytes == 0, "a TMA completion was lost");
 }
 
-// Back-to-back commands on one accumulator wait for each other's results
-// when one command's sweep is shorter than a result's way to tmem
-// (recurrence bubbles, counted): m16n4k8 on the dense layout is four steps of
-// two rounds, eight cycles, against 15 from a step's start to its tmem write.
+// Back-to-back commands on one accumulator, of a shape whose sweep is shorter than a result's
+// way to tmem: the later command waits for the earlier one's results, and the waits are counted.
 TEST(MmaSlow, mma_dense_profile_recurrence_bubbles) {
     auto profile = canonical_profile();
     profile.mma_shapes = {{16, 4, 8}};
@@ -578,11 +551,9 @@ TEST(MmaSlow, mma_dense_profile_recurrence_bubbles) {
         "back-to-back commands on one accumulator did not expose their recurrence bubbles");
 }
 
-// The dense layout on one shmem bank makes every port-B round one word: a
-// step that reloads A (n block 0) is 16 rounds (eight A words, eight B
-// words), every other step 8. Steps go back to back, one round a cycle; a
-// step enters the core when its last round reaches the port output, D + Lb
-// after its grant; its result lands in tmem result latency + Dt later.
+// Steps of many port-B rounds (the dense layout on one shmem bank, a word a round): the
+// steps go back to back at one round a cycle, and a step's result lands in tmem a fixed
+// distance after its last round.
 TEST(Mma, mma_multi_round_fetch_timing) {
     const auto profile = dense_one_bank_profile(12);
     auto machine = mma_machine(profile, compile(mma_kernel({.shape = "m32n64k8", .tail = acc_ld_r10}), profile), 1,
@@ -591,7 +562,6 @@ TEST(Mma, mma_multi_round_fetch_timing) {
     std::vector<uint64_t> inputs;
     for (const auto& event : events_named(*machine, "MMA input step")) inputs.push_back(event.start_cycle);
     const auto writes = events_named(*machine, "MMA tmem write");
-    // 8 m blocks x 16 n blocks x 2 k blocks.
     const auto rounds = [](std::size_t step) -> uint64_t { return step % 16 == 0 ? 16 : 8; };
     require(inputs.size() == 256 && !writes.empty(), "one dense m32n64k8 command on a 4x4x4 core is 256 core steps");
     for (std::size_t i = 1; i < inputs.size(); ++i) {
@@ -617,9 +587,7 @@ uint32_t pc_of(const nanosm::AssemblyProgram& program, nanosm::Opcode opcode) {
     return static_cast<uint32_t>(8 * (found - program.instructions.begin()));
 }
 
-// The cycle of a run's last matmul operand read: its last step's last
-// round's RAM sample, the step's start + its rounds - 1 + shmem.port_a_depth
-// (mma_multi_round_fetch_timing holds the rounds to that).
+// The cycle of a run's last matmul operand read: the RAM sample of its last step's last round.
 uint64_t last_operand_read(const nanosm::Machine& machine, const nanosm::DeviceProfile& profile) {
     const auto inputs = events_named(machine, "MMA input step");
     require(!inputs.empty(), "no matmul step ran");
@@ -630,9 +598,8 @@ uint64_t last_operand_read(const nanosm::Machine& machine, const nanosm::DeviceP
 
 } // namespace
 
-// An mma.async sets no depbar, so qtx's wait after it waits for nothing: the
-// nop issues right behind the matmul, long before the command's last operand
-// read. The commit's barrier is what says the operands are read.
+// qtx's wait after an mma.async waits for nothing of the matmul's: it issues right behind it,
+// before the command's last operand read.
 TEST(Mma, wait_does_not_hold_for_a_matmul) {
     const auto& profile = canonical_profile();
     const std::string source = "umov ur0, 0\numov ur1, 1024\numov ur2, 0\numov ur4, 8192\nmbar.init [ur4], 1\n"
@@ -658,9 +625,8 @@ TEST(Mma, wait_does_not_hold_for_a_matmul) {
             require(result_at(*machine, 0, 64, row, col) == 8.0f, "eight products of ones did not make 8");
 }
 
-// A warp may halt with its matmuls still queued: the halt waits for nothing
-// of theirs, and the run ends only once the tensor core has drained (its
-// last result in tmem), with the right results.
+// A warp may halt with its matmuls still queued: the halt waits for nothing of theirs, and the
+// run ends only once the tensor core's last result is in tmem, with the right results.
 TEST(Mma, halt_with_a_matmul_queued) {
     const auto& profile = canonical_profile();
     const std::string source = "umov ur0, 0\numov ur1, 1024\numov ur2, 0\n"
@@ -684,9 +650,8 @@ TEST(Mma, halt_with_a_matmul_queued) {
             require(result_at(*machine, 0, 64, row, col) == 16.0f, "two commands of eight ones did not make 16");
 }
 
-// A matmul holds none of the warp's six counters: with one queued, seven
-// global loads in flight get five counters (the sixth is their late reads'),
-// so the first five issue without a wait.
+// A matmul holds none of the warp's depbars: with one queued, global loads in flight take
+// every counter but their late reads' without a wait, and only the next load waits.
 TEST(Mma, a_matmul_leaves_the_counters_to_loads) {
     const auto& profile = canonical_profile();
     std::string source = "umov ur0, 0\numov ur1, 1024\numov ur2, 0\numov ur4, 8192\nmbar.init [ur4], 1\n"
@@ -712,18 +677,14 @@ TEST(Mma, a_matmul_leaves_the_counters_to_loads) {
     auto machine = gmem_debug_machine(profile, compile(source, profile));
     machine->run(20000);
     for (uint32_t lane = 0; lane < 16; ++lane) {
-        // Global word w holds 5 w + 2; lane l loads words 16 j + l, j = 0..6.
+        // Global word w holds 5 w + 2, and lane l loads word 16 j + l in its load j.
         require_eq(machine->read_gmem_u32(1024 + 4 * lane), 1694 + 35 * lane, "lane " + std::to_string(lane) + "'s sum");
     }
 }
 
-// One command, step by step (hold A / stream B): for each A block (m0 = 4i),
-// every B block (n0 = 4j) in order; the step with j = 0 reads its A block and
-// its B block (2 bank rounds), the other 15 one B block (1 round) with the
-// held A block. Step s + 1 starts rounds(s) cycles after step s; a step whose
-// last round is granted at g writes tile C + 64 m0 + n0 at tmem at
-// g + D + Lb + result latency + Dt. m64 on a 64-row A object, and m32 on its
-// bottom half (base 512).
+// One command step by step: the order of its A and B blocks, the rounds each step reads, each
+// step's start, and the cycle and the tile of its tmem write. A full-height shape on an A
+// object, and a half-height one on its bottom half.
 TEST(Mma, hold_a_stream_b_walker) {
     const auto& profile = canonical_profile();
     struct Row {
@@ -753,7 +714,7 @@ TEST(Mma, hold_a_stream_b_walker) {
                 require_eq(inputs[s + 1].start_cycle, inputs[s].start_cycle + rounds,
                     step + ": the next step's start (the cycle after this step's last round)");
             }
-            const uint32_t tile = row.acc + 64 * (4 * (s / 16)) + 4 * (s % 16); // C + m0 * 64 + n0, n fastest
+            const uint32_t tile = row.acc + 64 * (4 * (s / 16)) + 4 * (s % 16); // n runs fastest
             require_eq(static_cast<uint32_t>(writes[s].value), tile, step + ": the tile written");
             require_eq(writes[s].start_cycle, inputs[s].start_cycle + (rounds - 1) + d + lb +
                     profile.mma_result_latency_cycles + profile.tmem_port_depth,
@@ -769,10 +730,8 @@ TEST(Mma, hold_a_stream_b_walker) {
     }
 }
 
-// Back-to-back commands into one accumulator: the next command's first step
-// is granted the cycle after the previous command's last round, so N commands
-// keep port B busy 272 N cycles from the first input step (16/17 of a step a
-// cycle), with no recurrence stall.
+// Back-to-back commands into one accumulator keep port B busy one round a cycle from the first
+// step to the last, with no recurrence stall.
 TEST(Mma, back_to_back_throughput) {
     constexpr uint32_t commands = 8;
     auto machine = mma_machine(canonical_profile(), compile(mma_kernel({.commands = commands, .tail = acc_ld_r10})), 1,
@@ -792,13 +751,9 @@ TEST(Mma, back_to_back_throughput) {
     require_eq(machine->trace().summary().mma_recurrence_stalls, 0, "back-to-back commands' recurrence stalls");
 }
 
-// Tmem is 16 fine banks, each with two read and two write services a cycle:
-// the MMA's accumulator read and write, the acc.ld engine's read, the acc.st
-// engine's write. Nobody arbitrates for them. Warp 0 runs `commands` MMA
-// commands into S; warp 1 meanwhile streams acc.st.v8 / acc.ld.v8 round trips
-// through O (another region): every MMA step keeps the walker's timing
-// (hold_a_stream_b_walker) and the commands keep port B busy one round a
-// cycle, while beats of both transfer kinds run inside the MMA's span.
+// One warp runs matmuls while another streams acc.st.v8 / acc.ld.v8 round trips through
+// another tmem region: every matmul step keeps the walker's timing, and beats of both
+// transfer kinds run inside the matmuls' span.
 TEST(Mma, mma_beside_transfers) {
     const auto& profile = canonical_profile();
     constexpr uint32_t commands = 4;
@@ -827,7 +782,7 @@ TEST(Mma, mma_beside_transfers) {
         halt
     MMA_WARP:
     )" + mma_kernel({.commands = commands, .tail = acc_ld_r10});
-    auto machine = mma_machine(profile, compile(body, profile), 2, tiles(filled(0x3c00), filled(0x4000))); // 1 x 2
+    auto machine = mma_machine(profile, compile(body, profile), 2, tiles(filled(0x3c00), filled(0x4000)));
     machine->run(100000);
     const auto inputs = events_named(*machine, "MMA input step");
     const auto writes = events_named(*machine, "MMA tmem write");
@@ -862,13 +817,9 @@ TEST(Mma, mma_beside_transfers) {
     }
 }
 
-// One acc.ld engine and one acc.st engine for the machine. Two warps each
-// store eight columns of their own rows and load them back: at most one
-// acc.ld beat (a tmem sample) and one acc.st beat (a tmem write) a cycle; the
-// second warp's transfer of a kind waits at admission ("acc transfer engine
-// busy"); an acc.ld and an acc.st do run in the same cycles. Two acc.ld.v8 at
-// once: one waits until the other's last beat has launched, so their beats do
-// not interleave.
+// One acc.ld engine and one acc.st engine for the machine: two warps' transfers of a kind
+// take turns, a beat a cycle, while an acc.ld and an acc.st run in the same cycles. The beats
+// of two acc.ld.v8 at once do not interleave.
 TEST(Mma, one_engine_of_each_kind) {
     const auto& profile = canonical_profile();
     auto machine = mma_machine(profile, compile(R"(
@@ -928,12 +879,9 @@ TEST(Mma, one_engine_of_each_kind) {
     require(engine_waited(*loads), "the second acc.ld did not wait for the acc.ld engine");
 }
 
-// The tmem depths at (Dt, Lt) = (1, 1), (2, 2), (3, 1), from the debug trace
-// (hand assembly, one warp): an acc.st beat whose RF read is granted at g
-// reaches the tmem RAM ("acc.st beat") at g + Lr + Dt; an acc.ld launched at
-// L = its dispatch + 1 samples tmem ("acc.ld beat") at L + Dt and is at the RF
-// port ("RF write") at L + Dt + Lt; an MMA step writes tmem ("MMA tmem
-// write") (rounds - 1) + D + Lb + result latency + Dt after its start.
+// The tmem port depth and read latency at several settings, from the debug trace: the cycle
+// an acc.st beat reaches the tmem RAM, the cycles an acc.ld samples tmem and reaches the RF
+// port, and the cycle of a matmul step's tmem write.
 TEST(Mma, tmem_depths) {
     for (const auto& [dt, lt] : std::vector<std::pair<uint32_t, uint32_t>>{{1, 1}, {2, 2}, {3, 1}}) {
         auto profile = canonical_profile();
@@ -981,14 +929,9 @@ TEST(Mma, tmem_depths) {
     }
 }
 
-// Same word, same cycle (READ_FIRST, as shmem): an acc.st issued at I and an
-// acc.ld of the same column `gap` cycles later (hand assembly, no wait: a
-// race). The store's beat reaches the tmem RAM at I + t + 1 + Lr + Dt; the
-// load samples at I + gap + t + 1 + Dt, the same cycle when gap = Lr (2), and
-// then sees the OLD word (the write lands at that cycle's edge, after every
-// read of the cycle); at gap 3 it sees the new one. The sanitizer PANICs at
-// the load's dispatch, before the sample, so the timing is checked only with
-// the sanitizer compiled out.
+// An acc.st and an acc.ld of one word with no wait between them (hand assembly): a sample in
+// the cycle the write lands sees the old word, and one a cycle later the new. Under the
+// sanitizer the pair is a tmem race, so the cycles are checked only with it compiled out.
 TEST(Mma, read_first_same_word) {
     const auto& profile = canonical_profile();
     require(profile.rf_read_latency_cycles == 2, "the derivation needs Lr = 2");
@@ -1013,7 +956,7 @@ TEST(Mma, read_first_same_word) {
         require(!st_beats.empty() && !ld_beats.empty() &&
                 ld_beats.back().start_cycle == st_beats.back().start_cycle + gap - 2,
             "the load's sample is not " + std::to_string(gap - 2) + " cycles after the store's write");
-        const uint32_t expected_lane0 = gap == 2 ? 0u : 7u; // the old (zero) tmem word, or the stored lane + 7
+        const uint32_t expected_lane0 = gap == 2 ? 0u : 7u; // the old tmem word, or the stored one
         require(machine->read_reg(0, 0, 10) == expected_lane0,
             gap == 2 ? "a same-cycle sample saw the landing write (READ_FIRST)"
                      : "a sample one cycle after the write did not see it");
@@ -1021,11 +964,9 @@ TEST(Mma, read_first_same_word) {
     }
 }
 
-// The mma.async block. Shape i of the profile's list is opcode 0x70 + 2i
-// (accumulate) and 0x70 + 2i + 1 (init); names follow the profile, and
-// without one an opcode is named by its place in the block. A lossless
-// encoding; the text qtxc and the hand assembler parse; shape names parsed
-// strictly; the shape-less spellings are not instructions.
+// The mma.async opcode block: each profile shape's two opcodes and their names, with a profile
+// and without one. The encoding and its text, the row spacings, shape names parsed strictly,
+// and no shape-less spelling.
 TEST(Mma, mma_opcodes) {
     const auto& profile = canonical_profile();
     struct Expected {
@@ -1063,8 +1004,7 @@ TEST(Mma, mma_opcodes) {
                     std::string(e.name) + " [ur3], [ur7], [ur11]",
             std::string(e.name) + ": encode / decode / text: " +
                 nanosm::format_instruction(decoded, false, &profile.mma_shapes));
-        // The row spacings (16-byte units in the 14 spare bits): printed when
-        // not the default 16, and the largest one fits.
+        // The row spacings are printed when not the default, and the largest one fits.
         inst.imm = nanosm::mma_spacing_immediate(128, nanosm::mma_max_spacing);
         const auto spaced = nanosm::decode(nanosm::encode(inst));
         require(nanosm::mma_row_spacing(spaced, true) == 128 &&
@@ -1074,10 +1014,7 @@ TEST(Mma, mma_opcodes) {
             std::string(e.name) + ": row spacings did not survive encode / decode / text: " +
                 nanosm::format_instruction(spaced, false, &profile.mma_shapes));
     }
-    // The assembly operand: [urA] is spacing 16; [urA, spacing] names it. A
-    // spacing that is not a multiple of 16 or past the field is refused at
-    // assembly; one the layout does not take (or shorter than the row a
-    // shape reads) at assembly and kernel load (check_mma_shape).
+    // The assembly operand's spacing: the default, a named one, and the ones refused.
     const auto parsed = qtx_program("mma.async.m64n64k8 [ur8], [ur0, 128], [ur1]\nhalt\n", profile);
     require(nanosm::mma_row_spacing(parsed.instructions.at(0), true) == 128 &&
             nanosm::mma_row_spacing(parsed.instructions.at(0), false) == 16,
@@ -1124,18 +1061,9 @@ TEST(Mma, mma_opcodes) {
     }
 }
 
-// The profile lists its MMA shapes by name (any shape that follows the
-// rules, each once): m, n, k powers of two and whole multiples of the core; an
-// accumulator of at least `lanes` rows that fits in tmem; k > core_k only
-// with enough blocks per K block to hide the accumulator latency; at most
-// eight shapes (the opcode block). The list is fingerprinted, so its ORDER
-// (which assigns the opcodes) is too. The core and tmem geometry: tmem gives
-// each of its 16 fine banks one word per port a cycle, so an acc.ld / acc.st
-// beat of more than 16 lanes or a core result block with two rows in one fine
-// bank is refused; the result latency must be more than the accumulator read.
-// A kernel using a shape or an opcode the profile does not define is refused
-// by qtxc, by the hand assembler and at kernel load; the result operand is a
-// tmem pointer alone, [urC].
+// The profile's list of MMA shapes: the rules a shape, the core and the tmem geometry must
+// follow, and the list and its order in the fingerprint. A shape or an opcode the profile
+// does not define is refused by qtxc, by the hand assembler and at kernel load.
 TEST(Mma, profile_shapes_and_refusals) {
     const auto& profile = canonical_profile();
     require(profile.mma_shapes == std::vector<nanosm::MmaShape>{{64, 64, 8}, {32, 64, 8}},
@@ -1143,8 +1071,6 @@ TEST(Mma, profile_shapes_and_refusals) {
     std::ifstream input("profiles/nanosm-v0.json");
     nlohmann::json document;
     input >> document;
-    // The latency rule at canonical timing: D 2 + Lb 2 + result latency 8 +
-    // tmem port depth 2 = 14 steps between visits of one accumulator block.
     require(nanosm::mma_min_blocks_per_k(profile) == 14, "the canonical latency bound is 2 + 2 + 8 + 2");
 
     struct ListRow {
@@ -1177,8 +1103,7 @@ TEST(Mma, profile_shapes_and_refusals) {
         rule("m8n64k8", "an accumulator needs at least 16", "an accumulator smaller than a lane each"),
         rule("m128n128k8", "does not fit in tmem", "an accumulator larger than tmem"),
         rule("m16n8k16", "revisited every 8 steps", "a k > core_k shape revisiting its blocks too soon"),
-        // With every dimension a power of two, the blocks per K block come in
-        // powers of two too: 8 is short of 14, 16 is enough.
+        // A count of blocks per K block between two powers of two cannot be listed.
         rule("m16n12k16", "m, n and k must be powers of two (n is 12)", "a k > core_k shape with n = 12"),
         {nine, {"lists 9 shapes", "holds 8"}, "nine shapes"},
     };
@@ -1195,7 +1120,7 @@ TEST(Mma, profile_shapes_and_refusals) {
     }
     auto wider = document;
     wider["mma"]["shapes"] = nlohmann::json::array({"m64n64k8", "m16n16k16", "m16n64k32", "m128n64k8"});
-    const auto accepted = nanosm::parse_device_profile(wider.dump()); // 16 blocks per K block >= 14
+    const auto accepted = nanosm::parse_device_profile(wider.dump());
     require(accepted.mma_shapes.size() == 4 && accepted.mma_shapes[1] == nanosm::MmaShape{16, 16, 16},
         "legal shapes (k > core_k with 16 and 64 blocks per K block, a 128-row shape) were refused");
     auto only_m64 = document;
@@ -1242,8 +1167,7 @@ TEST(Mma, profile_shapes_and_refusals) {
             {"mma result_latency_cycles 4", "tmem port_depth + read_latency_cycles = 4", "at least 5"}},
     };
     for (const auto& row : refused) mentions(error_of<nanosm::ProfileError>(row.validate, row.what), row.needles, row.what);
-    // The controls: the dense 4x4x8 core, one column of eight rows (eight
-    // fine banks), the shortest result latency past the accumulator read.
+    // The controls: profiles just inside the refused ones validate.
     nanosm::validate_device_profile(dense);
     nanosm::validate_device_profile(changed([](auto& p) {
         p.mma_layout = nanosm::TileLayout::dense;
@@ -1257,8 +1181,7 @@ TEST(Mma, profile_shapes_and_refusals) {
     expect_error<nanosm::SimError>([&] { (void)qtx_program(m32, restricted); },
         {"line 4", "mma.async.init.m32n64k8: shape m32n64k8 is not one of this device profile's mma shapes"},
         "qtxc: a shape the profile does not list");
-    // The hand assembler: an m64 kernel assembled for the restricted profile,
-    // its mnemonic changed to m32 in the text.
+    // The hand assembler: a kernel's text with its mnemonic changed to the unlisted shape's.
     auto text = nanosm::emit_asm(qtx_program(
         "umov ur0, 0\numov ur1, 2048\nmma.async.init.m64n64k8 [ur8], [ur0], [ur1]\nhalt\n", restricted));
     text.replace(text.find("mma.async.init.m64n64k8"), 23, "mma.async.init.m32n64k8");
@@ -1270,8 +1193,7 @@ TEST(Mma, profile_shapes_and_refusals) {
     expect_error<nanosm::SimError>([&] { nanosm::Machine machine(restricted, relabelled, launch_warps(1)); },
         {"kernel pc 24", "mma.async.init.slot1: this device profile defines no mma shape for it (its list has 1 shapes)"},
         "kernel load: an opcode past the profile's shape list");
-    // The shape list's order assigns the opcodes and is fingerprinted: a
-    // kernel built for one order does not load on a profile with another.
+    // A kernel built for one order of the shape list does not load on a profile with another.
     auto reordered = document;
     reordered["mma"]["shapes"] = nlohmann::json::array({"m32n64k8", "m64n64k8"});
     const auto swapped = nanosm::parse_device_profile(reordered.dump());
@@ -1279,8 +1201,7 @@ TEST(Mma, profile_shapes_and_refusals) {
         "the shape list's order is not fingerprinted");
     expect_error<nanosm::SimError>([&] { nanosm::Machine machine(swapped, compile(m32, profile), launch_warps(1)); },
         {"does not match simulator"}, "a kernel built for one shape order, loaded on another");
-    // The result operand is a pointer alone (its rows are the shape's n
-    // words): a row length, a vector register or a name is refused.
+    // The result operand is a pointer alone: a row length, a vector register or a name is refused.
     for (const auto& [result, needle] : {std::pair{"[ur2, 64]", "without a row length"},
              std::pair{"[r2]", "%r2 is used here as a uniform register"},
              std::pair{"T", "a uniform register holding its tmem pointer"}}) {
@@ -1290,10 +1211,8 @@ TEST(Mma, profile_shapes_and_refusals) {
     }
 }
 
-// One object as both operands (mma.async C, A, A): B(k, n) is the object's
-// row n, so the result is A x A^T. Where a step's B rows are its A rows, the
-// two blocks are the same sixteen words: one bank round fills both from the
-// operand latch's A and B positions.
+// One object as both operands gives A x A^T, and a step whose A and B blocks are the same
+// words reads them in one round.
 TEST(Mma, one_object_as_both_operands) {
     const auto& profile = canonical_profile();
     auto machine = mma_machine(profile,
@@ -1312,12 +1231,9 @@ TEST(Mma, one_object_as_both_operands) {
     }
 }
 
-// The same 64-row A object as one m64 command (F) and as two m32 commands on
-// its halves (T at base 0, L at 512): the halves equal the m64 result bit for
-// bit and the reference, and the two m32 commands back to back keep port B
-// busy exactly 2 x 136 = 272 cycles from their first input step. With an m64
-// command adding into F between them (a mixed queue), F holds twice the
-// product and the halves once: 768 steps, 816 rounds.
+// One A object as a full-height command and as two half-height commands on its halves: the
+// halves equal the full result bit for bit, and the two run back to back. With a full-height
+// command queued between them each accumulator still holds its own sum.
 TEST(Mma, two_m32_halves_equal_one_m64) {
     const auto& profile = canonical_profile();
     struct Row {
@@ -1358,8 +1274,7 @@ TEST(Mma, two_m32_halves_equal_one_m64) {
                 summary.mma_a_block_reads == row.a_reads,
             what + "steps, rounds or A reloads");
         if (row.f_factor != 1) continue;
-        // The two m32 commands (steps 256..511) run back to back: the last
-        // step reads one round, so port B is busy through its start.
+        // The last step reads one round, so port B is busy through its start.
         const auto inputs = events_named(*machine, "MMA input step");
         require_eq(inputs.back().start_cycle - inputs.at(256).start_cycle + 1, 272,
             what + "cycles the two m32 commands kept port B busy");
@@ -1367,16 +1282,9 @@ TEST(Mma, two_m32_halves_equal_one_m64) {
     }
 }
 
-// Legal shapes beyond the canonical two run correctly against the reference:
-// a k > core_k shape over four K blocks, a short 16-row shape and a 128-row
-// shape that fills tmem. Steps and port-B rounds follow the walk: per K
-// block every (m, n) block, A read once per m block (two rounds), and no step
-// of one command waits on its own accumulator. On a 4x4x4 core m16n16k4 is
-// legal but reads only 4 of the 8 fp16 in each 16-byte operand row: a
-// warning, not an error; admission counts the bytes the walk reads (rows
-// 12..15 keep their four fp16 in the second half of their row, word XOR 3,
-// so A's last byte read is 256 bytes past its base): A at 65536 - 128 is
-// refused at admission, at 65536 - 256 it runs.
+// Shapes beyond the canonical two against the reference, with the steps and rounds their walk
+// gives. A shape that reads only part of each 16-byte operand piece is a profile warning, and
+// admission counts the bytes its walk reads.
 TEST(Mma, more_shapes_run) {
     const auto profile = shape_profile({{64, 64, 8}, {16, 64, 32}, {16, 64, 8}, {128, 64, 8}});
     for (const nanosm::MmaShape shape : {nanosm::MmaShape{16, 64, 32}, nanosm::MmaShape{16, 64, 8},
@@ -1409,18 +1317,12 @@ TEST(Mma, more_shapes_run) {
     };
     expect_error<nanosm::SimError>([&] { run_partial(65536 - 128); },
         {"MMA operand alignment or footprint is outside shmem"}, "an A operand whose last byte read is past shmem");
-    run_partial(65536 - 256); // the whole 256-byte object fits: admitted and run
+    run_partial(65536 - 256); // the whole object fits: admitted and run
 }
 
-// The latency bound at equality. With result latency 10 the bound is
-// D 2 + Lb 2 + 10 + Dt 2 = 16, and m16n16k16 revisits each block every
-// (16 / 4) x (16 / 4) = 16 steps: accepted, and it never stalls. The step
-// that revisits a block starts its operand rounds no earlier than the cycle
-// the block's previous result lands. The 16 steps between the visits take
-// 16 + 4 rounds (each m block's A reload is one more), so a visit that is
-// itself a reload (2 rounds) leaves 4 - 1 = 3 cycles and any other leaves 4:
-// the validated bound counts one round a step and is short of exact by the
-// reloads. With result latency 11 the bound is 17 and the shape is refused.
+// The latency bound at equality: a shape that revisits its accumulator blocks exactly as often
+// as the bound allows is accepted and never stalls, with the slack the A reloads leave. With
+// one more cycle of result latency it is refused.
 TEST(Mma, latency_bound) {
     const nanosm::MmaShape shape{16, 16, 16};
     const auto profile = shape_profile({{64, 64, 8}, shape}, 10);
@@ -1445,15 +1347,9 @@ TEST(Mma, latency_bound) {
         {"m16n16k16", "revisited every 16 steps", "needs at least 17"}, "the bound one past equality");
 }
 
-// The layout (src/layout.hpp tmem_physical_word) against an independent
-// statement of the rule as bit fields: with S = 2^s words per row, logical
-// word L = [band | row in band (2) | column / 4 (s - 2) | column % 4 (2)] is
-// stored at [band | column / 4 | row in band | column % 4 XOR band % 4]. Then
-// the properties the fine banks need, for every S: each band of four rows is
-// a permutation of itself; every 4x4 macro tile, and every 16 consecutive
-// rows of one column wherever they start, hit 16 different fine banks (word
-// % 16). And a region at a multiple of 16 rows is the macro-tile layout
-// relative to its base.
+// The tmem layout against an independent statement of its rule as bit fields, and the
+// properties the fine banks need of it for every row length. The valid row lengths and the
+// pointer rule.
 TEST(Mma, tmem_layout_matches_the_rule) {
     for (uint32_t s = 2; s <= 10; ++s) {
         const uint32_t S = 1u << s;
@@ -1490,8 +1386,7 @@ TEST(Mma, tmem_layout_matches_the_rule) {
             }
         }
     }
-    // A region of `cols`-word rows at `base`: 4x4 macro tiles row-major from
-    // the base, inside one the word at 4 x (row % 4) + (col % 4 XOR row / 4 % 4).
+    // A region of `cols`-word rows at `base` as macro tiles, row-major from the base.
     const auto macro_tile_rule = [](uint32_t base, uint32_t cols, uint32_t row, uint32_t col) {
         return base + ((row / 4) * (cols / 4) + col / 4) * 16 + 4 * (row % 4) + ((col % 4) ^ ((row / 4) % 4));
     };
@@ -1511,12 +1406,9 @@ TEST(Mma, tmem_layout_matches_the_rule) {
         "the pointer rule: row a multiple of 4, the columns inside the row");
 }
 
-// acc.st / acc.ld through pointers at a non-zero row and column, and the
-// address keys the layout: acc.st.v8 at row 20, column 24 of a region of
-// 64-word rows (pointer 1304) puts word (lane, j) where the rule says; an
-// acc.ld.v8 at row 16, column 24 (1048) reads it back four lanes down (rows
-// 16..19 were never written), and an acc.ld at row 32, column 31 (2079)
-// sees the last four rows' column 7.
+// acc.st / acc.ld through pointers at a non-zero row and column: an acc.st.v8 puts its words
+// where the layout rule says, and transfers through other pointers into the same region read
+// them back at their own rows and columns.
 TEST(Mma, acc_pointer_at_a_row_and_column) {
     const auto& profile = canonical_profile();
     std::string source = "sread r0, LANE_ID\naddi r0, r0, 1\n";
@@ -1543,14 +1435,9 @@ TEST(Mma, acc_pointer_at_a_row_and_column) {
         "the acc.ld at row 32, column 31");
 }
 
-// An mma.async reads three uniform registers: urA and urB in its issue round
-// (issue + 1), urC in a second round at issue + 2 (src/timing.hpp
-// uniform_read_rounds). At the canonical depths it still reaches the MMA at
-// issue + 3 (issue_to_dispatch). A uniform reader right behind it is refused
-// once ("uniform read ports held") and issues at issue + 2; so is a second
-// matmul. A vector instruction is not refused, nor is a uniform write that
-// reads nothing -- even one that rewrites urC at issue + 1: it lands at
-// issue + 5, after the second round read the old pointer.
+// An mma.async reads its three uniform registers over two rounds: a uniform reader right
+// behind a matmul is refused once, a vector instruction and a uniform write that reads nothing
+// are not, and a rewrite of the result pointer right behind it lands after the matmul read it.
 TEST(Mma, mma_three_uniform_reads) {
     const auto& profile = canonical_profile();
     nanosm::Instruction mma;
@@ -1577,7 +1464,7 @@ TEST(Mma, mma_three_uniform_reads) {
         return std::make_unique<nanosm::Machine>(profile, compile(setup + body + tail, profile), std::move(launch),
             nanosm::TraceOptions{.timeline = true});
     };
-    // pcs: the setup is 7 instructions, so the matmul is pc 56.
+    // The setup is seven instructions, so the matmul is pc 56.
     auto refused = machine_for(R"(
         mma.async.init.m64n64k8 [ur2], [ur0], [ur1]
         uaddi ur5, ur3, 1
@@ -1593,8 +1480,7 @@ TEST(Mma, mma_three_uniform_reads) {
             accepts.push_back(event.start_cycle);
     }
     require(accepts == std::vector<uint64_t>{first + 3, first + 6}, "the matmuls did not reach the MMA at issue + 3");
-    // Refused for the ports: the reader at T + 1 and the commit at T + 4 (the
-    // second matmul's later round); the commit then waits for MMA queue room.
+    // Refused for the ports: the reader, and the commit behind the second matmul's later round.
     require(refused->trace().summary().urf_read_ports_held == 2 && refused->read_ureg(0, 5) == 6,
         "two refused warp-cycles, and the reader's result");
     require(result_at(*refused, 0, 64, 5, 7) == product_reference(5, 7), "the matmuls' result");
@@ -1616,9 +1502,8 @@ TEST(Mma, mma_three_uniform_reads) {
     }
 }
 
-// Where a pointer may point (src/layout.hpp). The machine addresses any
-// pointer by the layout rule; a region with a word outside tmem is its PANIC
-// (both builds), as an operand outside shmem is.
+// A transfer or a matmul result whose region has a word outside tmem is the machine's PANIC,
+// with the sanitizer or without.
 TEST(Mma, tmem_region_outside_tmem_panics) {
     const auto& profile = canonical_profile();
     nanosm::Machine load(profile, compile("umov ur8, 7232\nacc.ld r1, [ur8, 64]\nhalt\n", profile), launch_warps(1));

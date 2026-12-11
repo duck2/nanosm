@@ -1,24 +1,16 @@
-// Shared memory: bank rounds and lds.uni, the encodings of shmem's own
-// opcodes, port A's services and the RMW engine against SIMT accesses,
-// fence.sh, and the sanitizer's shmem checks (missing fence, races, live mbars).
+// Shared memory: bank rounds and lds.uni, the encodings of its own opcodes, port A's services
+// and the read-modify-write engine against the warps' accesses, fence.sh, the two sides, and
+// the sanitizer's checks (a missing fence, races, live barriers).
 #include "test_support.hpp"
 
 namespace {
 
 using namespace nanosm_test;
 
-// ---------------------------------------------------------------------------
-// Uniformity is declared, never detected.
-// - lds / sts: rounds = the most lanes on any one bank, bank = (address / 4)
-//   % 16. Two lanes on one word are two lanes on one bank. Each bank serves
-//   its lanes in ascending lane order, one per round.
-// - lds.uni: one access at the address in a uniform register (uniform by
-//   construction), the word fanned out to every lane, one RF write.
-// ---------------------------------------------------------------------------
+// ---- Bank rounds and lds.uni ----
 
-// Below table_base, the shmem word at byte address a holds table_word(a). The
-// table holds one address per lane (lane l at table_base + 4l: one lane per
-// bank, so loading it is one round).
+// The image of table_launch: below table_base every word holds table_word of its address, and
+// from table_base on there is a table of one address per lane.
 constexpr uint32_t table_base = 4096;
 
 uint32_t table_word(uint32_t address) {
@@ -76,21 +68,16 @@ std::vector<RegisterWrite> watch_register(nanosm::Machine& machine, uint32_t reg
     return writes;
 }
 
-// The warp-role prologue, in qtx and hand assembly alike: every warp but warp
-// 0 branches to `label` (usread reads the warp id, ur2r copies it to r29 for
-// the setp; ur15, r29 and `predicate` are the prologue's).
+// The prologue that splits the warps by role, in qtx and hand assembly alike: every warp but
+// warp 0 branches to `label`. ur15, r29 and `predicate` are the prologue's.
 std::string by_warp(const std::string& label, const std::string& predicate = "p6") {
     return "usread ur15, WARP_ID\nur2r r29, ur15\nsetp.ne.u32 " + predicate + ", r29, 0\n@" + predicate +
         " bra.uni " + label + "\n";
 }
 
-// Holding A-read for a while takes a second warp: warp 1 runs one
-// sixteen-round sts (all lanes on one bank: words 6144 + 64 * lane), warp 0
-// runs `body` (hand assembly; r20, r21 are warp 1's). hold_a_read places the
-// host's event while that store is under way: the RMW starts the next cycle
-// (the store started last, so the alternation gives the RMW the next start)
-// and waits for its read until the cycle after the store's last round,
-// starting nothing new on A-read meanwhile.
+// Warp 1 runs one long sts with every lane on one bank, and warp 0 runs `body` (hand assembly:
+// r20 and r21 are warp 1's). A host event placed during that store (hold_a_read) starts a
+// barrier update that waits for its read, and nothing new starts on A-read meanwhile.
 std::string with_blocker(const std::string& body) {
     return by_warp("blocker") + body + R"(
     blocker: sread r20, LANE_ID
@@ -101,23 +88,22 @@ std::string with_blocker(const std::string& body) {
     )";
 }
 
-// Runs until warp 1's blocking store has its first round granted (at b), then
-// places the host's event: held from b + 1, it starts an RMW there. Returns b.
+// Runs until warp 1's blocking store has its first round granted, then places the host's event.
+// Returns that round's cycle.
 uint64_t hold_a_read(nanosm::Machine& machine) {
     while (grants_of(machine, "A-write").empty()) tick_capped(machine);
     host_rmw_event(machine);
     return machine.cycle() - 1;
 }
 
-// The two fp16 2.0 halves of every lane's word at shmem 4 * lane: on the
-// one-bank profile, one sts of sixteen rounds (lane w writes word w in round w).
+// Stores two fp16 halves of 2.0 into every lane's own word. On the one-bank profile that is a
+// round per lane.
 const std::string two_halves_sts = "sread r20, LANE_ID\nshli r20, r20, 2\n"
                                    "mov r21, 16384\nshli r22, r21, 16\nor r21, r21, r22\nsts [r20], r21\n";
 
-// An m32n64k8 matmul on dense_one_bank_profile: A (1.0) at 0, B (1.0) at 1024,
-// its commit into the mbar at 896; `before` runs between the operand umovs and
-// the mma.async.init, and acc.ld brings row 0 of the result into r10. Under a
-// debug trace; `mbars` are written into the image as well.
+// One matmul on dense_one_bank_profile over operands of 1.0, committed into an mbar and waited
+// for, under a debug trace. `before` runs between the operand umovs and the mma.async.init,
+// acc.ld brings row 0 of the result into r10, and `mbars` go into the image as well.
 std::unique_ptr<nanosm::Machine> dense_mma_machine(const nanosm::DeviceProfile& dense, const std::string& before,
     const std::vector<std::pair<uint32_t, nanosm::MbarState>>& mbars = {}) {
     auto launch = launch_warps(1);
@@ -137,13 +123,9 @@ const std::string fence_wait = "fence.sh: own accesses not at the RAM";
 
 } // namespace
 
-// lds.uni: one port-A round, every lane gets the word, one full-width RF
-// write; the plain lds of the same word is sixteen rounds, still one RF
-// write. The write lands issue + issue_to_shmem_grant + rounds + D + Lb + Wd
-// after the load's issue (the first round is granted issue_to_shmem_grant
-// after the issue, the last round's words are back D + Lb after its grant,
-// the write-back entry is complete a cycle later, then the write port), so
-// a longer read latency moves it by exactly the difference.
+// lds.uni takes one round and a plain lds of the same word a round per lane, each with one
+// register-file write of every lane. The cycle that write lands after the load's issue, also
+// at a longer read latency.
 TEST(Shmem, lds_uni_one_round_one_write) {
     auto slow = canonical_profile();
     slow.shmem_read_latency_cycles = 7;
@@ -156,8 +138,7 @@ TEST(Shmem, lds_uni_one_round_one_write) {
         const uint32_t rounds = uniform ? 1 : 16;
         const std::string base = uniform ? "ur0" : "r0";
         const auto what = operation + " Lb=" + std::to_string(profile.shmem_read_latency_cycles);
-        // r1 differs in every lane before the load, so the load's one write
-        // changes all sixteen lanes in one cycle.
+        // r1 differs in every lane before the load, so the load's one write changes every lane.
         auto machine = table_machine("sread r1, LANE_ID\n" + std::string(uniform ? "umov" : "mov") + " " + base +
             ", 60\n" + operation + " r1, [" + base + " + 16]\nhalt\n", table_launch(), profile);
         const auto writes = watch_register(*machine, 1);
@@ -174,13 +155,13 @@ TEST(Shmem, lds_uni_one_round_one_write) {
     }
 }
 
-// Lanes spread over banks: rounds = the most lanes on one bank, counting
-// lanes, not words (k lanes on one word are k rounds).
+// Lanes spread over the banks: an access takes as many rounds as its fullest bank has lanes,
+// counting lanes and not words.
 TEST(Shmem, rounds_are_max_lanes_per_bank) {
     std::vector<uint32_t> stride4(16), stride8(16), stride64(16), two_per_word(16), one_word(16, 0);
-    // Lanes 0..3 on byte 0, lanes 4..7 on byte 64 (both bank 0); 8..15 alone.
+    // Lanes 0..3 on one word and lanes 4..7 on another of the same bank, 8..15 each alone.
     std::vector<uint32_t> two_words(16);
-    // Bank 1: lanes 0..2 on three words; bank 2: lanes 3..7 on one word; 8..15 alone.
+    // Lanes 0..2 on three words of one bank, lanes 3..7 on one word of another, 8..15 each alone.
     std::vector<uint32_t> mixed(16);
     for (uint32_t lane = 0; lane < 16; ++lane) {
         stride4[lane] = 4 * lane;
@@ -219,9 +200,8 @@ TEST(Shmem, rounds_are_max_lanes_per_bank) {
     }
 }
 
-// Each bank serves its lanes in ascending lane order. Lanes 0 and 1 share
-// bank 0, lane 0 at byte 64 and lane 1 at byte 0; every other lane is alone
-// on its bank. Round 0 writes lane 0's word and lanes 2..15; round 1 lane 1's.
+// A bank serves its lanes in ascending lane order: two lanes share a bank, the lower lane on
+// the higher word, and the lower lane's word is written a round before the other's.
 TEST(Shmem, sts_bank_serves_lanes_in_order) {
     std::vector<uint32_t> addresses(16);
     for (uint32_t lane = 0; lane < 16; ++lane) addresses[lane] = 4 * lane;
@@ -269,13 +249,9 @@ TEST(Shmem, lds_uni_alignment_and_bounds) {
     require(last_word->read_reg(0, 9, 1) == 0, "lds.uni of the last shmem word");
 }
 
-// The ISA side of shmem's own opcodes. Each encodes to its opcode in the top
-// byte, decodes and prints back: lds.uni 0x26 (RRI: src0 the base's uniform
-// register), fence.sh 0x27 (no payload), atom.{add,and,xor,exch}.uni
-// 0x39..0x3c (dst[8] base[8] operand[8], a signed 14-bit offset; an async RF
-// writer, latency 0). A memory operation needs a depbar (qtxc gives it one
-// that a consumer of its result waits on; the hand assembler requires one);
-// fence.sh may not set one, takes no operands, and qtxc never inserts it.
+// The instruction-set side of shared memory's own opcodes (lds.uni, fence.sh, the atomics): each
+// encodes, decodes and prints back, and goes through qtxc, the assembler and hex. What qtxc and
+// the hand assembler refuse, and that qtxc never inserts a fence.sh.
 TEST(Shmem, fence_encoding_qtxc_and_assembly) {
     const auto& profile = canonical_profile();
     using nanosm::Opcode;
@@ -391,10 +367,8 @@ TEST(Shmem, fence_encoding_qtxc_and_assembly) {
     }
 }
 
-// Rounds come from active lanes only; a masked lane is no access (its word,
-// and an lds's destination lane, are untouched). The mask is a real divergent
-// region (masked_region); every lane is on bank 0, so the four active lanes
-// are four rounds.
+// In a divergent region only the active lanes make an access and count toward the rounds. A
+// masked lane's word, and its lane of an lds's destination, stay untouched.
 TEST(Shmem, divergence) {
     auto machine = debug_machine(canonical_profile(), R"(
         sread r0, LANE_ID
@@ -415,13 +389,8 @@ TEST(Shmem, divergence) {
     require_lanes(*machine, 3, [&](uint32_t lane) { return active(lane) ? 0x100 + 16 * lane + 1 : 0x77; }, "lds lane");
 }
 
-// Two stores back to back on the write side, and done() when the last
-// instruction is a store. sts X issues at x and is granted at gx = x +
-// issue_to_shmem_grant; sts Y issues at x + 1 (one side keeps a warp's
-// writes in order: no wait at issue) and waits in the queue for the collect
-// stage, which X leaves Lr + 1 cycles after taking it, so gy = gx + Lr + 1.
-// X reaches the RAM at gx + D, Y at gy + D; the halt issues at x + 2, and the
-// machine is done only after Y's write edge.
+// Two stores issued back to back: the cycle each is granted and reaches the RAM, and that the
+// machine is not done before the second store's write edge although the halt has issued.
 TEST(Shmem, stores_back_to_back_and_done) {
     const auto& profile = canonical_profile();
     const auto d = profile.shmem_port_a_depth;
@@ -459,9 +428,9 @@ TEST(Shmem, stores_back_to_back_and_done) {
     require_lanes(shmem_lanes(*machine, 576), 0xa1, "Y's data");
 }
 
-// A-read and A-write are independent services: one warp's sixteen-round lds
-// and another warp's sixteen-round sts are granted in every cycle their two
-// windows share. The distance between the two issues is pinned.
+// A-read and A-write grant in the same cycle: one warp's long lds and another warp's long sts
+// are both granted in every cycle their windows share. The distance between the two issues is
+// pinned.
 TEST(Shmem, a_read_and_a_write_same_cycle) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, compile(R"(
@@ -492,18 +461,9 @@ TEST(Shmem, a_read_and_a_write_same_cycle) {
     require_lanes(shmem_lanes(*machine, 32, 64), 0x44, "the store's words");
 }
 
-// ONE round-robin pointer over the read side and the TMA's reads, moved only
-// by its own grants (not by the RMW's). A host RMW waiting behind warp 1's
-// sixteen-round store holds A-read (with_blocker) while warp 0's tma.load
-// and two lds.uni become ready; the last operand umov's stall places them
-// inside the hold (the run checks that they are). Relative to the RMW's
-// read r:
-//   pointer at 0 (nothing granted yet): the first lds.uni, the TMA (the
-//   pointer is past the read side), the second lds.uni;
-//   pointer past the read side (two earlier lds.uni, granted before the
-//   hold): the TMA, then the two lds.uni.
-// An lds.uni is ready at its issue + issue_to_shmem_grant (the tma's command
-// at issue + issue_to_tma_command + 1).
+// The one round-robin pointer over the read side and the TMA's reads. A tma.load and two
+// lds.uni become ready while a waiting barrier update holds A-read (with_blocker). The order
+// they are granted in afterwards, with the pointer at its start and with it past the read side.
 TEST(Shmem, round_robin_tma_reads_and_loads) {
     const auto& profile = canonical_profile();
     require(read_return(profile) == 4, "the stalls are tuned for D = Lb = 2");
@@ -512,8 +472,7 @@ TEST(Shmem, round_robin_tma_reads_and_loads) {
                                              "lds.uni r6, [ur1 + 12] {pred=PT, stall=0, set=sb4, wait=-}\n"
                                            : "";
         const std::string stall = "16";
-        // The TMA's operands (buffer at 1024 in ur10, completing into 4104 in
-        // ur11, coordinate 0 in ur8); the last umov stalls.
+        // The TMA's operands: its buffer in ur10, its mbar in ur11, its coordinate in ur8.
         auto machine = gmem_debug_machine(profile, with_blocker(priming +
             "umov ur10, 1024\numov ur11, 4104\numov ur8, 0 {pred=PT, stall=" + stall + ", set=-, wait=-}\n" + R"(
             tma.load.1d [ur10], [5120, ur8], [ur11]
@@ -527,8 +486,7 @@ TEST(Shmem, round_robin_tma_reads_and_loads) {
         const auto blocker = hold_a_read(*machine);
         machine->run();
         const uint64_t r = blocker + 16; // the RMW's read
-        // warp 0's tma.load and two lds.uni (the last three before halt)
-        // became ready while A-read was held
+        // Warp 0's tma.load and two lds.uni are its last three instructions before the halt.
         const uint32_t tma_pc = (primed ? 9 : 7) * 8;
         const auto ready = [&](uint32_t pc) {
             return issued_at(*machine, pc).front() +
@@ -555,25 +513,15 @@ TEST(Shmem, round_robin_tma_reads_and_loads) {
         "pointer past the read side: not TMA, lds.uni, lds.uni:" + describe(primed));
 }
 
-// READ_FIRST between the MMA's port-B read and an A-write. Port B has port
-// A's depth, so a store round and a fetch round reach the RAM in grant order;
-// a fetch round samples the RAM at its grant + D and sees a word iff that
-// word's sts round reached the RAM in an EARLIER cycle (the same cycle is
-// READ_FIRST: the old word). A host RMW's store pause holds the sixteen-round
-// sts (one bank) until w + 1 (w = D + Lb + C; Lb 41 puts it after the first
-// pads' fetch) while the pads move the fetch across it, a tie included; row 0
-// of the result is the exact sum of the A words the fetch sampled. The
-// mma.async.init has no fence.sh: with the sanitizer, the missing-fence check
-// PANICs exactly when a store round has not reached the RAM at the MMA's
-// accept, and the sweep must see both outcomes.
+// Read-first between the tensor core's port-B read and a store on port A: a barrier update
+// holds a long sts while pads move the matmul's fetch across it, a tie included. Checks row 0
+// against the words sampled, or with the sanitizer the missing-fence PANIC against the timing.
 TEST(ShmemSlow, read_first_across_services) {
     auto dense = dense_one_bank_profile(5);
     dense.shmem_read_latency_cycles = 41;
     nanosm::validate_device_profile(dense);
     const uint64_t depth = dense.shmem_port_a_depth;
-    // The host's event mbar: its RMW pauses the sts. (The commit mbar is in
-    // the image: an mbar.init would be an RMW behind the host's, ordering the
-    // sts after its long write.)
+    // The host's event mbar: its update pauses the sts.
     constexpr uint32_t pause_mbar = 960;
 #if NANOSM_SANITIZER
     uint32_t panicked = 0;
@@ -583,8 +531,7 @@ TEST(ShmemSlow, read_first_across_services) {
     std::set<uint32_t> outcomes;
     bool tie = false;
 #endif
-    // Up to 40 pads, so the sanitizer build sees the paused sts reach the RAM
-    // in full before an accept.
+    // Enough pads for the sanitizer build to see the paused sts reach the RAM before an accept.
     for (uint32_t pad = 0; pad <= 40; ++pad) {
         std::string pads;
         for (uint32_t i = 0; i < pad; ++i) pads += "mov r22, 1\n";
@@ -602,8 +549,7 @@ TEST(ShmemSlow, read_first_across_services) {
         }
         const auto what = "pad " + std::to_string(pad) + ":" + describe(stores);
 #if NANOSM_SANITIZER
-        // The MMA's accept: its dispatch (the mma.async.init is instruction
-        // 10 + pad), or the PANIC it raised there.
+        // The matmul's accept: its dispatch, or the cycle of the PANIC it raised there.
         const uint64_t accept = panic.has_value()
             ? std::stoull(panic->substr(panic->find("cycle=") + 6))
             : issued_at(*mma, 8 * (10 + pad)).at(0) + nanosm::issue_to_dispatch(dense);
@@ -622,18 +568,16 @@ TEST(ShmemSlow, read_first_across_services) {
         require(!panic.has_value(), what + ": " + panic.value_or(""));
         std::map<int64_t, uint64_t> step_start;
         for (const auto& event : events_named(*mma, "MMA input step")) step_start[event.value] = event.start_cycle;
-        // Row 0's four A words: words 0, 1 are rounds 0, 1 of step 0 (k block
-        // 0), words 2, 3 rounds 0, 1 of step 128 (k block 1: 8 m x 16 n blocks
-        // later).
+        // Row 0's four A words are read in the first two rounds of each k block's first step.
         const std::array<uint64_t, 4> sampled{step_start.at(0) + depth, step_start.at(0) + 1 + depth,
             step_start.at(128) + depth, step_start.at(128) + 1 + depth};
         require(stores.size() == 16 && stores[0].cycle == paused_until + 1,
             what + ": the sts was not sixteen rounds granted from w + 1");
         float expected = 0.0f;
         for (uint32_t word = 0; word < 4; ++word) {
-            const auto landed = stores[word].cycle + depth; // its bytes land at this cycle's clock edge
+            const auto landed = stores[word].cycle + depth; // its bytes land at this cycle's edge
             tie |= landed == sampled[word];
-            expected += 2.0f * (landed < sampled[word] ? 2.0f : 1.0f); // two fp16 halves per word, B = 1.0
+            expected += 2.0f * (landed < sampled[word] ? 2.0f : 1.0f); // two halves a word, B = 1.0
         }
         const auto row0 = nanosm::bits_float(mma->read_reg(0, 0, 10));
         require_eq(row0, expected, what + ": row 0 (the sum of the words the fetch sampled)");
@@ -648,12 +592,8 @@ TEST(ShmemSlow, read_first_across_services) {
 #endif
 }
 
-// The RMW engine's update crosses shmem.rmw_compute_cycles (C) ALU stages. A
-// SIMT mbar.arrive reaches the write side's serve stage and starts, its read
-// granted, at r = its issue + issue_to_shmem_grant; its words reach the port output at r + D
-// + Lb, its write is granted C cycles later, and the write reaches the RAM
-// (the phase flips at that clock edge) D cycles after that. The engine is
-// busy (its trace slice) D + Lb + C + 1 cycles.
+// The read-modify-write engine's compute stages, swept: the cycles of an mbar.arrive's read
+// grant and write grant, the cycle the new phase lands, and how long the engine is busy.
 TEST(Shmem, rmw_compute_stage) {
     for (const uint32_t c : {1u, 2u, 3u}) {
         auto profile = canonical_profile();
@@ -688,16 +628,9 @@ TEST(Shmem, rmw_compute_stage) {
     }
 }
 
-// A probe waits for its own warp's sts, and sees it. The sts's sixteen lanes
-// are on one bank (sixteen rounds); lane 15 -- the LAST round -- writes the
-// mbar's low word with its phase flipped. mbar.test_wait is a read: ordered
-// behind the sts, admitted the cycle after its last grant (its warp's count
-// of unserviced writes, Q), its probe granted issue_to_shmem_grant (u) after
-// that and sampling D cycles later, after the last round reached the RAM:
-// the predicate says "phase complete". Relative to the sts's issue s and its
-// first grant g = s + issue_to_shmem_grant(lds / sts): rounds g .. g + 15;
-// the test_wait refused from s + 1 through g + 15, admitted at g + 16, its
-// probe granted at g + 16 + u.
+// A test_wait behind its own warp's long sts, whose last round flips the barrier's phase: the
+// probe is held at issue until the store's last grant and sees the new phase. Also at another
+// port depth and read latency.
 TEST(Shmem, probe_behind_own_sts) {
     const auto new_low = static_cast<uint32_t>(nanosm::encode_mbar_state(mbar_state(1, 1, 0, true)));
     for (const auto& [d, lb] : std::vector<std::pair<uint32_t, uint32_t>>{{2, 2}, {3, 1}}) {
@@ -719,7 +652,7 @@ TEST(Shmem, probe_behind_own_sts) {
         done: halt {pred=PT, stall=0, set=-, wait=sb0}
         )", 1, {{6144, mbar_state(1, 1)}});
         machine->run();
-        const auto s = nanosm::fetch_to_issue + 3 * alu_distance(profile) + 1; // sread, xori, shli; mov r6; the sts
+        const auto s = nanosm::fetch_to_issue + 3 * alu_distance(profile) + 1; // the sts needs r6
         const auto g = s + issue_to_shmem_grant(profile, true);
         require_eq(issued_at(*machine, 6 * 8), std::vector<uint64_t>{s}, what + "the sts's issue (s)",
             ":" + issue_log(*machine));
@@ -735,17 +668,9 @@ TEST(Shmem, probe_behind_own_sts) {
     }
 }
 
-// A wake that arrives while a try_wait's probe is in flight ends the wait;
-// the probe, when it returns, is stale and does nothing. Warp 0's try_wait
-// installs its wait slot at its dispatch and its probe is granted the next
-// cycle, w. The host's event is placed D + Lb + C earlier, so the RMW's write
-// is granted at w too: the probe samples at w + D, the cycle the write
-// reaches the RAM (READ_FIRST: the old phase), and the write's commit wakes
-// its slot in that cycle; the probe returns at w + D + Lb to a slot that is
-// gone. With a second warp, warp 1's try_wait on another mbar takes its own
-// slot (one per warp in this profile) while warp 0's probe travels. The stale
-// probe must not complete warp 1's wait: warp 1 times out (r10 = 0), warp 0
-// woke (r9 = 1), only warp 1's probe acts.
+// A wake that arrives while a try_wait's probe is in flight ends the wait, and the probe is
+// stale when it returns. It does nothing, also when a second warp's try_wait on another mbar
+// has taken its own wait slot in between: that warp times out.
 TEST(ShmemSlow, stale_probe_after_wake) {
     const auto& profile = canonical_profile();
     const uint64_t d = profile.shmem_port_a_depth;
@@ -791,8 +716,7 @@ TEST(ShmemSlow, stale_probe_after_wake) {
         const auto t0 = try_wait_issue(warps, warp1_stall);
         require(t0 + t + 1 >= d + lb + c, "warp 0's try_wait issues too early to place the event before it");
         auto machine = debug_machine(profile, program(warp1_stall), warps, mbars);
-        // The probe is granted at t0 + t + 1; the RMW, read in its start
-        // cycle, has its write granted D + Lb + C later.
+        // Place the event so that the update's write is granted in the probe's grant cycle.
         run_until(*machine, t0 + t + 1 - (d + lb + c));
         host_rmw_event(*machine);
         machine->run();
@@ -820,8 +744,7 @@ TEST(ShmemSlow, stale_probe_after_wake) {
     require(alone.summary.mbar_wakes == 1 && alone.summary.mbar_initial_probes == 0 && alone.summary.mbar_sleeps == 0 &&
             alone.summary.mbar_timeouts == 0, "the stale probe was acted on (or the wake was lost)");
     require(alone.r9 == 1, "the woken try_wait did not return true");
-    // Two warps (warp 1's stall count swept): warp 1's try_wait takes its slot
-    // between the wake (w + D) and the stale probe's return (w + D + Lb).
+    // Two warps, warp 1's stall swept: its try_wait takes its slot between the wake and the return.
     uint32_t overlapped = 0;
     std::string schedules;
     for (uint32_t stall = 0; stall < 32; ++stall) {
@@ -844,12 +767,8 @@ TEST(ShmemSlow, stale_probe_after_wake) {
     require(overlapped != 0, "no warp-1 schedule took its slot while warp 0's probe travelled:" + schedules);
 }
 
-// An RMW waiting for its read does not preempt an A-read transaction under
-// way. A sixteen-round lds is granted from g (after sread -> shli, 2
-// alu_distance, then issue_to_shmem_grant); the host's event is held from g
-// + 2: the RMW STARTS there (its store pause begins; there is no store) and
-// waits; its read is granted at g + 16, after the lds's last round, and its
-// write D + Lb + C later. Also at a noncanonical depth.
+// A barrier update waiting for its read does not preempt a long lds under way: it starts at
+// once, and its read is granted after the load's last round. Also at other depths.
 TEST(Shmem, rmw_read_behind_a_read_transaction) {
     for (const auto& [d, lb, c] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t>>{{2, 2, 2}, {3, 1, 1}}) {
         auto profile = canonical_profile();
@@ -878,23 +797,11 @@ TEST(Shmem, rmw_read_behind_a_read_transaction) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// fence.sh, the missing-fence / race sanitizer and live mbars. Timelines are
-// hand assembly under a debug trace, as in the port-A tests; the sanitizer
-// cases are qtx where the exact cycles do not matter.
-// ---------------------------------------------------------------------------
+// ---- fence.sh, the sanitizer's missing-fence and race checks, live barriers ----
 
-// fence.sh is admitted the cycle after its warp's LAST earlier shmem access
-// reaches the RAM -- a store round's write edge, a load round's sample: its
-// grant + D -- when the warp's count of accesses not at the RAM (Q) is zero.
-// At D = 2 and 3: a one-round sts; a two-round sts (lanes l and l + 8 share a
-// bank: the last round decides); an lds (admitted after its sample, while
-// its words are still on their way to the RF); a TMA store of the sts's
-// words right after the fence (accepted after the store reached the RAM, so
-// the missing-fence check passes and gmem gets the new words). An access
-// issued at s (its sources' fixed distances, alu_distance each) is granted
-// from g = s + t, t = issue_to_shmem_grant of an lds / sts; the fence is
-// refused from s + 1 through g + D.
+// fence.sh is admitted the cycle after its warp's last earlier access reaches the RAM: behind
+// an sts of one round and one of more, behind an lds (before its register write), and with a
+// TMA store of the stored words right after the fence. Also at a deeper port A.
 TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
     for (const uint32_t d : {2u, 3u}) {
         auto profile = canonical_profile();
@@ -915,7 +822,7 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )");
         one->run();
-        const uint64_t s1 = first + 2 * distance + 1; // sread, shli, mov r5; the sts needs r5
+        const uint64_t s1 = first + 2 * distance + 1; // sread, shli, mov r5: the sts needs r5
         const uint64_t g1 = s1 + t;
         require(issued_at(*one, 3 * 8) == std::vector<uint64_t>{s1} &&
                 grants_of(*one) == std::vector<Grant>{{g1, "A-write", "simt", 0}},
@@ -940,8 +847,7 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )");
         two->run();
-        // sread; andi / shri; shli / shli; add (needs the second shli); mov r5;
-        // the sts needs r5.
+        // sread, andi / shri, shli / shli, add (needs the second shli), mov r5: the sts needs r5.
         const uint64_t s2 = first + 4 * distance + 2;
         const uint64_t g2 = s2 + t;
         require(issued_at(*two, 7 * 8) == std::vector<uint64_t>{s2} &&
@@ -961,7 +867,7 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )");
         const auto written = watch_registers(*load, {6});
-        const uint64_t l = first + 2 * distance; // sread, shli; the lds needs r0
+        const uint64_t l = first + 2 * distance; // sread, shli: the lds needs r0
         const uint64_t gl = l + t;
         require(issued_at(*load, 2 * 8) == std::vector<uint64_t>{l} &&
                 grants_of(*load) == std::vector<Grant>{{gl, "A-read", "simt", 0}},
@@ -972,8 +878,7 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         require(written.at(6).size() == 1 && written.at(6).front() > gl + d && load->read_reg(0, 5, 6) == 0x100 + 64 + 5,
             what + "lds: the fence waited for the RF write, or the lds read the wrong word");
 
-        // The TMA's operand registers are written first: their fixed
-        // distances are long met when the TMA follows the fence.
+        // The TMA's operand registers are written first, long before the TMA follows the fence.
         auto engine = gmem_debug_machine(profile, one_tma_operands(0) + R"(
             umov ur12, 4104
             sread r0, LANE_ID
@@ -1000,15 +905,9 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
     }
 }
 
-// SANITIZER: a warp's own access that has NOT reached the RAM when an engine
-// command over the same bytes is accepted -- one write involved -- PANICs
-// "missing fence.sh"; the same program with fence.sh between them runs and
-// computes the fenced result:
-//   sts -> TMA store of those words (its source reads);
-//   sts -> tma.load whose DESCRIPTOR the sts just wrote (copied in through
-//     lds / sts);
-//   sts -> mma.async reading that tile (port B), one bank: sixteen rounds;
-//   lds -> TMA load overwriting the words the lds reads (it has not sampled).
+// Sanitizer: an engine command accepted over bytes that the warp's own sts or lds has not yet
+// taken to the RAM is a "missing fence.sh" PANIC, and the same program with fence.sh runs right.
+// The bytes: a TMA store's source, a TMA's descriptor, a matmul's operand, a TMA load's target.
 TEST(Shmem, missing_fence_panics) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -1017,8 +916,7 @@ TEST(Shmem, missing_fence_panics) {
         return gmem_debug_machine(profile, compile(before + (fenced ? "fence.sh\n" : "") + command + wait_on("ur4") +
             "halt\n", profile), 1, setup);
     };
-    // ur10, ur11, ur8: the TMA's operands (its buffer at `shared`, completing
-    // into 4104, coordinate 0); ur4: that mbar, for the wait.
+    // The TMA's operands: ur10 (its buffer, at `shared`), ur11, ur8. ur4 is the mbar to wait on.
     const auto prologue = [](uint32_t shared) {
         return one_tma_operands(shared) + "umov ur4, 4104\nsread r20, LANE_ID\nshli r20, r20, 2\n";
     };
@@ -1038,7 +936,7 @@ TEST(Shmem, missing_fence_panics) {
         require(fenced->read_gmem_u32(4 * i) == (i < 16 ? 7u : 0x100 + i), "fenced TMA store word " + std::to_string(i));
     }
 
-    // sts -> the descriptor: copied from 6144 into 5120 (zeros: invalid).
+    // sts -> the descriptor, copied over one of zeros (invalid).
     const auto descriptor_copy = [](std::vector<uint8_t>& shmem) {
         write_tma_descriptor(shmem, 6144, plain_tma_1d(16));
         for (uint32_t i = 0; i < 16; ++i) write_u32(shmem, 5120 + 4 * i, 0);
@@ -1055,7 +953,7 @@ TEST(Shmem, missing_fence_panics) {
         require(fenced->read_shmem_u32(1024 + 4 * i) == 5 * i + 2, "the TMA with the copied descriptor, word " + std::to_string(i));
     }
 
-    // sts -> mma.async on that tile (one bank: the sts is sixteen rounds).
+    // sts -> mma.async on that tile.
     const auto dense = dense_one_bank_profile(5);
     expect_panic(*dense_mma_machine(dense, two_halves_sts),
         {"reason=missing fence.sh: mma.async #1 A operand bytes [0, 64) overlap this warp's earlier "
@@ -1077,22 +975,13 @@ TEST(Shmem, missing_fence_panics) {
     for (uint32_t i = 0; i < 256; ++i) require(fenced->read_shmem_u32(4 * i) == 5 * i + 2, "the fenced TMA load");
 }
 
-// SANITIZER: another warp's access still travelling to the RAM is a RACE,
-// not a missing fence (cross-warp ordering is by mbar). Warp 1 runs a
-// sixteen-round access (all lanes on bank 0: 1024 + 64 * lane, inside the
-// TMA's buffer [1024, 2048)); warp 0, after a stall, has a TMA over those
-// words accepted while it is under way:
-//   warp 1 sts, warp 0 TMA store (the engine reads, the access writes);
-//   warp 1 lds, warp 0 TMA load (the engine writes, the access reads).
-// Control, the FA handoff: warp 1's sts, then mbar.arrive (admitted once the
-// sts is serviced; no depbar wait); warp 0 waits on the mbar and stores the
-// words: the arrive's RMW commits after the store's last round reached the
-// RAM, so the TMA's accept finds nothing in flight.
+// Sanitizer: another warp's sts or lds still on its way to the RAM when a TMA command over the
+// same bytes is accepted is a race PANIC, not a missing fence. The control hands the words over
+// through a barrier and runs clean.
 TEST(Shmem, cross_warp_race) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
-    // The last of the TMA's operand umovs stalls, placing the accept inside
-    // warp 1's rounds.
+    // The last of the TMA's operand umovs stalls, which places the accept inside warp 1's rounds.
     const auto two_warps = [](const std::string& access, const std::string& command) {
         return by_warp("other") + R"(
             umov ur10, 1024
@@ -1110,7 +999,7 @@ TEST(Shmem, cross_warp_race) {
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )";
     };
-    // The TMA's accept lies inside the sixteen rounds' travel (first grant .. last grant + D).
+    // The TMA's accept lies between the rounds' first grant and the last round's landing.
     const auto under_way = [&](nanosm::Machine& machine, const std::string& message, const std::string& service) {
         const auto rounds = grants_of(machine, service);
         const auto accept = std::stoull(message.substr(message.find("cycle=") + 6));
@@ -1160,10 +1049,9 @@ TEST(Shmem, cross_warp_race) {
     }
 }
 
-// Read / read overlap never PANICs: an lds still under way (one bank:
-// sixteen rounds) when an mma.async.init reading the same words is accepted;
-// an lds that has not sampled when a TMA store of its words is accepted. Both
-// run, and the timing shows the lds really was in flight at the accept.
+// A read over a read never PANICs: an lds still in flight when a matmul reading the same words
+// is accepted, and an lds that has not sampled when a TMA store of its words is accepted. Both
+// run, and the timing shows that the lds was in flight at the accept.
 TEST(Shmem, read_read_overlap_is_clean) {
     const auto dense = dense_one_bank_profile(5);
     auto mma = dense_mma_machine(dense, "sread r20, LANE_ID\nshli r20, r20, 2\nlds r21, [r20]\n");
@@ -1195,23 +1083,13 @@ TEST(Shmem, read_read_overlap_is_clean) {
     require(store->read_reg(0, 7, 21) == 0x100 + 7, "lds + TMA store: the lds");
 }
 
-// SANITIZER, live mbars are opaque: an mbar.init makes its 8 bytes a live
-// mbar until kernel end, and an mbar a launch declares (Launch::mbars) is
-// live from launch; only mbar operations may touch it.
-//   sts onto it after the init PANICs (at the sts round's grant) naming the
-//   mbar; the same sts BEFORE the init is legal (the init repurposes it);
-//   a TMA load whose placement writes it PANICs at that placement round
-//   (the init must reach the RAM before the TMA's accept: fence.sh; without
-//   the fence the in-flight init itself is the missing-fence PANIC), and so
-//   does one over a launch-declared mbar another warp is waiting on;
-//   mbar.init of a live mbar PANICs (no mbar.inval in v0, so an mbar is
-//   initialized once per kernel).
-// mbar operations on a live mbar stay legal. The machine has no live-mbar
-// PANIC of its own: this is the only check.
+// Sanitizer: a live barrier's bytes are for barrier instructions only. An sts onto one, a TMA
+// load placed over one (made by mbar.init or declared by the launch) and a second mbar.init of
+// one PANIC. An sts before the mbar.init is legal.
 TEST(Shmem, live_mbar_opacity) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
-    // The mbar's address is ur4; ur2r copies it into r4 for the lanes' addresses.
+    // The mbar's address is ur4, and ur2r copies it into r4 for the lanes' addresses.
     const std::string lanes = R"(
         sread r20, LANE_ID
         shli r20, r20, 2
@@ -1221,7 +1099,7 @@ TEST(Shmem, live_mbar_opacity) {
     )";
     const std::string placement = one_tma_operands(1024) + "umov ur4, 4104\numov ur5, 1032\nmbar.init [ur5], 1\n";
     const std::string load = "tma.load.1d [ur10], [5120, ur8], [ur11]\n" + wait_on("ur4") + "halt\n";
-    // Warp 0 loads 64 bytes over shmem [1024, 1088) after a delay; warp 1 spins on the declared mbar at 1032.
+    // Warp 0 loads over the declared mbar after a delay, while warp 1 spins on it.
     std::string declared_load = by_warp("waiter") + "mov r20, 0\n";
     for (int i = 0; i < 8; ++i) declared_load += "addi r20, r20, 1\n";
     declared_load += one_tma_operands(1024) + "umov ur4, 4104\ntma.load.1d [ur10], [5120, ur8], [ur11]\n" +
@@ -1270,15 +1148,10 @@ TEST(Shmem, live_mbar_opacity) {
         "an sts before the mbar.init was refused, or the init did not land after it");
 }
 
-// ---------------------------------------------------------------------------
-// The two sides: queues, collect and serve stages (src/machine/shmem.cpp).
-// ---------------------------------------------------------------------------
+// ---- The two sides: queues, collect and serve stages ----
 
-// A warp issues sts, sts, sts, mbar.arrive back to back (the write side keeps
-// their order: no wait at issue), and they reach the memory in that order:
-// the three stores' rounds, then the arrive's RMW (its read after the last
-// store's round, its write after it). The three stores write one word per
-// lane; the last one's value stays.
+// A warp's stores and an mbar.arrive issued back to back, with no wait at issue, reach the
+// memory in issue order: the stores' rounds, then the arrival's update.
 TEST(Shmem, write_side_keeps_a_warps_order) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, R"(
@@ -1314,11 +1187,8 @@ TEST(Shmem, write_side_keeps_a_warps_order) {
     require(state.phase && state.remaining == 1, "the arrive did not complete the phase");
 }
 
-// An sts's address and data may share a register-file bank (r3 and r6:
-// bank 0). The machine and the assembler take it; qtxc inserts no copy for
-// it. The collect stage reads the address first and the data the cycle after
-// (one read port per bank), so the store is granted one cycle later than one
-// whose registers are in two banks.
+// An sts whose address and data registers share a register-file bank: qtxc inserts no copy,
+// the collect stage reads the two one after the other, and the store is granted a cycle later.
 TEST(Shmem, sts_registers_in_one_bank) {
     const auto& profile = canonical_profile();
     const auto program = qtx_program("sts [r3 + 64], r6\nhalt\n", profile);
@@ -1342,14 +1212,9 @@ TEST(Shmem, sts_registers_in_one_bank) {
     require_lanes(shmem_lanes(*machine, 64), 9, "sts data");
 }
 
-// A queued lds / sts reads its vector registers late, in its collect stage,
-// and names a read depbar that falls when it has read them. qtxc makes a
-// later writer of an sts's address or data, or of an lds's address, wait on
-// that read depbar, not on the completion depbar. On the machine the writer
-// issues once the read is done: the mov of the sts's data before the store's
-// round is granted (so before it completes), the addi of the lds's address
-// before the load's round is granted (so before its result lands); the store
-// writes the old data and the load reads the old address.
+// A later writer of an sts's data or of an lds's address waits on the access's read depbar
+// alone (qtxc). On the machine it issues before the access is granted, and the access still
+// uses the old value.
 TEST(Shmem, writer_of_a_queued_source_waits) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -1393,9 +1258,8 @@ TEST(Shmem, writer_of_a_queued_source_waits) {
     require_lanes(*machine, a, [](uint32_t lane) { return 4 * lane + 64; }, "the addi");
 }
 
-// SANITIZER: a write to a queued sts's data register before its collect
-// stage has read it is a WAR PANIC (the register is read-owned from the
-// sts's issue until that read).
+// Sanitizer: a write to a queued sts's data register before the collect stage has read it is
+// a PANIC.
 TEST(Shmem, write_before_the_collect_read_panics) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     const auto& profile = canonical_profile();
@@ -1410,13 +1274,9 @@ TEST(Shmem, write_before_the_collect_read_panics) {
     expect_panic(*machine, {"RF WAR hazard: pending reader of r5"}, "a write before the collect stage's read");
 }
 
-// A queued instruction whose lanes are all off (its predicate sampled at
-// issue + 1) takes no register read and no access, and gives back at issue + 1
-// what it took at issue: its queue entry (one write-queue entry: the next sts,
-// refused the cycle after, issues the cycle after that), its depbar and its
-// read depbar (0 from issue + 2), its warp's order count (an lds behind it is
-// refused once) and its count for fence.sh (a fence behind it is admitted at
-// issue + 2). A masked-off lds gives back both depbars the same way.
+// A queued sts or lds whose lanes are all off makes no register read and no access, and gives
+// back what it took at issue: its queue entry, its depbar and read depbar, and its warp's
+// counts for the order of its accesses and for fence.sh.
 TEST(Shmem, masked_off_queued_instruction_gives_back) {
     auto one_entry = canonical_profile();
     one_entry.shmem_write_queue_entries = 1;
@@ -1431,7 +1291,7 @@ TEST(Shmem, masked_off_queued_instruction_gives_back) {
             sts [r0 + 512], r5 {pred=PT, stall=0, set=sb1, wait=-}
             halt {pred=PT, stall=0, set=-, wait=sb0|sb1|sb2}
         )");
-        std::map<uint64_t, std::pair<uint32_t, uint32_t>> bars; // depbars sb0, sb2 (Q) in each cycle
+        std::map<uint64_t, std::pair<uint32_t, uint32_t>> bars; // depbars sb0 and sb2 in each cycle
         while (!machine->done()) {
             tick_capped(*machine);
             bars[machine->cycle()] = {machine->depbar_value(0, 0), machine->depbar_value(0, 2)};
@@ -1483,12 +1343,9 @@ TEST(Shmem, masked_off_queued_instruction_gives_back) {
     }
 }
 
-// Trace only. A masked-off sts dropped at its issue + 1 while the collect
-// stage is busy with the sts before it is not counted as a queue head
-// waiting (the same sts with its lanes on is). A masked-off lds dropped in
-// the cycle its warp issues another lds setting the same depbar: the last
-// value the trace gives that counter in that cycle is the register's next
-// value, 1 - 1 + 1.
+// Trace only: a masked-off sts dropped while the collect stage is busy is not counted as a
+// queue head waiting, and a depbar lowered by a drop and raised by an issue in one cycle is
+// traced last with its next value.
 TEST(Shmem, trace_of_a_dropped_entry) {
     const auto& profile = canonical_profile();
     for (const std::string pred : {"!PT", "PT"}) {
@@ -1530,12 +1387,9 @@ TEST(Shmem, trace_of_a_dropped_entry) {
     require_eq(last, "value=1", "the trace's last sb0 value in the drop's cycle");
 }
 
-// A read depbar counts every access that names it, as the set depbar does:
-// six sts issued back to back, each setting sb0 and naming sb1 as its read
-// depbar, raise both counters past one (the write queue holds four, the
-// collect stage reads one store's pair at a time) and both are zero when the
-// run ends. The writer of the last store's data waits on sb1 and issues
-// before the last store's round is granted.
+// A read depbar counts every access that names it, as a set depbar does: stores issued back
+// to back raise both counters past one, and both are zero when the run ends. The writer of the
+// stores' data waits on the read depbar and issues before the last store completes.
 TEST(Shmem, read_depbar_counts_each_queued_access) {
     const auto& profile = canonical_profile();
     std::string body = R"(
@@ -1565,10 +1419,8 @@ TEST(Shmem, read_depbar_counts_each_queued_access) {
     for (uint32_t k = 0; k < 6; ++k) require_lanes(shmem_lanes(*machine, 256 + 64 * k), 7, "store data");
 }
 
-// The predicate of a masked queued instruction is sampled at its issue + 1,
-// where qtxc's distance puts it: a setp four cycles before a masked sts (its
-// predicate in the file from the setp's issue + 5) takes effect. Odd lanes
-// store; even lanes do not.
+// A masked sts samples its predicate the cycle after its issue: a setp at qtxc's distance
+// before it takes effect, so the odd lanes store and the even lanes do not.
 TEST(Shmem, predicate_sampled_at_issue_plus_one) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, R"(
@@ -1588,10 +1440,8 @@ TEST(Shmem, predicate_sampled_at_issue_plus_one) {
         "the sts under the setp's predicate");
 }
 
-// fence.sh behind a store still waiting in the write queue: the sixteen-round
-// sts X holds the write side's serve stage, the one-round sts Y waits in the
-// queue and the collect stage, granted only after X's last round (gy); the
-// fence is admitted the cycle after Y's round reaches the RAM, gy + D + 1.
+// fence.sh behind a store that still waits in the write queue behind a long one: the fence is
+// admitted the cycle after the queued store's round reaches the RAM.
 TEST(Shmem, fence_with_a_queued_store) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, R"(
@@ -1618,10 +1468,8 @@ TEST(Shmem, fence_with_a_queued_store) {
     require_lanes(shmem_lanes(*machine, 2048), 7, "Y's store data");
 }
 
-// A try_wait behind its warp's own arrive: a read behind an unserviced write,
-// it is admitted the cycle after the arrive's final write grant w, and its
-// probe samples the mbar after that write reached the RAM: the phase is
-// complete at once (an immediate success, no sleep).
+// A try_wait behind its own warp's mbar.arrive is admitted the cycle after the arrival's write
+// grant, and its probe sees the completed phase: it succeeds at once, with no sleep.
 TEST(Shmem, try_wait_behind_its_warps_arrive) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, R"(
@@ -1689,7 +1537,7 @@ TEST_P(FullQueue, refuses_only_its_warp) {
     const auto refused = refusals(*machine, 0, c.reason);
     require(!refused.empty() && machine->trace().summary().*c.counter != 0,
         "warp 0 was never refused for '" + c.reason + "'" + issue_log(*machine));
-    uint64_t during = 0; // warp 1's forty movs (only warp 1 runs them, from pc 104)
+    uint64_t during = 0; // issues of warp 1's movs (only warp 1 runs them) while warp 0 is refused
     for (uint32_t k = 0; k < 40; ++k) {
         for (const auto cycle : issued_at(*machine, 104 + 8 * k)) {
             for (const auto& [first, cycles] : refused) {
@@ -1713,15 +1561,9 @@ INSTANTIATE_TEST_SUITE_P(Unit, FullQueue,
             [](uint32_t lane, uint32_t k) { return 5 * (lane + 1 + k) + 2; }}),
     [](const auto& info) { return info.param.unit; });
 
-// What qtxc's arrival rule leans on (an arrival does not wait for the warp's
-// lds): the machine takes a warp's shared reads before its arrival. Warp 0
-// loads 16 distinct words of 7 with lds and arrives on FREE (shmem 192) at
-// once; warp 1 waits on FREE (asleep in try_wait, or polling with test_wait)
-// and stores 77 over every word. The words are one to a bank (1024 + 4 l: one
-// round) or all on one bank (1024 + 64 l: sixteen rounds). At
-// shmem.read_latency_cycles 2 and 32 the loaded registers hold 7 and the
-// words end 77, and the arrival issues before the load's counter comes down:
-// it is not delayed to the load's completion.
+// What qtxc's arrival rule leans on: the machine takes a warp's shared reads before its
+// arrival. One warp loads and arrives at once, the other wakes and stores over the words, and
+// the loaded registers hold the old words. Swept over read latency, bank spread and probe.
 TEST(Shmem, an_arrival_after_an_lds_lets_another_warp_overwrite_what_it_read) {
     for (const auto& [latency, stride, probe] : std::vector<std::tuple<uint32_t, uint32_t, std::string>>{
              {2, 4, "try_wait"}, {32, 4, "try_wait"}, {2, 64, "try_wait"}, {32, 64, "try_wait"},

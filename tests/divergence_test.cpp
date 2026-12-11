@@ -1,11 +1,6 @@
-// Divergence: ssy, the divergent bra
-// (@p bra), sync, the per-warp active mask and the SM's divergence stack.
-// Every entry is a (mask, pc) pair; a sync always pops one and switches to
-// it. Each arm ends in its own sync; the label after the last arm is an
-// ordinary instruction. Smoke tests: per-lane if / else, an arm no lane
-// takes, the timing facts the design rests on, and the refusals and PANICs.
-// Then masked instructions (@p / @!p on the per-lane instructions) and every
-// writer class under a partial active mask.
+// Divergence: ssy, the divergent bra (@p bra), sync, the active mask and the divergence stack,
+// in the machine and as qtxc writes them for a kernel's per-lane branches. Also masked
+// instructions (@p / @!p) and every kind of writer under a partial active mask.
 #include "test_support.hpp"
 
 using namespace nanosm_test;
@@ -41,8 +36,8 @@ DivergentRun run_divergent(const std::string& qtx, const std::function<void(nano
     return run_divergent(compile(qtx), setup);
 }
 
-// Lane l's global words 0 and 256 hold 100 + l and 0xdead, its shared words
-// 0 and 512 hold 200 + l and 0xbeef.
+// Each lane's global and shared words: a value of its own to load, and a word for a store to
+// replace.
 void fill_lane_words(nanosm::Launch& launch) {
     auto& gmem = launch.gmem_image.at(0).bytes;
     auto& shmem = launch.test_shmem.at(0).bytes;
@@ -79,16 +74,9 @@ std::string lane_name(uint32_t lane, bool on, const char* yes, const char* no) {
 
 } // namespace
 
-// A per-lane if / else: even lanes write 11, odd lanes 22, into the same
-// register; one stg after the join stores all sixteen. The fall-through arm
-// (odd) runs first and ends in a sync that pops the even lanes (EVEN, the
-// next instruction); theirs pops the ssy's entry (JOIN, the next instruction
-// again). The stack holds two entries; the joined stg issues once, under the
-// full mask. The timing: a divergent bra that pushes falls through like a
-// not-taken branch, a sync that pops its own pc + 8 goes on like a not-taken
-// one (both syncs here), an ssy holds nothing, each at least its own stall.
-// With every lane falling, the odd arm's sync pops the ssy's entry, JOIN, past
-// the empty even arm: a redirect like a taken branch.
+// A per-lane if / else written with ssy / sync: each lane's value, the active masks in order, the
+// stack's peak depth, and the cycles from the ssy, the pushing bra and each sync to what follows.
+// Then with every lane falling through, where the first arm's sync goes past the empty second arm.
 TEST(Divergence, if_else_per_lane) {
     const auto if_else = [](const std::string& predicate) {
         return compile(R"(
@@ -138,10 +126,8 @@ JOIN:   stg [r3 + 0], r2
         nanosm::branch_taken_interval);
 }
 
-// An arm no lane takes pushes nothing: every lane taken is a jump, no lane
-// taken a fall-through; only the ssys' entries reach the stack. The arm
-// that runs alone ends in a sync that pops the ssy's entry: past the other
-// arm (a redirect) or, for the last arm, the next instruction.
+// A divergent bra that every lane takes, and one that no lane takes: nothing is pushed, only the
+// ssys' entries reach the stack, the mask never changes and the arm no lane takes does not run.
 TEST(Divergence, one_sided_branch_pushes_nothing) {
     const auto run = run_divergent(R"(
         sread r0, LANE_ID
@@ -171,8 +157,8 @@ K:      stg [r3 + 0], r2
     }
 }
 
-// A uniform operation in an arm is the sanitizer's PANIC (bra.uni included:
-// it is a promise about the whole warp), and so is a halt inside an arm.
+// The sanitizer's PANICs in an arm: a uniform operation (bra.uni included) and a halt, also a
+// halt directly behind an ssy.
 TEST(Divergence, uniform_operation_or_halt_in_an_arm_panics) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     for (const auto& [body, needle] : std::vector<std::pair<std::string, std::string>>{
@@ -184,15 +170,12 @@ TEST(Divergence, uniform_operation_or_halt_in_an_arm_panics) {
         nanosm::Machine machine(canonical_profile(), compile(masked_region(0x00ff, body) + "halt\n"), std::move(launch));
         expect_panic(machine, {needle}, body);
     }
-    // A halt directly behind an ssy issues in the cycle the ssy's push
-    // resolves (an ssy does not hold its warp); the check counts that push.
     nanosm::Machine machine(canonical_profile(), compile("ssy JOIN\nhalt\nJOIN: halt\n"), launch_warps(1));
     expect_panic(machine, {"halt inside a divergent region (1 divergence stack entries left, active mask 0xffff)"},
         "halt directly behind an ssy");
 }
 
-// The machine's own PANICs: a push onto a full stack (two entries here) and
-// a sync on an empty one.
+// The machine's own PANICs: a push onto a full divergence stack and a sync on an empty one.
 TEST(Divergence, stack_overflow_and_empty_sync_panic) {
     auto small = canonical_profile();
     small.core_divergence_stack_entries = 2;
@@ -202,13 +185,9 @@ TEST(Divergence, stack_overflow_and_empty_sync_panic) {
     expect_panic(empty, {"sync with an empty divergence stack"}, "empty sync");
 }
 
-// Masked instructions: the operation runs and its result is written with a
-// mask, the predicate's lanes. p0 holds the odd lanes. Masked arithmetic,
-// sread, the special-function unit, setp (its predicate bit kept where the
-// write mask is off), ldg / stg and lds / sts write (or send) only the lanes
-// their write mask names; inside a divergent region the lanes are the active
-// mask AND the write mask. And the active mask alone is a write enable for
-// every per-lane writer: register writers under 0x0f0f, memory under 0x00f0.
+// Masked instructions write (or send) only the lanes their predicate names: arithmetic, sread,
+// the special-function unit, setp, ldg / stg and lds / sts, also inside a divergent region.
+// And the active mask alone is a write enable for every per-lane writer, registers and memory.
 TEST(Divergence, write_masks_are_lane_write_enables) {
     {
         const auto run = run_divergent(R"(
@@ -259,9 +238,7 @@ TEST(Divergence, write_masks_are_lane_write_enables) {
         require_eq(machine.trace().summary().lsu_sectors, 16, "gmem requests (8 + 8)");
     }
     {
-        // An arithmetic write, a special register, ur2r, the special-function
-        // unit, a conversion, a vector compare and a uniform compare under
-        // 0x0f0f; the predicates come back out through divergent branches.
+        // Register and predicate writers under a partial mask. Branches bring the predicates out.
         constexpr uint64_t mask = 0x0f0f;
         const auto run = run_divergent(R"(
             sread r0, LANE_ID
@@ -312,8 +289,7 @@ B:          halt
         require(run.masks.back() == 0xffff && run.peak_depth == 2, "the region did not rejoin");
     }
     {
-        // A scalar global load and store and a shared load and store under
-        // 0x00f0: only the active lanes are requested (four sectors each way).
+        // Loads and stores under a partial active mask: only the active lanes are requested.
         constexpr uint64_t mask = 0x00f0;
         const auto run = run_divergent(R"(
             sread r0, LANE_ID
@@ -342,15 +318,9 @@ B:          halt
     }
 }
 
-// Timing never depends on the write mask. The same program with p0 set in every
-// lane and in none: every instruction issues at the same cycle (the
-// special-function unit takes its full cycles, depbars are set and waited
-// for alike). With no lane on, the ldg / lds / stg / sts make no request and
-// leave memory and registers alone; each leaves its queue at its issue + 1
-// (its predicate's sample), giving back its depbars, so the consumer waiting
-// for the ldg's depbar issues 2 cycles after it. Nor on the active mask: two
-// back-to-back SFU operations, and an arithmetic write and its consumer, are
-// as far apart under one active lane as under sixteen.
+// The same program with its write mask on in every lane and in none: the fixed instructions
+// issue at the same cycles, and with no lane on the loads and stores request nothing, change
+// nothing and give their depbars back. Nor does the active mask move an issue cycle.
 TEST(Divergence, timing_ignores_the_write_mask) {
     std::vector<std::vector<uint64_t>> issues;
     for (const bool on : {true, false}) {
@@ -395,16 +365,12 @@ TEST(Divergence, timing_ignores_the_write_mask) {
         require(addi[1] == ldg[0] + 2,
             "the ldg's consumer issued " + std::to_string(addi[1] - ldg[0]) + " cycles after it (want 2)");
     }
-    // The fixed instructions (ex2, ex2, addi, then the two consumers, which
-    // wait for depbars) at the same cycles both ways: only the first three.
+    // Only the first three are compared: the two addis after them wait for depbars.
     require(issues[0].size() >= 3 && issues[1].size() >= 3 &&
             std::equal(issues[0].begin(), issues[0].begin() + 3, issues[1].begin()),
         "fixed issue cycles depend on the write mask");
 
-    // A real store still in flight and an empty one on the same depbar (qtxc
-    // gives every store one), then a wait. The empty store owes exactly one
-    // decrement (an extra one would underflow, a missing one would never let
-    // the wait go) and the real write still lands.
+    // A real store still in flight and one with no lane on, both on one depbar, then a wait.
     const auto shared = run_divergent(R"(
         sread r0, LANE_ID
         shli r3, r0, 2
@@ -443,8 +409,8 @@ TEST(Divergence, timing_ignores_the_write_mask) {
     require_eq(distances[0], distances[1], "issue distances under one lane, against sixteen");
 }
 
-// What refuses to be masked: qtxc, the assembler and kernel load, by name.
-// And mov rD, rS: the register form is addi rD, rS, 0, so it can be masked.
+// What refuses to be masked, at qtxc, the assembler and kernel load. A masked mov of a register
+// runs on a profile with no divergence stack, where ssy, sync and a predicated bra are refused.
 TEST(Divergence, write_mask_refusals) {
     for (const auto& masked : std::vector<std::pair<std::string, std::string>>{
              {"@p0 uadd ur1, ur1, ur1", "uadd"}, {"@p0 usetp.eq.u32 p1, ur1, 0", "usetp.eq.u32"},
@@ -466,15 +432,14 @@ TEST(Divergence, write_mask_refusals) {
     kernel.words.at(0) = nanosm::encode(word);
     expect_error([&] { nanosm::Machine machine(profile, kernel, launch_warps(1)); },
         {"kernel pc 0: uadd cannot be masked (@p)"}, "kernel load");
-    // mov rD, rS is addi rD, rS, 0 (and prints as that); mov rD, IMM stays mov.
+    // mov of a register is an addi and prints as one. mov of a constant stays mov.
     const auto moves = compile("mov r1, r2\nmov r1, 2\nhalt\n");
     const auto move = nanosm::decode(moves.words.at(0));
     require(move.opcode == nanosm::Opcode::addi && move.dst == 1 && move.src0 == 2 && move.imm == 0 &&
             nanosm::format_instruction(move, false) == "addi r1, r2, 0",
         "mov r1, r2: " + nanosm::format_instruction(move));
     require(nanosm::decode(moves.words.at(1)).opcode == nanosm::Opcode::mov, "mov r1, 2 is not mov");
-    // A masked instruction needs no divergence stack: a profile without one
-    // runs it (here the register form of mov, masked).
+    // A masked instruction needs no divergence stack.
     auto zero = profile;
     zero.core_divergence_stack_entries = 0;
     nanosm::validate_device_profile(zero);
@@ -490,10 +455,7 @@ TEST(Divergence, write_mask_refusals) {
     machine.run();
     require_lanes(machine, 2, [](uint32_t lane) { return (lane & 1) != 0 ? 9u : 7u; },
         "a masked mov on a profile with no divergence stack");
-    // What does need the divergence stack (ssy, a predicated bra, sync) is
-    // refused on that profile by qtxc, the assembler and kernel load. The
-    // kernel for the load is assembled under the canonical profile and stamped
-    // with this one's fingerprint, the two profiles differing in nothing else.
+    // For kernel load, each is assembled under the canonical profile and restamped for this one.
     struct NeedsStack {
         std::string qtx;
         std::string assembly;
@@ -518,9 +480,8 @@ TEST(Divergence, write_mask_refusals) {
     require_lanes(gmem_lanes(*lowered.machine, 0), [](uint32_t lane) { return lane < 8 ? 0u : 1u; }, "a lowered one-sided if");
 }
 
-// A write mask read before its predicate is in the file is the sanitizer's
-// PANIC, as for a branch (setp's predicate is in the file 5 cycles after its
-// issue; the write mask is sampled 1 cycle after the masked instruction's).
+// A masked instruction issued before its predicate is in the file is the sanitizer's PANIC, as
+// for a branch. At the scheduled distance it sees the compare's predicate.
 TEST(Divergence, early_write_mask_panics) {
     const auto& profile = canonical_profile();
     const auto machine = [&](uint32_t stall) {
@@ -538,9 +499,9 @@ TEST(Divergence, early_write_mask_panics) {
 #endif
 }
 
-// Plain diverge (no ssy / sync) lowers to exact sync targets that do not
-// drain and gives the shipped kernel's answers. On one warp it takes fewer
-// cycles than the shipped kernel, whose four-warp count is pinned.
+// diverge written without ssy / sync: the syncs qtxc writes wait for no depbar, and the answers
+// are the shipped kernel's. On one warp it takes fewer cycles than the shipped kernel, whose
+// four-warp cycle count is pinned.
 TEST(Divergence, plain_diverge_skips_sync_drains) {
     const auto& profile = canonical_profile();
     const auto shipped_prog = nanosm::compile_qtx_file("kernels/diverge.qtx", profile);
@@ -633,9 +594,9 @@ DONE:   stg    [%out_ptr], %steps
         " vs " + std::to_string(shipped_alone.cycle()));
 }
 
-// All four lowered shapes, each exercised with lanes split, all taken and none
-// taken, checking stored memory answers, clean sanitizer execution, peak stack
-// depth and empty stack at halt.
+// The four shapes of per-lane branch qtxc accepts, each with lanes split, all taken and none
+// taken: the stored answers, a run clean under the sanitizer, the stack's peak depth and an
+// empty stack at halt.
 TEST(Divergence, lowered_four_shapes_three_outcomes) {
     const auto check_clean = [](const DivergentRun& run, uint32_t max_peak, const std::string& what) {
         require_eq(run.machine->divergence_depth(0), 0u, what + ": stack depth at halt");
@@ -644,7 +605,7 @@ TEST(Divergence, lowered_four_shapes_three_outcomes) {
             " exceeded " + std::to_string(max_peak));
     };
 
-    // Shape 1: one-sided if (split, all taken, none taken; named predicate).
+    // Shape 1: an if, on a named predicate.
     for (const auto& [limit, label] : std::vector<std::pair<uint32_t, std::string>>{
              {8u, "shape1 split"}, {16u, "shape1 all taken"}, {0u, "shape1 none taken"}}) {
         const auto run = run_divergent(
@@ -661,7 +622,7 @@ TEST(Divergence, lowered_four_shapes_three_outcomes) {
         require_lanes(gmem_lanes(*run.machine, 0), [&](uint32_t lane) { return lane < limit ? 10u : 15u; }, label);
     }
 
-    // Shape 1 extras: external bra.uni to JOIN skips S: sync; label collision with _qtxc_s0; EOF JOIN:.
+    // An if whose join a bra.uni also reaches, a label named like qtxc's own, a join at the end.
     {
         const auto ext = run_divergent(R"(
             usread %w, WARP_ID
@@ -695,7 +656,7 @@ TEST(Divergence, lowered_four_shapes_three_outcomes) {
         require_lanes(gmem_lanes(*eof.machine, 0), [](uint32_t lane) { return lane < 8 ? 0u : 2u; }, "shape1 EOF");
     }
 
-    // Shape 2: if / else (split, all taken, none taken, plus empty Arm 1 and EOF JOIN).
+    // Shape 2: an if / else, then one with an empty first arm and one with its join at the end.
     for (const auto& [limit, label] : std::vector<std::pair<uint32_t, std::string>>{
              {8u, "shape2 split"}, {16u, "shape2 all taken"}, {0u, "shape2 none taken"}}) {
         const auto run = run_divergent(
@@ -748,7 +709,7 @@ TEST(Divergence, lowered_four_shapes_three_outcomes) {
         require_lanes(gmem_lanes(*eof.machine, 0), [](uint32_t lane) { return lane < 8 ? 2u : 1u; }, "shape2 EOF");
     }
 
-    // Shape 3: loop tested at the bottom (split, all taken on trip 1, none taken on trip 1).
+    // Shape 3: a loop tested at the bottom.
     for (const auto& [setup_target, expect_fn, label] : std::vector<std::tuple<std::string, std::function<uint32_t(uint32_t)>, std::string>>{
              {"andi %lim, %lane, 3\naddi %lim, %lim, 1", [](uint32_t l) { return (l & 3u) + 1u; }, "shape3 split"},
              {"andi %lim, %lane, 3\naddi %lim, %lim, 2", [](uint32_t l) { return (l & 3u) + 2u; }, "shape3 all taken trip 1"},
@@ -768,7 +729,7 @@ TEST(Divergence, lowered_four_shapes_three_outcomes) {
         check_clean(run, 2, label);
         require_lanes(gmem_lanes(*run.machine, 0), expect_fn, label);
     }
-    // Shape 3 with no DONE label (implicit EOF halt right after @p0 bra HEAD) and loop at instruction 0.
+    // The same with the end of the file right after the branch, and with the loop at instruction 0.
     {
         const auto eof = run_divergent(R"(
             sread %lane, LANE_ID
@@ -798,7 +759,7 @@ TEST(Divergence, lowered_four_shapes_three_outcomes) {
         require_lanes(gmem_lanes(*at_zero.machine, 0), 42u, "shape3 at instruction 0");
     }
 
-    // Shape 4: loop with a top/mid exit (split, all taken on trip 1, none taken on trip 1; collision with _qtxc_b0).
+    // Shape 4: a loop with a way out at the top, and a label named like qtxc's own.
     for (const auto& [setup_target, expect_fn, label] : std::vector<std::tuple<std::string, std::function<uint32_t(uint32_t)>, std::string>>{
              {"andi %lim, %lane, 3", [](uint32_t l) { return l & 3u; }, "shape4 split"},
              {"mov %lim, 0", [](uint32_t) { return 0u; }, "shape4 all taken"},
@@ -822,18 +783,16 @@ TEST(Divergence, lowered_four_shapes_three_outcomes) {
     }
 }
 
-// Nesting combinations: 1 inside 2 (both arms, including shared instruction
-// SKIP: JOIN:), 2 inside 3, 3 inside 2 (both arms, separate and shared labels,
-// mid-entry), 4 inside 2, 3 inside 1, sequential if/else into loop, a loop
-// with two Shape 4 exits and a Shape 3 bottom test, and divergent code inside
-// a uniform loop.
+// The shapes inside one another (ifs and loops in the arms of an if / else, an if / else and a
+// loop in a loop, a loop in an if), a loop with two ways out and a bottom test, and divergent
+// code inside a uniform loop.
 TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
     const auto check_converged = [](const DivergentRun& run, const std::string& what) {
         require_eq(run.machine->divergence_depth(0), 0u, what + ": stack depth at halt");
         require_eq(run.machine->active_mask(0), uint64_t{0xffff}, what + ": active mask at halt");
     };
 
-    // 1 inside 2 (both Arm 1 and Arm 2, with SKIP: JOIN: at the tail of Arm 2).
+    // An if in both arms of an if / else, the second one ending where the if / else does.
     {
         const auto run = run_divergent(R"(
             sread %lane, LANE_ID
@@ -865,7 +824,7 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
         }, "shape 1 inside shape 2");
     }
 
-    // 2 inside 3 (top-entry loop).
+    // An if / else in a loop tested at the bottom.
     {
         const auto run = run_divergent(R"(
             sread %lane, LANE_ID
@@ -898,7 +857,7 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
         }, "shape 2 inside shape 3");
     }
 
-    // 3 inside both arms of 2 (Arm 1 top-entry, Arm 2 sharing one LOOP label with @p0 bra).
+    // A loop in both arms of an if / else, the second arm's loop starting at the arm's label.
     {
         const auto run = run_divergent(R"(
             sread %lane, LANE_ID
@@ -931,7 +890,7 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
         }, "shape 3 inside shape 2");
     }
 
-    // 3 (mid-entry) inside Arm 1 of 2, and 4 inside Arm 2 of 2 (LOOP_DONE: JOIN:).
+    // A loop entered at its test in the first arm, a loop with a way out at the top in the second.
     {
         const auto run = run_divergent(R"(
             sread %lane, LANE_ID
@@ -962,7 +921,7 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
         require_lanes(gmem_lanes(*run.machine, 0), [](uint32_t l) { return l & 3u; }, "mid-entry 3 & 4 inside 2");
     }
 
-    // 3 inside 1 (spanning the full arm), immediately followed by another 3 (JOIN: LOOP2:).
+    // A loop that is the whole arm of an if, with another loop starting at the if's join.
     {
         const auto run = run_divergent(R"(
             sread %lane, LANE_ID
@@ -986,8 +945,7 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
         require_lanes(gmem_lanes(*run.machine, 0), 10u, "shape 3 inside shape 1 followed by shape 3");
     }
 
-    // Loop with TWO Shape 4 exits AND a Shape 3 bottom test (all leaving to DONE),
-    // tested with split across all three exits, all leaving at exit 1, and none leaving early.
+    // A loop with two ways out and a bottom test, all leaving to DONE.
     for (const auto& [init_code, expect_fn, label] : std::vector<std::tuple<std::string, std::function<uint32_t(uint32_t)>, std::string>>{
              {"mov %a, %lane",
               [](uint32_t l) {
@@ -1030,7 +988,7 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
         require_lanes(gmem_lanes(*run.machine, 0), expect_fn, label);
     }
 
-    // Nested divergent loops: Shape 4 inside Shape 3 (peak stack depth 3).
+    // A loop with a way out at the top inside a loop tested at the bottom.
     {
         const auto run = run_divergent(R"(
             sread %lane, LANE_ID
@@ -1062,7 +1020,7 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
             "shape 4 inside shape 3");
     }
 
-    // Divergent if/else inside a uniform loop, plus allowed uniform ALU & ur2r inside an arm.
+    // An if / else inside a uniform loop, with uniform arithmetic and ur2r in its arms.
     {
         const auto run = run_divergent(R"(
             sread %lane, LANE_ID
@@ -1093,10 +1051,9 @@ TEST(Divergence, lowered_nesting_and_multi_exit_loop) {
     }
 }
 
-// A branch from an arm to the join the arm runs into anyway is the same as running into
-// it, whatever label it names: the `bra JOIN` generated code ends every arm with, a
-// per-lane branch (an if inside, ending at the same join), a loop's way out. Each with
-// lanes split, all taken and none taken.
+// A branch from an arm to the join the arm runs into anyway: a closing `bra JOIN`, a per-lane
+// branch (an if inside, ending at the same join), a loop's way out. Each with lanes split, all
+// taken and none taken.
 TEST(Divergence, branch_from_an_arm_to_its_own_join) {
     const auto check_clean = [](const DivergentRun& run, uint32_t max_peak, const std::string& what) {
         require_eq(run.machine->divergence_depth(0), 0u, what + ": stack depth at halt");
@@ -1152,8 +1109,7 @@ TEST(Divergence, branch_from_an_arm_to_its_own_join) {
             "if, bra JOIN mid-arm, limit " + n);
     }
 
-    // A per-lane branch to the arm's own join: an if inside the arm that ends where the
-    // arm does. Outer taken below `a`, inner taken below `b`.
+    // An if inside the arm that ends where the arm does: outer taken below `a`, inner below `b`.
     for (const auto& [a, b] : std::vector<std::pair<uint32_t, uint32_t>>{{4u, 8u}, {16u, 0u}, {0u, 16u}, {0u, 0u}}) {
         const std::string what = "outer below " + std::to_string(a) + ", inner below " + std::to_string(b);
         const std::string preds =
@@ -1214,8 +1170,8 @@ TEST(Divergence, branch_from_an_arm_to_its_own_join) {
     }
 }
 
-// Sixteen lanes leaving a Shape 4 loop one per trip: peak stack depth stays 2
-// (well within the canonical profile's 8-entry stack).
+// Sixteen lanes leaving a loop by its way out at the top, one per trip: the stack's peak depth
+// does not grow with the lanes that have left.
 TEST(Divergence, sixteen_lanes_leave_shape4_one_per_trip) {
     const auto run = run_divergent(R"(
         sread %lane, LANE_ID
@@ -1236,8 +1192,9 @@ TEST(Divergence, sixteen_lanes_leave_shape4_one_per_trip) {
     require_lanes(gmem_lanes(*run.machine, 0), [](uint32_t lane) { return lane; }, "each lane's exit trip");
 }
 
-// Single source of truth for requires_uniform_mask, plus compile errors for
-// every uniform-mask instruction, halt (explicit and EOF), and stack overflow.
+// Which opcodes need every lane active (requires_uniform_mask), and qtxc's errors where lanes
+// may be split: each such instruction, a halt (written or the end of the file), and nesting
+// deeper than the divergence stack.
 TEST(Divergence, requires_uniform_mask_and_compile_errors) {
     using nanosm::Opcode;
     for (const auto op : {Opcode::bra_uni, Opcode::r2ur, Opcode::ldg_uni, Opcode::lds_uni,
@@ -1264,7 +1221,7 @@ TEST(Divergence, requires_uniform_mask_and_compile_errors) {
             what + ": diagnostic leaked internal name: " + msg);
     };
 
-    // Uniform-mask instructions inside a lowered Shape 1 arm (line 6 in each snippet).
+    // Each instruction that needs every lane active, as the last line of an if's arm.
     const std::string arm_prefix =
         ".param u32 P\n"
         ".param desc D\n"
@@ -1300,7 +1257,7 @@ TEST(Divergence, requires_uniform_mask_and_compile_errors) {
         expect_no_internal(msg, stmt);
     }
 
-    // Uniform-mask instruction inside a divergent loop body (including header/test).
+    // The same inside a per-lane loop, in its body and before its test.
     {
         const auto msg = error_of<nanosm::SimError>([&] {
             (void)nanosm::compile_qtx(
@@ -1332,7 +1289,7 @@ TEST(Divergence, requires_uniform_mask_and_compile_errors) {
         require_mentions(bra_uni_loop, {"line 6:", "@p1 bra.uni DONE", "requires every lane active"}, "bra.uni in loop");
     }
 
-    // Explicit halt in Shape 1, Shape 2 Arm 1, Shape 2 Arm 2, and inside an if in a loop.
+    // A written halt in an if's arm, in each arm of an if / else, and in an if inside a loop.
     for (const auto& [src, expected_line, what] : std::vector<std::tuple<std::string, std::string, std::string>>{
              {"sread %l, LANE_ID\nsetp.lt.u32 p0, %l, 8\n@p0 bra J\nhalt\nJ: halt\n", "line 4:", "halt in shape 1"},
              {"sread %l, LANE_ID\nsetp.lt.u32 p0, %l, 8\n@p0 bra E\nmov %x, 1\nhalt\nE: mov %x, 2\nJ: halt\n",
@@ -1346,7 +1303,7 @@ TEST(Divergence, requires_uniform_mask_and_compile_errors) {
         expect_no_internal(msg, what);
     }
 
-    // Implicit EOF halt inside a dangling split arm.
+    // The end of the file inside an arm.
     {
         const auto msg = error_of<nanosm::SimError>([&] {
             (void)nanosm::compile_qtx(
@@ -1365,7 +1322,7 @@ TEST(Divergence, requires_uniform_mask_and_compile_errors) {
         expect_no_internal(msg, "EOF halt");
     }
 
-    // Stack depth checks: depth 3 under stack=2, depth 10 under stack=8, depth 2 under stack=1.
+    // Nesting deeper than the profile's divergence stack, on small stacks and on the canonical one.
     {
         auto depth2 = profile;
         depth2.core_divergence_stack_entries = 2;
@@ -1394,7 +1351,6 @@ TEST(Divergence, requires_uniform_mask_and_compile_errors) {
         }, "depth 2 under stack 1");
         require_mentions(msg1, {"line 3:", "@p0 bra J", "depth 2", "core.divergence_stack_entries"}, "depth 2");
 
-        // 5 nested Shape 1 ifs need depth 10 (> canonical 8).
         const auto msg10 = error_of<nanosm::SimError>([&] {
             (void)nanosm::compile_qtx(
                 "sread %l, LANE_ID\n"
@@ -1415,8 +1371,8 @@ TEST(Divergence, requires_uniform_mask_and_compile_errors) {
     }
 }
 
-// Unsupported shapes are refused with the offending line and a pointer to
-// kernels/diverge.qtx, without leaking internal names.
+// A per-lane branch that makes none of the four shapes is refused with its line and a pointer
+// to kernels/diverge.qtx, in the author's names only.
 TEST(Divergence, lowered_shape_refusals) {
     const auto& profile = canonical_profile();
     const auto expect_refusal = [&](const std::string& src, std::initializer_list<std::string_view> needles,
@@ -1428,7 +1384,7 @@ TEST(Divergence, lowered_shape_refusals) {
             what + ": leaked internal name: " + msg);
     };
 
-    // 1. Branch into the middle of an arm (external bra.uni, and Arm 1 -> Arm 2).
+    // 1. A branch into the middle of an arm: a bra.uni from outside, and one from the other arm.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "usread %w, WARP_ID\n"
@@ -1453,8 +1409,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "JOIN: halt\n",
         {"line 5:", "bra MID"}, "jump from arm 1 into middle of arm 2");
 
-    // 2. From the first arm of an if / else to the join, other than by the jump that closes
-    // the arm (a per-lane branch, a jump): it would pass the arm's sync by.
+    // 2. From the first arm of an if / else to the join, other than by the arm's closing jump.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "setp.lt.u32 p0, %l, 8\n"
@@ -1481,7 +1436,7 @@ TEST(Divergence, lowered_shape_refusals) {
         {"line 5:", "bra JOIN", "leaves the first arm of an if / else for the join", "closing jump"},
         "jump from the middle of the first arm to the join");
 
-    // 3. Jump out of two regions at once (per-lane bra out of a nested if, unconditional bra, loop break inside if, multi-loop break, continue).
+    // 3. A branch out of two regions at once: two ifs, an if and the loop round it, two loops.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "setp.lt.u32 p0, %l, 12\n"
@@ -1555,7 +1510,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "DONE: halt\n",
         {"line 7:", "bra LOOP", "leaves more than one divergent region"}, "per-lane continue out of if");
 
-    // 4. Loop with two ways in (multi-entry, two outside edges into one entry, conditional jump into mid-entry).
+    // 4. A loop with two ways in.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "usread %w, WARP_ID\n"
@@ -1596,7 +1551,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "DONE: halt\n",
         {"line 9:", "@p0 bra STEP", "entry cannot hold an ssy"}, "conditional jump into mid-entry loop");
 
-    // 5. Ways out of one loop leaving to different places.
+    // 5. Ways out of one loop that go to different places.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "mov %i, 0\n"
@@ -1612,7 +1567,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "halt\n",
         {"line 8:", "@p0 bra HEAD", "different target than line 5"}, "loop exits to different places");
 
-    // 6. Backward per-lane branch not exiting a loop (two back-edges to one header).
+    // 6. Two per-lane branches back to one loop head.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "mov %i, 0\n"
@@ -1625,7 +1580,7 @@ TEST(Divergence, lowered_shape_refusals) {
         "DONE: halt\n",
         {"line 6:", "@p1 bra HEAD", "not one of the four divergent branch shapes"}, "inner back-edge to shared header");
 
-    // 7. Non-per-lane loop exit (@!PT bra HEAD falling through to DONE) cannot bypass sync.
+    // 7. A loop closed by `@!PT bra HEAD`, which no lane takes.
     expect_refusal(
         "sread %l, LANE_ID\n"
         "mov %i, 0\n"
@@ -1638,13 +1593,13 @@ TEST(Divergence, lowered_shape_refusals) {
         {"line 7:", "@!PT bra HEAD", "not one of the four divergent branch shapes"}, "@!PT bra loop exit to DONE");
 }
 
-// A kernel with manual ssy/sync beside a plain per-lane bra is left completely
-// as written (no lowering, empty sync_targets); lowered kernels carry exact
-// sync_targets on every inserted sync.
+// A kernel that writes its own ssy / sync beside plain per-lane branches is left as written.
+// Where qtxc writes them, every sync carries the places it can go (sync_targets), and registers
+// can then be shared across two regions in a row.
 TEST(Divergence, manual_ssy_sync_untouched_and_exact_sync_edges) {
     const auto& profile = canonical_profile();
 
-    // Manual ssy/sync around two plain per-lane branches: untouched by lowering.
+    // The kernel's own ssy / sync around two plain per-lane branches.
     const std::string manual_src = R"(
         sread %lane, LANE_ID
         shli  %off, %lane, 2
@@ -1679,7 +1634,7 @@ TEST(Divergence, manual_ssy_sync_untouched_and_exact_sync_edges) {
     require_lanes(gmem_lanes(*manual_run.machine, 0), [](uint32_t l) { return l < 4 ? 30u : l < 8 ? 20u : 10u; },
         "manual ssy/sync beside two per-lane branches");
 
-    // Exact sync_targets on lowered shapes 1, 2, 3 and 4.
+    // Where each sync qtxc writes can go, for the four shapes.
     const auto label_pc = [](const nanosm::AssemblyProgram& prog, const std::string& name) -> std::size_t {
         for (const auto& l : prog.labels) {
             if (l.name == name) return l.instruction_index;
@@ -1699,7 +1654,7 @@ TEST(Divergence, manual_ssy_sync_untouched_and_exact_sync_edges) {
         "sread %l, LANE_ID\nmov %x, 0\nsetp.lt.u32 p0, %l, 8\n@p0 bra JOIN\nmov %x, 1\nJOIN: halt\n", profile);
     require_eq(sync_edges(s1), std::vector<std::vector<std::size_t>>{{label_pc(s1, "JOIN")}}, "shape 1 sync_targets");
 
-    // Shape 2: arm1 sync -> {ELSE, JOIN}; arm2 sync -> {JOIN}.
+    // Shape 2: the first arm's sync -> {ELSE, JOIN}, the second's -> {JOIN}.
     const auto s2 = nanosm::compile_qtx(
         "sread %l, LANE_ID\nsetp.lt.u32 p0, %l, 8\n@p0 bra ELSE\nmov %x, 1\nbra JOIN\nELSE: mov %x, 2\nJOIN: halt\n",
         profile);
@@ -1725,12 +1680,9 @@ TEST(Divergence, manual_ssy_sync_untouched_and_exact_sync_edges) {
     require_eq(s4_edges[0][1], label_pc(s4, "DONE"), "shape 4 sync DONE target");
     require(s4.instructions[s4_edges[0][0]].opcode == nanosm::Opcode::addi, "shape 4 sync B target");
 
-    // Exact sync edges let registers live in an earlier region's taken arm (E0)
-    // die before a later region (E1): under an 18-register RF budget (6 rows x 3
-    // banks), lowered code reuses them, whereas manual over-approximate sync
-    // edges send Region 1's syncs back to E0 and keep Region 0's values live.
+    // Two if / else in a row on a small register file, plain and with their own ssy / sync.
     auto small_rf = profile;
-    small_rf.rf_rows_per_bank = 6; // 3 banks x 6 rows = 18 vector registers for 1 warp
+    small_rf.rf_rows_per_bank = 6;
     std::string reuse_lowered = ".warps 1\nsread %l, LANE_ID\nshli %off, %l, 2\nsetp.lt.u32 p0, %l, 8\n";
     std::string reuse_manual = reuse_lowered;
     for (int region = 0; region < 2; ++region) {
@@ -1857,9 +1809,9 @@ JOIN:
 #endif
 }
 
-// A global load issued inside the first arm of a per-lane if / else and read
-// after the join stays in flight across both arms' syncs; exact answers in
-// split, all-taken, and none-taken runs.
+// A global load issued inside the first arm of a per-lane if / else and read after the join
+// stays in flight across both arms' syncs. Exact answers with lanes split, all taken and none
+// taken.
 TEST(Divergence, sync_schedule_load_in_arm1_read_after_join) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -1924,10 +1876,9 @@ JOIN:
     }
 }
 
-// A per-lane loop keeping a load in flight across its sync, two registers in
-// turn: prologue and loop loads of %a share one depbar, %b takes another, the
-// branch and sync wait for neither, and split / all-taken / none-taken runs
-// produce exact lane sums.
+// A per-lane loop keeping a load in flight across its sync, two registers in turn: the loads
+// of %a before and inside the loop share one depbar, %b takes another, and the branch and the
+// sync wait for neither. Exact lane sums with lanes split, all taken and none taken.
 TEST(Divergence, sync_schedule_per_lane_loop_load_in_flight) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -2027,13 +1978,13 @@ DONE:
     }
 }
 
-// A slow ex2 before a per-lane loop pays its stall once on the entry ssy, not
-// inside the loop; and when consumed after a one-trip loop's exact sync, the
-// loop-entry pass walks through the sync instead of draining at it.
+// An ex2 before a per-lane loop pays its stall once, on the ssy at the loop's entry, and not
+// inside the loop. Read after a one-trip loop, the ssy's stall counts the cycles through the
+// loop's sync and the sync carries none.
 TEST(Divergence, sync_schedule_pre_loop_ex2_paid_outside_per_lane_loop) {
     const auto& profile = canonical_profile();
 
-    // (a) Pre-loop ex2 read inside a per-lane loop: paid on ssy, zero inside.
+    // (a) The ex2 is read inside the loop.
     {
         const std::string source = R"(
 .param u32 MASK
@@ -2097,7 +2048,7 @@ DONE:
         }
     }
 
-    // (b) Pre-loop ex2 read past a one-trip per-lane loop's exact sync and three pads.
+    // (b) The ex2 is read after a one-trip loop's sync and three independent instructions.
     {
         const std::string source = R"(
         sread  %lane, LANE_ID
@@ -2147,12 +2098,12 @@ DONE:
     }
 }
 
-// Forced register reuse across a per-lane if / else on a 6-register profile:
-// Arm 1's load destination and Arm 2's writer share one physical register, Arm 1's
-// sync does not drain, and Arm 2's writer waits on Arm 1's load depbar.
+// Forced register reuse across a per-lane if / else on a small register file: the first arm's
+// load destination and the second arm's writer share one register, the first arm's sync waits
+// for nothing, and the second arm's writer waits for the first arm's load.
 TEST(Divergence, sync_schedule_forced_reuse_in_arm2_waits_for_arm1_load) {
     auto small = canonical_profile();
-    small.rf_rows_per_bank = 2; // 6 vector registers for 1 warp
+    small.rf_rows_per_bank = 2;
     const std::string source = R"(
 .warps 1
 .param u32 LIMIT

@@ -1,8 +1,6 @@
-// qtx's memory objects (src/qtxc/objects.cpp, expressions.cpp; docs/qtx.md
-// "Memory"): `.shmem` / `.tmem` name a piece of the kernel's own memory and
-// qtxc places it; constants are expressions; ld.param reads a parameter.
-// Smoke tests: objects land where the rule says and the code reaches them
-// by name, an overlay lies on what it lists, and the refusals read well.
+// qtx's memory objects (docs/qtx.md, "Memory"): where qtxc places `.shmem` and `.tmem` objects,
+// how the code reaches them by name, overlays, constant expressions, ld.param, and what is
+// refused.
 #include "test_support.hpp"
 
 #include "image.hpp"
@@ -36,9 +34,9 @@ nanosm::MbarState mbar_at(const nanosm::Machine& machine, uint32_t address) {
 
 } // namespace
 
-// Objects are placed one after another, each on its alignment; the code
-// reaches them by name, element and property; a parameter is read with
-// ld.param; assembly carries the objects with their addresses.
+// Objects are placed one after another, each on its alignment. The code reaches them by name,
+// element and property, a parameter is read with ld.param, and assembly carries the objects
+// with their addresses.
 TEST(Memory, objects_place_and_compute) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -69,15 +67,12 @@ TEST(Memory, objects_place_and_compute) {
     require(buf.address == 640 && buf.stride == 64, "a plain buffer starts on the next multiple of 64");
     require(acc.tmem && acc.address == 0 && acc.size == 48 && acc.stride == 64 && acc.alignment == 32,
         "a tmem tile is in words, on four of its rows, its stride padded to that");
-    // The launch flag: ld.param waits at its lds.uni, the read (the umov
-    // before it only loads the parameter's address, and goes ahead); an
-    // instruction that names an object does not, whatever the expression.
+    // Of an ld.param only the lds.uni waits on the launch flag. Naming an object waits on none.
     for (std::size_t index = 0; index < program.instructions.size(); ++index) {
         const bool reads_param = program.instructions[index].opcode == nanosm::Opcode::lds_uni;
         require((program.named_flags[index] != 0) == reads_param,
             "launch-flag wait on the wrong instruction: " + program.instructions[index].text);
     }
-    // Assembly carries each object with its address and reads back to the same kernel.
     const auto text = nanosm::emit_asm(program);
     require(text.find(".shmem BUF[2], bytes=64, align=64, at=640") != std::string::npos &&
             text.find(".tmem ACC[2], rows=6, cols=8, align=32, at=0") != std::string::npos,
@@ -95,14 +90,13 @@ TEST(Memory, objects_place_and_compute) {
         "BUF[1] after a store through [%byte + BUF[1]]");
     require_lanes(machine, number_of(kernel.register_names, "back"), [](uint32_t lane) { return 1000 + lane; },
         "a load through [%byte + BUF[1]]");
-    // 256 / 64 + 6 + (128 >> 4) + 64 + 48
     require(machine.read_ureg(0, number_of(kernel.register_names, "u")) == 4 + 6 + 8 + 64 + 48,
         "a constant expression over elements and properties");
     require(machine.read_ureg(0, number_of(kernel.register_names, "a")) == 64, "a tmem element's address");
 }
 
-// over= lays an object on the ones it lists; the first of them takes the
-// overlay's alignment before anything is placed.
+// over= lays an object on the ones it lists. The first of them takes the overlay's alignment
+// before anything is placed.
 TEST(Memory, overlay) {
     const auto& profile = canonical_profile();
     const std::string objects = R"(
@@ -173,8 +167,7 @@ TEST(Memory, refusals) {
 // Edge cases of placement, names and constant expressions.
 TEST(Memory, placement_and_name_edge_cases) {
     const auto& profile = canonical_profile();
-    // 1. An overlay may use its targets up to the last one's own size, not its
-    // stride: the padding after an object belongs to whoever is declared next.
+    // 1. An overlay may use its targets up to the last one's own size, not its stride.
     qtx_refused(".shmem A, bytes=4\n.shmem B, bytes=4, align=4\n.shmem V, bytes=8, align=4, over=A\nhalt\n",
         "it needs 8 bytes and the objects it lies over have 4", "an overlay reaching into the next object");
     const std::string padded = ".shmem A, bytes=100, align=64\n.shmem B, bytes=64, align=4\n";
@@ -183,22 +176,20 @@ TEST(Memory, placement_and_name_edge_cases) {
     {
         const auto program = nanosm::compile_qtx(
             padded + ".shmem Y, bytes=164, align=4, over=A, B\n"
-                     ".shmem E[2], bytes=100, align=64\n"              // 192 and 320: a stride of 128
+                     ".shmem E[2], bytes=100, align=64\n"
                      ".shmem Z, bytes=228, align=4, over=E[0], E[1]\nhalt\n", profile);
         require(object_of(program.objects, "B").address == 100 && object_of(program.objects, "Y").address == 0,
             "an overlay over an object and the one declared right after it");
         require(object_of(program.objects, "Z").address == 192,
             "an overlay over two elements of one array, listed one by one");
     }
-    // 2. Names beginning qtxc_ are the compiler's (ld.param's register, its
-    // copies): a writer's use is refused (it would share the register).
+    // 2. Names beginning qtxc_ are the compiler's: a kernel's use of one is refused.
     qtx_refused(".param u32 VALUE\numov %qtxc_param, 123\nld.param.u32 %x, [VALUE]\nhalt\n",
         "%qtxc_param: names beginning %qtxc_ are qtxc's own", "a writer's register named like ld.param's");
     qtx_refused(".reg %qtxc_copy<8>\nhalt\n", "names beginning %qtxc_ are qtxc's own", "a group named like qtxc's copies");
     qtx_refused("mov %a, 1\nsetp.ne.u32 %qtxc_p, %a, 0\nhalt\n", "names beginning %qtxc_ are qtxc's own",
         "a predicate with qtxc's prefix");
-    // ... also read as a source where a uniform register may go, before or
-    // after an ld.param has named it (each source slot).
+    // Also when read in a source slot that takes a uniform register, before or after an ld.param.
     for (const std::string read : {"add %ans, %v, %qtxc_param", "add %ans, %qtxc_param, %v",
              "fma %ans, %v, %v, %qtxc_param"}) {
         const std::string load = "ld.param.u32 %x, [N]\n";
@@ -207,8 +198,7 @@ TEST(Memory, placement_and_name_edge_cases) {
         qtx_refused(before, "%qtxc_param: names beginning %qtxc_ are qtxc's own", "'" + read + "' before an ld.param");
         qtx_refused(after, "%qtxc_param: names beginning %qtxc_ are qtxc's own", "'" + read + "' after an ld.param");
     }
-    // 3. Nothing wraps: a product is checked before it is made, and an
-    // array's extent is 64 bits wide until it has been checked to fit.
+    // 3. Nothing wraps: a constant or an array's extent past its range is refused.
     qtx_refused(".equ N, (1 << 32) * (1 << 32)\nhalt\n", "the value is out of range", "a product past 64 bits");
     qtx_refused("umov %a, (1 << 32) << 32\nhalt\n", "the value is out of range", "a shift past 64 bits");
     qtx_refused(".shmem BIG[1024], bytes=1 << 22\n.shmem NEXT, bytes=64\nhalt\n",
@@ -247,10 +237,8 @@ TEST(Memory, placement_and_name_edge_cases) {
     qtx_refused(".reg %v<N>\nhalt\n", ".reg %v<N>: bad count (unknown name 'N')", "a group count that is no constant");
 }
 
-// `.equ XX, X` is another name for section X: an instruction that names XX
-// waits on X's launch flag like one that names X (with no wait it would read
-// zeros when the sanitizer is off, and PANIC when it is on). A chain of such
-// lines too.
+// `.equ XX, X` is another name for section X: an instruction that names XX, or an alias of XX,
+// waits on X's launch flag and so reads the parameter after it has landed.
 TEST(Memory, section_alias_waits_on_its_flag) {
     for (const std::string name : {"X", "XX", "XXX"}) {
         auto launch = launch_warps(1);
@@ -264,13 +252,9 @@ TEST(Memory, section_alias_waits_on_its_flag) {
     }
 }
 
-// A launch flag is waited on only where some path may not have named its
-// section yet. Four sections, so the flags are sb5, sb4, sb3 and sb2 (B) and
-// two ldg.v8 after a branch need a third depbar. With B named before the
-// branch, `umov %m, B` after the loads waits for nothing (B's flag is known
-// landed on every path, its counter an ordinary one). With one path to the
-// loads skipping that, it waits on B's flag, and on no load's depbar. Both
-// copy IN to OUT and complete B's phase.
+// A launch flag is waited on only where some path may not have named its section yet: a umov
+// naming a barrier after a branch waits for nothing when every path named it before, and on its
+// flag (and on no load's depbar) when one path skipped that. Both kernels run right.
 TEST(Memory, launch_flag_known_landed_across_a_branch) {
     const auto& profile = canonical_profile();
     for (const bool skip : {false, true}) {
@@ -331,9 +315,8 @@ GO:     sread  %lane, LANE_ID
     }
 }
 
-// `.mbar NAME[C]` is one section of C barriers, element i at NAME + 8 i and
-// written NAME[i]; naming any of it waits for the whole array, and an index
-// past its end is refused.
+// `.mbar NAME[C]` is one section of C barriers, with element i written NAME[i]. Naming any of
+// it waits for the whole array, and an index past its end is refused.
 TEST(Memory, mbar_array) {
     const auto& profile = canonical_profile();
     const auto kernel = compile(R"(

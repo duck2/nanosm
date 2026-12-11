@@ -1,5 +1,5 @@
-// Machine-level basics: nonblocking lds, bank rounds, the device profile (validation, its optional fields, the
-// stamp a kernel carries), the instruction words' reserved bits, the trace.
+// Machine-level basics: nonblocking lds, bank rounds, the device profile (validation, optional
+// fields, the stamp a kernel carries), the instruction words' reserved bits, the trace.
 #include "test_support.hpp"
 
 #include "image.hpp"
@@ -16,13 +16,9 @@ std::string replaced(std::string text, const std::string& from, const std::strin
     return text.replace(found, from.size(), to);
 }
 
-// An optional profile field: the canonical JSON declares `canonical`;
-// absent, it defaults to the same value (same fingerprint); negative,
-// fractional and values outside [low, high] are refused by parsing, and 0 by
-// validation when low is above 0; another value changes the fingerprint
-// (`make_valid` adjusts that other profile where the value alone breaks a
-// rule between fields; the comparison is then with the canonical profile
-// under the same adjustment, so the field is the only difference).
+// An optional profile field: the canonical JSON declares it, its default is that value, its
+// range is enforced and it is in the fingerprint. `make_valid` adjusts a profile where the
+// field's other value alone would break a rule between fields.
 void check_optional_field(const char* section, const char* field, uint32_t canonical,
     uint32_t nanosm::DeviceProfile::*member, uint32_t low = 1, uint32_t high = 64,
     const std::function<void(nanosm::DeviceProfile&)>& make_valid = {}) {
@@ -58,10 +54,8 @@ void check_optional_field(const char* section, const char* field, uint32_t canon
         name + " was omitted from the profile fingerprint");
 }
 
-// A test that must write a file writes it here: the system temp directory
-// plus this process's id and a per-process counter, so overlapping runs of
-// this binary (ctest -j, the sanitizer ON/OFF twin, build and build_nosan at
-// once) never share a path. The file is removed when the object goes away.
+// A file in the system temp directory under a path no other run of this binary shares, removed
+// when the object goes away.
 class ScratchFile {
 public:
     explicit ScratchFile(const std::string& stem) {
@@ -96,9 +90,8 @@ nlohmann::json canonical_document() {
 
 } // namespace
 
-// Lane-strided addresses keep each lds at one round (one lane per bank), so
-// port A does not block the second lds: it issues the cycle after the first,
-// and the consumer waits on its depbar.
+// A second lds issues the cycle after the first instead of waiting for it, and the consumer of
+// the two loads waits on its depbar.
 TEST(Machine, lds_is_nonblocking_and_depbar_waits) {
     const auto program = qtx_program(R"(
         sread r0, LANE_ID
@@ -125,9 +118,8 @@ TEST(Machine, lds_is_nonblocking_and_depbar_waits) {
         "consumer never stalled on its depbar mask");
 }
 
-// Sixteen lanes on one bank take sixteen rounds, one lane a round, whether
-// they read one word (uniformity is declared with lds.uni, never detected) or
-// sixteen words 64 bytes apart; every lane gets its word.
+// Every lane on one bank is served one lane a round, whether the lanes read one word or
+// different words of the bank. Every lane gets its word.
 TEST(Machine, bank_conflict_serializes) {
     struct Row {
         std::string what;
@@ -150,10 +142,9 @@ TEST(Machine, bank_conflict_serializes) {
     }
 }
 
-// A default-constructed profile carries no ISA timing and is refused; an
-// invalid profile is refused before the machine allocates anything; an
-// allocation the host cannot make is a PANIC; a key the parser does not read
-// is refused by name.
+// A default-constructed or invalid profile is refused before the machine allocates anything,
+// an allocation the host cannot make is a PANIC, and an unknown key or a section that is not
+// an object is refused by name.
 TEST(Machine, profile_is_validated_before_machine_allocation) {
     nanosm::DeviceProfile defaults;
     require(defaults.timing.alu == 0 && defaults.timing.fadd == 0, "profile inherited ISA timing defaults");
@@ -183,8 +174,7 @@ TEST(Machine, profile_is_validated_before_machine_allocation) {
     inner["shmem"]["bogus_field"] = 1;
     expect_error<nanosm::ProfileError>([&] { (void)nanosm::parse_device_profile(inner.dump()); },
         {"unknown key 'bogus_field' in section 'shmem'"}, "an unknown key in a section");
-    // A section present as anything but an object is refused by name, an
-    // optional one (urf) as much as a required one (sfu).
+    // An optional section (urf) and a required one (sfu).
     const std::vector<std::pair<const char*, nlohmann::json>> not_objects = {
         {"urf", nullptr},
         {"urf", 42},
@@ -200,12 +190,11 @@ TEST(Machine, profile_is_validated_before_machine_allocation) {
     }
 }
 
-// Every optional profile field: the canonical JSON declares it, its default is
-// the canonical value, its range is enforced, and it is in the fingerprint.
+// Every optional profile field: the canonical JSON declares it, its default is the canonical
+// value, its range is enforced, and it is in the fingerprint.
 TEST(Machine, optional_profile_fields) {
     using P = nanosm::DeviceProfile;
-    // A slower RF or URF read, or a slower uniform ALU, needs a longer urf
-    // issue_to_port_cycles (the uniform write port's offset covers every writer).
+    // A slower RF or URF read, or a slower uniform ALU, needs a later uniform write port.
     const auto later_uniform_port = [](P& profile) { profile.urf_issue_to_port_cycles = 4; };
     check_optional_field("rf", "read_latency_cycles", 2, &P::rf_read_latency_cycles, 1, 8, later_uniform_port);
     check_optional_field("rf", "write_depth_cycles", 2, &P::rf_write_depth_cycles, 1, 8);
@@ -231,8 +220,8 @@ TEST(Machine, optional_profile_fields) {
     check_optional_field("core", "launch_flags", 4, &P::core_launch_flags, 1, 6);
 }
 
-// A kernel carries the name and fingerprint of the profile it was scheduled
-// for; the assembler and the machine refuse it under another profile.
+// A kernel carries the name and fingerprint of the profile it was scheduled for. The assembler
+// and the machine refuse it under another profile.
 TEST(Machine, profile_stamp_rejects_mismatch) {
     const auto& profile = canonical_profile();
     const auto assembly = nanosm::emit_asm(qtx_program("mov r0, 1\nhalt", profile));
@@ -248,9 +237,8 @@ TEST(Machine, profile_stamp_rejects_mismatch) {
         {"does not match simulator"}, "a kernel for another profile in the simulator");
 }
 
-// The stamp is also the instruction set's revision (src/isa.hpp
-// isa_revision): a kernel stamped for another revision, in assembly, hex or a
-// saved launch image, is refused under the same profile.
+// The stamp also holds the instruction set's revision: a kernel stamped for another revision,
+// in assembly, hex or a saved launch image, is refused under the same profile.
 TEST(Machine, isa_revision_in_the_stamp) {
     const auto& profile = canonical_profile();
     const auto here = nanosm::device_profile_fingerprint(profile);
@@ -271,9 +259,8 @@ TEST(Machine, isa_revision_in_the_stamp) {
         {"does not match simulator"}, "a launch image for another revision");
 }
 
-// A bit a word's form does not define (src/isa.hpp reserved_bit) is refused
-// at kernel load, from hex and from a launch image, naming the pc and the
-// bit. The bits each form does define are accepted.
+// A bit a word's form does not define is refused at kernel load, from hex and from a launch
+// image, naming the pc and the bit. The bits each form does define are accepted.
 TEST(Machine, reserved_bits_refused) {
     const auto& profile = canonical_profile();
     const auto kernel = compile("mov r0, 1\nex2 r1, r0\nhalt\n", profile);
@@ -297,15 +284,13 @@ TEST(Machine, reserved_bits_refused) {
         {needles[0], needles[1]}, "a stray bit in a launch image");
 
     const auto word_of = [](nanosm::Opcode opcode) { return uint64_t{static_cast<uint8_t>(opcode)} << 56; };
-    // Reserved: add's bits 1..13, fma's 1..5, mbar.arrive's second register
-    // field, anything in a nop's payload.
+    // Reserved: add's and fma's spare low bits, mbar.arrive's second register, a nop's payload.
     require(nanosm::reserved_bit(word_of(nanosm::Opcode::add) | 2) == 1u, "add bit 1");
     require(nanosm::reserved_bit(word_of(nanosm::Opcode::add) | (1u << 13)) == 13u, "add bit 13");
     require(nanosm::reserved_bit(word_of(nanosm::Opcode::fma) | (1u << 5)) == 5u, "fma bit 5");
     require(nanosm::reserved_bit(word_of(nanosm::Opcode::mbar_arrive) | (1u << 22)) == 22u, "mbar.arrive bit 22");
     require(nanosm::reserved_bit(word_of(nanosm::Opcode::nop) | (uint64_t{1} << 37)) == 37u, "nop bit 37");
-    // Defined: the U bit, fma's addend, the mma.async spacings, umov's 32-bit
-    // word, a tma's descriptor field, an atomic's offset, the control fields.
+    // Defined: the whole payload of these forms, the U bit, fma's addend, the control fields.
     const uint64_t payload = (uint64_t{1} << 38) - 1;
     for (const auto opcode : {nanosm::Opcode::umovi, nanosm::Opcode::tma_load_4d, nanosm::Opcode::atom_add_uni,
              nanosm::Opcode::addi, nanosm::Opcode::sts, nanosm::mma_opcode(0, false)}) {
@@ -320,9 +305,8 @@ TEST(Machine, reserved_bits_refused) {
         "a control field taken for reserved");
 }
 
-// A word whose opcode the instruction set does not have is refused at kernel
-// load, naming the pc, whatever its predicate field: an all-zero word and one
-// with PT and no depbar.
+// A word whose opcode the instruction set does not have is refused at kernel load and from
+// hex, naming the pc, whatever its predicate field.
 TEST(Machine, unknown_opcode_refused) {
     const auto& profile = canonical_profile();
     const auto kernel = compile("mov r0, 1\nmov r0, 2\nhalt\n", profile);
@@ -339,11 +323,9 @@ TEST(Machine, unknown_opcode_refused) {
     }
 }
 
-// Every opcode of the set (the mma.async block's on the profile's shapes):
-// an instruction of it encodes to a word that decodes back to it, and the
-// word's text with its control fields assembles back to the same word. (A
-// branch's text names a displacement, which assembly writes as a label: its
-// word is checked by decode alone.)
+// Every opcode of the set: an instruction of it encodes to a word that decodes back to it, and
+// the word's text with its control fields assembles back to the same word. A branch, which
+// assembly writes with a label, is checked by decode alone.
 TEST(Machine, every_opcode_round_trips) {
     using namespace nanosm;
     const auto& profile = canonical_profile();
@@ -409,9 +391,8 @@ TEST(Machine, trace_attribution_and_limit) {
     require(trace.truncated(), "timeline limit did not report truncation");
 }
 
-// Complete 'X' slices that partially overlap on one tid are ambiguous to nest
-// and trigger Perfetto's slice_spill_overlapping_complete_event; overlapping
-// lifetimes ship as async begin/end pairs instead.
+// Commands whose lifetimes overlap are written to the Perfetto trace as async begin / end
+// pairs: no two complete slices overlap on one track.
 TEST(Machine, perfetto_overlapping_commands_are_async) {
     auto launch = launch_warps(2);
     image_bytes(launch.gmem_image, 128);
@@ -438,8 +419,7 @@ TEST(Machine, perfetto_overlapping_commands_are_async) {
         if (ph == "b") ++begins;
         if (ph == "e") ++ends;
         if (ph != "X") continue;
-        // The exact cycle integers from args: spans recomputed from the
-        // floating-point ts/dur pair show 1-ULP overlaps that do not exist.
+        // The cycles from args: the floating-point ts and dur show overlaps that do not exist.
         const auto start = event.at("args").at("start_cycle").get<uint64_t>();
         const auto duration = event.at("args").at("duration_cycles").get<uint64_t>();
         spans[event.at("tid").get<uint64_t>()].emplace_back(start, start + duration);

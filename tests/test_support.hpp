@@ -51,9 +51,8 @@ inline void require(bool condition, const std::string& message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-// A value as a failure message shows it: integers in decimal (and in hex from
-// 0x10000 up, where they are usually bit patterns), anything else as
-// GoogleTest prints it.
+// A value as a failure message shows it: integers in decimal (large ones in hex too), anything
+// else as GoogleTest prints it.
 template <typename T>
 std::string shown(const T& value) {
     if constexpr (std::is_same_v<T, bool>) {
@@ -71,8 +70,7 @@ std::string shown(const T& value) {
     }
 }
 
-// actual == expected; a failure says `what`, both values, then `context` (an
-// issue log, say).
+// actual == expected. A failure says `what`, both values, then `context` (an issue log, say).
 template <typename Actual, typename Expected>
 void require_eq(const Actual& actual, const Expected& expected, const std::string& what, const std::string& context = {}) {
     if (!(actual == expected)) {
@@ -122,11 +120,9 @@ inline void require_mentions(
 
 // ---- Errors: refused profiles, kernels, launches and machine PANICs ----
 
-// The text of the error `action` throws: a ProfileError or a SimError (the
-// profile parser and validation, qtxc, the assembler, kernel load, the
-// machine), or only `Error` when one is named. `action` returning normally is
-// a test failure naming `what`. A failed require inside `action` is not
-// caught.
+// The text of the error `action` throws: a ProfileError or a SimError, or only `Error` when
+// one is named. `action` returning normally is a test failure naming `what`. A failed require
+// inside `action` is not caught.
 template <typename Error = void, typename Action>
 std::string error_of(Action&& action, const std::string& what) {
     if constexpr (std::is_void_v<Error>) {
@@ -170,9 +166,8 @@ inline void expect_panic(
     require_mentions(panic_of(machine, what), needles, what);
 }
 
-// Every tick-by-tick loop here ticks through this: a machine that stops making
-// progress fails its test at the cap instead of hanging the binary (with the
-// sanitizer compiled out, a bug it would have caught can loop forever).
+// Every tick-by-tick loop ticks through this: a machine that stops making progress fails its
+// test at the cap instead of hanging the binary.
 inline constexpr uint64_t test_cycle_cap = 200000;
 
 inline void tick_capped(nanosm::Machine& machine) {
@@ -267,9 +262,8 @@ inline void write_rank1_tma(std::vector<uint8_t>& shmem, uint32_t descriptor_add
     write_mbar(shmem, mbar_address, mbar_state(1, 0, static_cast<int32_t>(elements * 4)));
 }
 
-// A tma's uniform-register operands as assembly: the buffer's shared address
-// into ur`buffer_ur`, the barrier's into ur`barrier_ur`, and the coordinates
-// into ur`coordinate_ur` onwards. umov takes any 32-bit word.
+// A tma's uniform-register operands as assembly: the buffer's shared address into
+// ur`buffer_ur`, the barrier's into ur`barrier_ur`, the coordinates into ur`coordinate_ur` on.
 inline std::string tma_operands_asm(uint32_t buffer_ur, uint32_t buffer, uint32_t barrier_ur, uint32_t barrier,
     uint32_t coordinate_ur, const std::vector<int32_t>& coordinates = {0}) {
     std::string text = "umov ur" + std::to_string(buffer_ur) + ", " + std::to_string(buffer) + "\n" +
@@ -280,10 +274,9 @@ inline std::string tma_operands_asm(uint32_t buffer_ur, uint32_t buffer, uint32_
     return text;
 }
 
-// One one-dimensional TMA command at fixed addresses: its descriptor at 5120
-// (`bytes` at gmem 0) and its mbar at 4104 expecting those bytes. The kernel's
-// "tma.load.1d [ur10], [5120, ur8], [ur11]" (or the tma.store.1d form) takes
-// its operands from one_tma_operands.
+// One one-dimensional TMA command at fixed addresses: its descriptor (`bytes` at the start of
+// gmem) and its mbar expecting those bytes. The kernel's tma.load.1d or tma.store.1d takes its
+// operands from one_tma_operands.
 inline std::function<void(std::vector<uint8_t>&)> one_tma_image(uint32_t bytes) {
     return [=](std::vector<uint8_t>& shmem) {
         write_tma_descriptor(shmem, 5120, plain_tma_1d(bytes / 4));
@@ -291,19 +284,14 @@ inline std::function<void(std::vector<uint8_t>&)> one_tma_image(uint32_t bytes) 
     };
 }
 
-// one_tma_image's command's operands, its buffer at shmem `shared`: ur10 the
-// buffer, ur11 the mbar (4104), ur8 the coordinate (0).
+// The operands of one_tma_image's command as assembly, its buffer at shmem `shared`.
 inline std::string one_tma_operands(uint32_t shared) {
     return tma_operands_asm(10, shared, 11, 4104, 8);
 }
 
-// The swizzle64 layout (src/layout.hpp), written out independently of the
-// production functions: byte `byte`
-// of row `row` of a tile at `base` (a multiple of the spacing and of 64)
-// whose rows are `spacing` bytes apart. The row stays whole at base + row x
-// spacing; the row number that shuffles it is the unshuffled address's own,
-// (base + row x spacing + byte) / spacing: the piece slot is XORed with it
-// among a row's own slots, the word with (that row / 4) & 3.
+// The swizzle64 layout (docs/tensor-core.md), written out independently of the production
+// functions: where byte `byte` of row `row` is stored, in a tile at `base` whose rows are
+// `spacing` bytes apart.
 inline uint32_t reference_swizzle64(uint32_t base, uint32_t spacing, uint32_t row, uint32_t byte) {
     const uint32_t natural = base + row * spacing + byte;
     const uint32_t absolute_row = natural / spacing;
@@ -316,17 +304,9 @@ inline uint32_t reference_swizzle64(uint32_t base, uint32_t spacing, uint32_t ro
 
 // ---- Kernels ----
 
-// Most test kernels are written at the level of physical registers (r5,
-// ur3): they pin cycle counts that depend on which bank a register is in.
-// qtx takes names only, so a kernel written that way is renamed here, r5 ->
-// %r5 and ur3 -> %ur3, with one group declared for each file (`.reg %r<N>`,
-// `.ureg %ur<M>`, appended, so line numbers stay). A group's members keep
-// their distances and a lone group starts at number 0, so %r5 is r5 again;
-// compile() checks that it is. A kernel written with %names passes through
-// unchanged. renamed: whether anything was. A renamed kernel is a bare one
-// that pokes the machine and may read registers nothing wrote, so it compiles
-// without qtxc's check for reads of unwritten names; a kernel with %names is
-// checked like anyone's.
+// A test kernel written in physical registers (r5, ur3) is renamed for qtx, r5 -> %r5 and
+// ur3 -> %ur3, with one group declared for each file so that every name gets its own number
+// back. A kernel written with %names passes through unchanged. `renamed`: whether anything was.
 inline std::string name_raw_registers(
     std::string_view source, const nanosm::DeviceProfile& profile, bool* renamed = nullptr) {
     static const std::regex raw(R"(\b([uU]?)[rR]([0-9]+)\b)");
@@ -349,8 +329,7 @@ inline std::string name_raw_registers(
     if (renamed != nullptr) *renamed = max_vector >= 0 || max_uniform >= 0;
     if (max_vector < 0 && max_uniform < 0) return text;
     if (result.empty() || result.back() != '\n') result += '\n';
-    // Room for a v8's eight registers and a tma's four coordinates after the
-    // highest one named.
+    // Room for a v8's registers and a tma's coordinates after the highest one named.
     if (max_vector >= 0) {
         result += ".reg %r<" + std::to_string(std::max(max_vector + 1, std::min(max_vector + 8, 256))) + ">\n";
     }
@@ -381,8 +360,8 @@ inline nanosm::Kernel compile(
     return kernel;
 }
 
-// nanosm::compile_qtx for a test kernel (renamed as above): the scheduled
-// program, for a test that looks at stalls, depbars and waits.
+// nanosm::compile_qtx for a test kernel (renamed as above): the scheduled program, for a test
+// that looks at stalls, depbars and waits.
 inline nanosm::AssemblyProgram qtx_program(
     std::string_view source, const nanosm::DeviceProfile& profile = canonical_profile()) {
     bool renamed = false;
@@ -408,22 +387,16 @@ inline std::string hand_asm(const nanosm::DeviceProfile& profile, const std::str
     return text;
 }
 
-// Hand assembly with the fixed-latency stalls its register and predicate
-// dependencies need under `profile` (src/timing.hpp, the distances qtxc
-// schedules with): every authored stall is kept when it is at least that,
-// raised when not; depbars and waits stay as written.
+// Hand assembly with the stalls its register and predicate dependencies need under `profile`:
+// an authored stall is kept when it is at least that and raised when not. Depbars and waits
+// stay as written.
 inline nanosm::Kernel hand_assemble(const std::string& text, const nanosm::DeviceProfile& profile) {
     return nanosm::schedule_fixed_stalls(nanosm::assemble_asm(text, profile), profile);
 }
 
-// A divergent region: `body` runs with only
-// the lanes of `mask` active; the others wait on the divergence stack. An
-// if with an empty other arm: the body's sync pops the waiting lanes, whose
-// arm is the second sync alone, which pops the ssy's entry (both pcs are the
-// next instruction: no redirect). The warp goes on converged at an ordinary
-// instruction. It uses r60, r61 and p6 (keep them out of `body`). The text
-// suits qtx and hand_asm alike (every label shares its line with an
-// instruction).
+// A divergent region: `body` runs with only the lanes of `mask` active, and the warp goes on
+// converged after it. It uses r60, r61 and p6 (keep them out of `body`). The text suits qtx
+// and hand_asm alike.
 inline std::string masked_region(uint64_t mask, const std::string& body) {
     return "mov r60, " + std::to_string(mask) + "\n"
            "sread r61, LANE_ID\n"
@@ -440,10 +413,8 @@ inline std::string masked_region(uint64_t mask, const std::string& body) {
 
 // ---- Machines under a debug trace ----
 
-// A machine whose shmem words 0..2047 hold 0x100 + word, with the given mbars
-// written over them, under a debug trace (every granted shmem round is an
-// instant "<service> grant", detail = client, value = slot; the RF's reads
-// and write-port presentations are events too).
+// A machine whose shmem holds a word pattern, with the given mbars written over it, under a
+// debug trace (its shmem grants and RF reads and writes are events).
 inline std::unique_ptr<nanosm::Machine> debug_machine(const nanosm::DeviceProfile& profile,
     const nanosm::Kernel& kernel, uint32_t warps = 1,
     const std::vector<std::pair<uint32_t, nanosm::MbarState>>& mbars = {}) {
@@ -462,15 +433,9 @@ inline std::unique_ptr<nanosm::Machine> debug_machine(const nanosm::DeviceProfil
     return debug_machine(profile, hand_assemble(hand_asm(profile, hand_assembly), profile), warps, mbars);
 }
 
-// The host's events: a TMA-completion mbar at event_mbar waiting for 64
-// transaction bytes (event_mbars(), for debug_machine). host_rmw_event (call
-// between ticks) places a complete_tx of 64 bytes into the TMA's event
-// register, held from the next cycle; it completes the mbar's phase. An RMW
-// STARTS as soon as the engine is idle and A-write's alternation lets it (no
-// store waiting for its turn): from that cycle to its write grant the store
-// pause holds every new store transaction; A-read is held only while the RMW
-// waits for its read -- behind a store transaction or an A-read transaction
-// under way -- and serves everyone from the read on.
+// The host's events: event_mbars() (for debug_machine) is a TMA-completion mbar at event_mbar
+// waiting for its transaction bytes. host_rmw_event (call between ticks) puts the complete_tx
+// that completes its phase into the TMA's event register.
 inline constexpr uint32_t event_mbar = 4096;
 
 inline std::vector<std::pair<uint32_t, nanosm::MbarState>> event_mbars() {
@@ -491,8 +456,8 @@ inline std::vector<nanosm::TimelineEvent> events_named(const nanosm::Machine& ma
     return events;
 }
 
-// An issue event (the instruction category also carries the debug trace's
-// "RF read" samples and "RF write" port presentations).
+// An issue event (the instruction category also carries the debug trace's register file
+// reads and writes).
 inline bool is_issue_event(const nanosm::TimelineEvent& event) {
     return event.category == nanosm::TraceCategory::instruction && event.name != "RF read" &&
         event.name != "RF write" && event.name != "UR write";
@@ -506,8 +471,7 @@ inline std::vector<uint64_t> issued_at(const nanosm::Machine& machine, uint32_t 
     return result;
 }
 
-// Every issue, in order: " c<cycle>:w<warp>:<pc>:<opcode>" (a debugging aid
-// for failure messages).
+// Every issue, in order: " c<cycle>:w<warp>:<pc>:<opcode>" (for failure messages).
 inline std::string issue_log(const nanosm::Machine& machine) {
     std::string text;
     for (const auto& event : machine.trace().events()) {
@@ -536,8 +500,8 @@ inline std::string describe(const std::vector<std::pair<uint64_t, uint64_t>>& sl
     return text;
 }
 
-// Warp 0's debug RF events of one register (its warp track): "RF read"
-// samples or "RF write" port presentations, by cycle.
+// The cycles of warp 0's debug RF events of one register: `name` is "RF read" (a sample) or
+// "RF write" (a presentation at the write port).
 inline std::vector<uint64_t> rf_events(const nanosm::Machine& machine, const std::string& name, uint8_t reg) {
     std::vector<uint64_t> cycles;
     for (const auto& event : machine.trace().events()) {
@@ -549,8 +513,8 @@ inline std::vector<uint64_t> rf_events(const nanosm::Machine& machine, const std
     return cycles;
 }
 
-// One run, tick by tick: the cycle in which each watched register of warp 0
-// changed (lane 0), and `observe(cycle)` after every tick.
+// One run, tick by tick: the cycles in which each watched register of warp 0 changed (lane 0),
+// and `observe(cycle)` after every tick.
 inline std::map<uint32_t, std::vector<uint64_t>> watch_registers(nanosm::Machine& machine,
     const std::vector<uint32_t>& regs, const std::function<void(uint64_t)>& observe = {}) {
     std::map<uint32_t, uint32_t> before;
@@ -571,36 +535,25 @@ inline std::map<uint32_t, std::vector<uint64_t>> watch_registers(nanosm::Machine
 
 // ---- Shared memory and the RMW engine ----
 
-// A read's words reach the port output D + Lb cycles after its grant.
+// Cycles from a shared-memory read's grant to its words at the port output.
 inline uint32_t read_return(const nanosm::DeviceProfile& profile) {
     return profile.shmem_port_a_depth + profile.shmem_read_latency_cycles;
 }
 
-// Accepted issue -> an uncontended queued shared-memory access's first grant
-// (src/machine/shmem.cpp): it enters its queue at the issue's edge and may
-// leave it at issue + 1 (its uniform operands, if any, at the URF output by
-// the time its collect stage uses them: issue + Lu), is in the collect stage
-// the cycle after leaving, and enters serve when its registers are at the RF
-// output (at once without vector registers; Lr after its collect stage's
-// sample for an lds / sts), granted the cycle after. Canonical: 3 for
-// lds.uni, a probe, a barrier change, an atomic; 5 for lds and sts.
+// Cycles from an accepted issue to the first grant of an uncontended queued shared-memory
+// access, one that reads vector registers (lds, sts) or one that does not.
 inline uint32_t issue_to_shmem_grant(const nanosm::DeviceProfile& profile, bool reads_registers = false) {
     return reads_registers ? 3 + profile.rf_read_latency_cycles : 2 + profile.urf_read_latency_cycles;
 }
 
-// An RMW's write is granted D + Lb + C cycles after its read (the read's
-// words reach the port output, then the update crosses the C ALU stages).
-// Its "mbar RMW" slice runs from its START (the store pause begins) to its
-// write grant; uncontended -- no store or A-read transaction under way -- the
-// read is granted in the start cycle, so the engine is busy D + Lb + C + 1
-// cycles. Back-to-back services are that far apart.
+// Cycles the RMW engine is busy with one uncontended service, from its start to its write
+// grant. Back-to-back services are that far apart.
 inline uint64_t rmw_busy_cycles(const nanosm::DeviceProfile& profile = canonical_profile()) {
     return profile.shmem_port_a_depth + profile.shmem_read_latency_cycles + profile.shmem_rmw_compute_cycles + 1;
 }
 
-// Issue to dependent issue behind a one-cycle ALU result (mov, sread,
-// shli, ...): visible issue_to_visible after its producer's issue, sampled
-// issue_register_stages after the consumer's (src/timing.hpp; 6 at canonical).
+// Cycles from an ALU instruction's issue (mov, sread, shli, ...) to the issue of one that
+// reads its result.
 inline uint64_t alu_distance(const nanosm::DeviceProfile& profile) {
     nanosm::Instruction mov;
     mov.opcode = nanosm::Opcode::mov;
@@ -625,7 +578,7 @@ inline std::string describe(const std::vector<Grant>& grants) {
     return text;
 }
 
-// The rounds granted (debug traces), by cycle; one service, or all.
+// The rounds granted (debug traces), by cycle: one service, or all.
 inline std::vector<Grant> grants_of(const nanosm::Machine& machine, const std::string& service = {}) {
     std::vector<Grant> grants;
     for (const auto& event : machine.trace().events()) {
@@ -673,10 +626,8 @@ inline std::vector<RmwService> mbar_rmw_services(const nanosm::Machine& machine)
     return services;
 }
 
-// The smallest ISA shape (m32n64k8: A 512 B, B 1024 B) on a 4x4x4 core,
-// dense layout, one shmem bank: every port-B round is one word, so a step
-// that reloads A is sixteen rounds (eight A words, eight B words) and every
-// other step eight.
+// The smallest ISA shape on a small core, dense layout, one shmem bank: every port-B round
+// is one word.
 inline nanosm::DeviceProfile dense_one_bank_profile(uint32_t result_latency) {
     auto profile = canonical_profile();
     profile.mma_shapes = {{32, 64, 8}};
@@ -692,8 +643,8 @@ inline nanosm::DeviceProfile dense_one_bank_profile(uint32_t result_latency) {
 
 // ---- Global memory and the LSU ----
 
-// Coprime periods (31, 29): unique for 899 consecutive words, so a word in
-// the wrong lane, register or sector cannot hide behind a repeat.
+// A word that does not repeat over many consecutive indexes, so a word in the wrong lane,
+// register or sector cannot hide behind a repeat.
 inline uint32_t pattern_word(uint32_t index) {
     return 0x80000000u | ((index % 31) << 16) | (index % 29);
 }
@@ -704,8 +655,8 @@ inline void fill_pattern(std::vector<uint8_t>& image, uint32_t byte_address, uin
 
 using nanosm::LsuEdge;
 
-// A bus far faster than any pluck rate (a whole sector per core cycle, no
-// latency), so the declared SM-side widths are what binds.
+// A bus far faster than any pluck rate, with no latency, so the declared SM-side widths are
+// what binds.
 inline nanosm::DeviceProfile fast_bus_profile(uint32_t pluck) {
     auto config = canonical_profile();
     config.dram_clock_hz = config.core_clock_hz;
@@ -717,13 +668,9 @@ inline nanosm::DeviceProfile fast_bus_profile(uint32_t pluck) {
 
 // ---- tensor core, sanitizer, ALU (mma_test, sanitizer_test, alu_test) ----
 
-// A tensor-core run in qtx: ur0 and ur1 hold the A and B objects' shmem
-// addresses (rows a_spacing and b_spacing bytes apart), ur2 the result's tmem
-// pointer, ur4 the commit's mbar (initialised by the kernel). `commands`
-// mma.async of `shape` into the result, the first an init; fence.sh (the
-// mbar.init at the RAM before the commit uses it, docs/qtx.md); mma.commit;
-// a wait for the commit (label "wait"); `tail` (an acc.ld through ur2, say);
-// halt.
+// A tensor-core run in qtx: `commands` mma.async of `shape` into one result (the first an
+// init), a commit, a wait for it (label "wait"), `tail`, halt. ur0 and ur1 hold A's and B's
+// shmem addresses, ur2 the result's tmem pointer, ur4 the commit's mbar.
 struct MmaRun {
     std::string shape = "m64n64k8";
     uint32_t a = 0;
@@ -750,9 +697,8 @@ inline std::string mma_kernel(const MmaRun& run) {
 
 // ---- shared memory, the RMW engine, the LSU (shmem_test, rmw_test, lsu_test) ----
 
-// debug_machine's shmem (words 0..2047 hold 0x100 + word) changed by `setup`,
-// gmem words 0..1023 holding 5 * word + 2, and `declared` the launch's
-// declared mbars (Launch::mbars), under a debug trace.
+// debug_machine's shmem changed by `setup`, a word pattern in gmem, and `declared` the
+// launch's declared mbars (Launch::mbars), under a debug trace.
 inline std::unique_ptr<nanosm::Machine> gmem_debug_machine(const nanosm::DeviceProfile& profile,
     const nanosm::Kernel& kernel, uint32_t warps = 1, const std::function<void(std::vector<uint8_t>&)>& setup = {},
     const std::vector<uint32_t>& declared = {}) {

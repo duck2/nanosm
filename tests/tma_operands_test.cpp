@@ -1,21 +1,18 @@
-// The TMA's instruction form, its operand read and its descriptor: tma.load.Nd /
-// tma.store.Nd with uniform-register operands, read two per round over the
-// URF's two read ports, and a tile cut from a tensor of up to four
-// dimensions. Smoke tests: the data is right, plus the few timing facts of
-// the read (one test).
+// The TMA's instruction form, its operand read and its descriptor: uniform-register operands
+// and a tile cut from a tensor of up to four dimensions. The data, and the timing of the read.
 #include "test_support.hpp"
 
 namespace {
 
 using namespace nanosm_test;
 
-// A four-dimensional tensor of 32-bit words at gmem 0 (channel, head,
-// sequence, batch), dense, each word 1000 + its element index.
+// A dense four-dimensional tensor of 32-bit words in global memory (channel, head, sequence,
+// batch). Each word holds a constant plus its element index.
 constexpr std::array<uint32_t, 4> tensor_dims{8, 3, 6, 2};
 constexpr std::array<uint32_t, 3> tensor_strides{8, 24, 144};
 constexpr uint32_t tensor_elements = 288;
 constexpr uint32_t descriptor_4d = 4096;
-constexpr uint32_t descriptor_2d = 4160; // the same words as a two-dimensional tensor of rows of 8
+constexpr uint32_t descriptor_2d = 4160; // the same words as a two-dimensional tensor
 constexpr uint32_t barrier = 4352;
 
 uint32_t tensor_word(const std::array<int64_t, 4>& at) {
@@ -27,7 +24,7 @@ uint32_t tensor_word(const std::array<int64_t, 4>& at) {
     return 1000u + static_cast<uint32_t>(index);
 }
 
-// Tiles of 8 x `rows` along the sequence (row dimension 2), and the 2-D view.
+// Tiles whose rows step along the sequence. rows_of_8 is the two-dimensional view.
 nanosm::TmaDescriptor sequence_tiles(uint16_t rows) {
     nanosm::TmaDescriptor descriptor;
     descriptor.dimensions = tensor_dims;
@@ -47,9 +44,9 @@ nanosm::TmaDescriptor rows_of_8(uint16_t rows) {
     return descriptor;
 }
 
-// The launch: the tensor in gmem, both descriptors, `barriers` barriers from
-// `barrier` on (8 bytes apart) each expecting `tx` bytes, shmem below 4096
-// poisoned so a zero fill shows.
+// The launch: the tensor in global memory, both descriptors, `barriers` barriers from `barrier`
+// on, each expecting `tx` bytes, and the shared memory below the descriptors poisoned so that a
+// zero fill shows.
 nanosm::Launch tensor_launch(uint32_t warps, uint16_t tile_rows, uint32_t barriers, uint32_t tx) {
     auto launch = launch_warps(warps);
     auto& gmem = image_bytes(launch.gmem_image, tensor_elements * 4);
@@ -62,8 +59,8 @@ nanosm::Launch tensor_launch(uint32_t warps, uint16_t tile_rows, uint32_t barrie
     return launch;
 }
 
-// The 8 x rows tile at `buffer` holds the tensor's elements from `origin`
-// on, the rows stepping along `row_dimension`.
+// The tile of `rows` rows at `buffer` holds the tensor's elements from `origin` on, its rows
+// stepping along `row_dimension`.
 void require_tile(const nanosm::Machine& machine, uint32_t buffer, std::array<int64_t, 4> origin, uint32_t rows,
     uint32_t row_dimension, const std::string& what) {
     for (uint32_t y = 0; y < rows; ++y) {
@@ -77,8 +74,7 @@ void require_tile(const nanosm::Machine& machine, uint32_t buffer, std::array<in
     }
 }
 
-// The same words seen as rows of 8 (descriptor_2d): rows first_row .. at
-// `buffer`, row after row.
+// The two-dimensional view: `rows` rows from `first_row` on lie at `buffer`, row after row.
 void require_rows(const nanosm::Machine& machine, uint32_t buffer, uint32_t first_row, uint32_t rows,
     const std::string& what) {
     for (uint32_t word = 0; word < 8 * rows; ++word) {
@@ -87,8 +83,8 @@ void require_rows(const nanosm::Machine& machine, uint32_t buffer, uint32_t firs
     }
 }
 
-// Issue cycles of the instructions named `name`, and the start cycles of the
-// TMA's command slices (the cycle each command was pushed into the queue).
+// The issue cycles of the instructions named `name`. command_pushes: the cycle each TMA
+// command was pushed into the queue.
 std::vector<uint64_t> issues_named(const nanosm::Machine& machine, const std::string& name) {
     std::vector<uint64_t> cycles;
     for (const auto& event : machine.trace().events()) {
@@ -106,8 +102,8 @@ std::vector<uint64_t> command_pushes(const nanosm::Machine& machine) {
 
 } // namespace
 
-// N = 1 .. 4 from one descriptor: each reads its first N coordinates and
-// takes the rest as zero (here c = 0, 1, 2, 1 for all four commands).
+// tma.load.1d to .4d on one descriptor: each reads as many coordinates as its name says and
+// takes the rest as zero.
 TEST(TmaOperands, four_coordinate_counts) {
     nanosm::Machine machine(canonical_profile(), compile(R"(
         umov ur0, 0
@@ -132,11 +128,9 @@ TEST(TmaOperands, four_coordinate_counts) {
     require(machine.trace().summary().tma_command_completions == 4, "four commands completed");
 }
 
-// A tile of 8 x 4 cut from the four-dimensional tensor at (-2, head 2,
-// sequence 4, batch 1): the first two channels and the last two rows are
-// outside it and zero-filled. A second command names head 3, outside the
-// tensor's three heads: a dimension the tile does not walk is out, so the
-// whole tile is zero.
+// A tile cut from the four-dimensional tensor with some of its columns and rows outside,
+// which load as zero. A second tile is outside the tensor in a dimension it does not walk
+// and is all zero.
 TEST(TmaOperands, tile_from_a_four_dimensional_tensor) {
     nanosm::Machine machine(canonical_profile(), compile(R"(
         umov ur0, 0
@@ -158,16 +152,9 @@ TEST(TmaOperands, tile_from_a_four_dimensional_tensor) {
         "logical / useful bytes: two 128-byte tiles, 12 elements in the tensor");
 }
 
-// The read's cycles (canonical depths, Lu 1). A tma.load.4d accepted at T
-// samples urS / urM at T + 1 and its coordinates at T + 2 and T + 3; the
-// command is pushed into the queue at T + 4. A uniform reader behind it is
-// refused at T + 1 and T + 2 ("uniform read ports held") and issues at
-// T + 3. A .2d holds the ports one cycle and is pushed at T + 3. In a second
-// machine a vector instruction and a uniform write that reads nothing issue
-// right behind the .4d. In a third, two warps issue a .2d and a .3d each
-// with different coordinates: no command takes another's words (the tag
-// travels with each pair), and no tma issues before the one ahead of it has
-// started its rounds (two for a .2d, three for a .3d).
+// The cycles of the operand read: when a command is pushed into the queue, which instructions
+// behind a tma are refused while it holds the uniform read ports and which are not, and two
+// warps' commands that each keep their own operands.
 TEST(TmaOperands, uniform_reader_refused_during_the_rounds) {
     const auto& profile = canonical_profile();
     require(nanosm::tma_operand_rounds(1) == 2 && nanosm::tma_operand_rounds(2) == 2 &&
@@ -219,9 +206,6 @@ TEST(TmaOperands, uniform_reader_refused_during_the_rounds) {
     require(!umovs.empty() && umovs.back() == tma.at(0) + 2, "the uniform write that reads nothing waited");
     require(free_ports.trace().summary().urf_read_ports_held == 0, "nothing was refused");
 
-    // A per-lane instruction with a uniform second source reads the URF in
-    // its round as a uniform reader does: refused at T + 1 and T + 2 behind
-    // the .4d, it issues at T + 3.
     nanosm::Machine per_lane(profile, compile("mov r1, 2\n" + setup + R"(
         tma.load.4d [ur0], [4096, ur8], [ur1]
         add  r3, r1, ur2
@@ -262,10 +246,8 @@ TEST(TmaOperands, uniform_reader_refused_during_the_rounds) {
     }
 }
 
-// The operand registers may be rewritten by the very next instruction: a
-// write issued at T + 1 lands at T + 1 + L + Wu, after the last round's
-// sample. The first command uses the old buffer, barrier and row; the second
-// the new ones.
+// The instruction right after a tma rewrites its operand registers: the first command still
+// uses the old buffer, barrier and row, the second the new ones.
 TEST(TmaOperands, operand_registers_rewritten_on_the_next_instruction) {
     nanosm::Machine machine(canonical_profile(), compile(R"(
         umov ur0, 0
@@ -290,8 +272,7 @@ TEST(TmaOperands, operand_registers_rewritten_on_the_next_instruction) {
     require(machine.read_mbar_state(4352).phase && machine.read_mbar_state(4360).phase, "both barriers completed");
 }
 
-// The buffer's low 6 bits and the barrier's low 3 bits are not wired: a
-// program that sets them is the sanitizer's PANIC.
+// A buffer or a barrier address that is not aligned as the TMA needs: the sanitizer's PANIC.
 TEST(TmaOperands, unwired_low_bits_panic) {
     NANOSM_EXPECTS_SANITIZER_PANIC();
     for (const auto& [buffer, mbar, needle] : {
@@ -305,10 +286,9 @@ TEST(TmaOperands, unwired_low_bits_panic) {
     }
 }
 
-// The descriptor round-trips through its 64 bytes; reserved element sizes,
-// reserved bytes and a layout byte past swizzle64 are refused. The
-// assembler's forms print and parse back; it refuses an unaligned descriptor
-// and coordinates past the last uniform register.
+// The descriptor's encoding round-trips, and reserved element sizes, reserved bytes and an
+// unknown layout are refused. The assembler prints and parses the tma forms, and refuses an
+// unaligned descriptor address and coordinates past the last uniform register.
 TEST(TmaOperands, descriptor_and_toolchain) {
     nanosm::TmaDescriptor descriptor = sequence_tiles(4);
     descriptor.base = 0x123456780ull;
@@ -350,10 +330,7 @@ TEST(TmaOperands, descriptor_and_toolchain) {
         "the printed forms: " + nanosm::format_instruction(store, false));
     expect_error<nanosm::SimError>([] { (void)compile("tma.load.1d [ur0], [4100, ur4], [ur1]\nhalt\n"); },
         {"must be 64-byte aligned"}, "an unaligned descriptor address");
-    // Four coordinates from three below the profile's last uniform register
-    // pass it by one; one coordinate in the last register fits. (In qtx the
-    // four are members of a group, which ends one short; the assembler
-    // refuses the numbers.)
+    // Four coordinates from three below the last uniform register pass it by one.
     const auto registers = canonical_profile().urf_registers;
     const auto from = "ur" + std::to_string(registers - 3);
     expect_error<nanosm::SimError>([&] { (void)compile("tma.load.4d [ur0], [4096, " + from + "], [ur1]\nhalt\n"); },

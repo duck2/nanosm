@@ -1,9 +1,5 @@
-// The uniform register file:
-// uniform arithmetic, r2ur / ur2r, usread, the consumers that read uniform
-// registers, the fixed write latency L, the profile fields and the trace.
-// Smoke tests: things run, the data is right, and the few timing facts the
-// design rests on (every writer presents at issue + L, a dependent uniform
-// reader issues L + Wu later, one write per cycle).
+// The uniform register file: uniform arithmetic, moves and compares, the consumers that read
+// uniform registers, the write and read timing, the profile fields and the trace.
 #include "test_support.hpp"
 
 namespace {
@@ -19,8 +15,7 @@ std::vector<IssueRecord> issues_named(const nanosm::Machine& machine, const std:
     return result;
 }
 
-// (cycle, warp, register, value) of every "UR write" instant (a write at the
-// URF write port), in trace order.
+// Every "UR write" instant (a write at the URF write port), in trace order.
 struct UrWrite {
     uint64_t cycle = 0;
     uint32_t warp = 0;
@@ -39,8 +34,8 @@ std::vector<UrWrite> ur_writes(const nanosm::Machine& machine) {
 
 } // namespace
 
-// Every uniform ALU opcode, usread, r2ur (lane 0) and ur2r (every lane), on
-// three warps: the values in the URF and in the vector copies.
+// Every uniform ALU opcode, usread, r2ur and ur2r, on several warps: the values in the URF and
+// in the vector copies.
 TEST(Urf, uniform_arithmetic_and_moves) {
     nanosm::Machine machine(canonical_profile(), compile(R"(
         usread ur0, WARP_ID
@@ -89,9 +84,9 @@ TEST(Urf, uniform_arithmetic_and_moves) {
     }
 }
 
-// The distances qtxc puts after a uniform write, the sanitizer's PANIC one
-// cycle sooner, and four warps' writes: each presented at its own issue + L
-// in its own cycle, each warp's dependent reader at its pinned issue cycle.
+// The distances qtxc puts after a uniform write, the sanitizer's PANIC one cycle sooner, and
+// several warps' writes: each at the write port a fixed delay after its issue, one a cycle,
+// and each warp's dependent reader at its pinned issue cycle.
 TEST(Urf, write_and_read_timing) {
     const auto& profile = canonical_profile();
     require(nanosm::issue_to_urf_port(profile) == 3 && nanosm::issue_to_urf_visible(profile) == 5,
@@ -106,8 +101,7 @@ TEST(Urf, write_and_read_timing) {
     require_eq(scheduled.instructions[0].control.stall, 4, "qtxc: uniform write -> uniform read");
     require_eq(scheduled.instructions[1].control.stall, 4, "qtxc: uniform write -> ur2r");
     require_eq(scheduled.instructions[2].control.stall, 6, "qtxc: ur2r -> vector read (like mov)");
-    // A uniform second source is read like ur2r's: 4 after its writer. One
-    // cycle sooner is the sanitizer's PANIC.
+    // A uniform second source of a per-lane instruction.
     const auto uniform_b = qtx_program("umov ur2, 7\nadd r3, r1, ur2\nhalt\n", profile);
     require_eq(uniform_b.instructions[0].control.stall, 4, "qtxc: uniform write -> add's uniform source");
     nanosm::Machine at_distance(profile, compile("umov ur2, 7\nadd r3, r1, ur2\nhalt\n"), launch_warps(1));
@@ -146,7 +140,7 @@ TEST(Urf, write_and_read_timing) {
             require(found != issues.end(), "warp " + std::to_string(warp) + " did not issue it");
             return found->cycle;
         };
-        // Cycles each warp's uaddi waits for the issue slot, past L + Wu.
+        // Cycles each warp's uaddi waits for the issue slot.
         const std::array<uint64_t, 4> late{0, 5, 0, 1};
         require_eq(of_warp(uaddis), of_warp(usreads) + 4 + late[warp],
             "warp " + std::to_string(warp) + ": the dependent uniform reader's issue (L + Wu after its writer, "
@@ -156,10 +150,8 @@ TEST(Urf, write_and_read_timing) {
     }
 }
 
-// The consumers read uniform registers: lds.uni and ldg.uni bases computed by
-// uniform arithmetic, an atomic's address and operand, the mbar address and
-// parity, and the acc.st / acc.ld tmem pointer (here row 0, column 3 of a
-// region of 8-word rows).
+// The consumers read uniform registers: lds.uni and ldg.uni bases, an atomic's address and
+// operand, the mbar address and parity, and the acc.st / acc.ld tmem pointer.
 TEST(Urf, consumers_take_uniform_registers) {
     auto launch = launch_warps(1);
     auto& shmem = image_bytes(launch.test_shmem, 1024);
@@ -200,11 +192,9 @@ skip:
     require(machine.read_mbar_state(512).phase, "mbar.arrive at a uniform address did not complete the phase");
 }
 
-// The toolchain: the uniform forms encode, decode and print; a vector sread
-// of WARP_ID and registers past the URF are refused; the
-// uniform registers count neither toward the vector register count nor
-// toward the RF bank read rule; kernel load refuses a uniform register past
-// the profile's count.
+// The toolchain: the uniform forms encode, decode and print, uniform registers are not counted
+// as vector registers, and what qtxc, the assembler and kernel load refuse (a register past
+// the URF, a vector register where a uniform one belongs, an untyped compare).
 TEST(Urf, toolchain_forms_and_refusals) {
     const auto& profile = canonical_profile();
     const auto kernel = compile(R"(
@@ -239,8 +229,6 @@ TEST(Urf, toolchain_forms_and_refusals) {
         require(text == expected[i], "format: '" + text + "', expected '" + expected[i] + "'");
         require(nanosm::encode(nanosm::decode(kernel.words[i])) == kernel.words[i], "encode / decode: " + text);
     }
-    // r0..r2 only: ur0..ur6 are not vector rows. The atomic reads no RF bank
-    // (ur0 and ur3 would be one bank as r0 / r3).
     require(kernel.register_count == 3, "uniform registers counted as vector registers");
     require(nanosm::load_hex(nanosm::emit_hex(kernel)).words == kernel.words, "hex round trip");
 
@@ -249,14 +237,10 @@ TEST(Urf, toolchain_forms_and_refusals) {
     };
     refused("sread r0, WARP_ID\nhalt\n", "usread", "vector sread of WARP_ID");
     refused("sread r0, N_WARPS\nhalt\n", "usread", "vector sread of N_WARPS");
-    // The first register past the profile's URF and its last one.
     const auto past = "ur" + std::to_string(profile.urf_registers);
     const auto last = "ur" + std::to_string(profile.urf_registers - 1);
     refused("usread ur0, LANE_ID\nhalt\n", "sread", "usread of LANE_ID");
-    // A register past the file's end has no name to be written with: the
-    // file just runs out. Assembly's refusal of the number is below.
     refused("umov " + past + ", 1\nhalt\n", "this profile's " + std::to_string(profile.urf_registers), past);
-    // A name is one register in one file.
     refused("mov r2, 0\nlds.uni r1, [r2]\nhalt\n", "is used here as a uniform register", "a vector lds.uni base");
     refused("mov r2, 0\nmbar.arrive [r2]\nhalt\n", "is used here as a uniform register", "a vector mbar address");
     refused("mbar.try_wait p1, [ur0], r3\nhalt\n", "is used here as a uniform register", "a vector mbar parity");
@@ -268,8 +252,6 @@ TEST(Urf, toolchain_forms_and_refusals) {
         {"outside this profile's " + std::to_string(profile.urf_registers)}, "assembly of " + past);
     refused("usetp.eq.u32 PT, ur1, 0\nhalt\n", "usetp destination must be p0..p6", "usetp into PT");
     refused("usetp.lo.u32 p0, ur1, 0\nhalt\n", "unknown usetp comparison", "an unknown usetp comparison");
-    // Every compare says its type; the refusal names the two choices, in qtx
-    // and in assembly alike.
     refused("setp.lt p0, r1, r2\nhalt\n", "'setp.lt' needs its type: setp.lt.u32 (unsigned) or setp.lt.s32 (signed)",
         "an untyped setp");
     refused("usetp.eq p0, ur1, 0\nhalt\n", "usetp.eq.u32 (unsigned) or usetp.eq.s32 (signed)", "an untyped usetp");
@@ -291,10 +273,8 @@ TEST(Urf, toolchain_forms_and_refusals) {
         "kernel load of " + past);
 }
 
-// The rules between the URF fields: L must cover the longest writer and the
-// URF may not read slower than the RF. A profile with L 4 schedules a
-// dependent uniform reader 5 cycles later and presents each write at issue
-// + 4.
+// The rules between the URF's profile fields, and a profile with a longer write delay: qtxc's
+// stall and the cycle of the write follow it.
 TEST(Urf, profile_fields) {
     const auto& canonical = canonical_profile();
     require(canonical.urf_registers == 32 && canonical.urf_read_latency_cycles == 1 &&
@@ -331,8 +311,8 @@ TEST(Urf, profile_fields) {
         "L 4: the write was not presented at issue + 4");
 }
 
-// The trace: one "UR write" instant per uniform write, with the register and
-// value, and the summary's urf line.
+// The trace: one "UR write" instant per uniform write, with the register and value, and the
+// summary's urf line.
 TEST(Urf, trace_shows_writes) {
     nanosm::Machine machine(canonical_profile(), compile("umov ur1, 7\nuaddi ur2, ur1, 35\nhalt\n"),
         launch_warps(1), {.timeline = true});
@@ -344,12 +324,8 @@ TEST(Urf, trace_shows_writes) {
         "Perfetto trace lacks the UR write instants");
 }
 
-// The uniform and vector compares: each of the six unsigned comparisons once
-// in each form (register and immediate), and lt, le, gt, ge .s32 in both
-// forms, on values whose signed and unsigned orders differ. Each usetp's
-// predicate, gathered into a bit of ur31 through @!p1 bra.uni, and each
-// setp's on the same values (a bit of ur30), equal the host's comparison of
-// the row's type.
+// usetp and setp: every comparison in its register and its immediate form, the signed ones on
+// values whose signed and unsigned orders differ. Each predicate equals the host's comparison.
 TEST(Urf, uniform_compare_values) {
     struct Case {
         std::string comparison;
@@ -415,12 +391,8 @@ TEST(Urf, uniform_compare_values) {
     }
 }
 
-// A loop counting in a uniform register, with no vector register at all.
-// qtxc places the compare L + Wu = 4 after the counter's write (a uniform
-// RAW) and the bra.uni L = 3 after the compare: its predicate is presented
-// at issue + L and in the file from issue + L + 1, where the branch's sample
-// (its issue + 1) meets it (a vector setp's is 4). The machine issues each
-// branch 3 cycles after its compare.
+// A loop counting in a uniform register, with no vector register: the stalls qtxc puts after
+// the counter's write and after the compare, and the cycle the machine issues each branch.
 TEST(Urf, uniform_compare_loop_and_timing) {
     const auto& profile = canonical_profile();
     require(nanosm::issue_to_uniform_predicate_visible(profile) == 4,
@@ -451,9 +423,8 @@ TEST(Urf, uniform_compare_loop_and_timing) {
     }
 }
 
-// A compare issued before its uniform source is visible, or a bra.uni issued
-// before the compare's predicate is in the file, is the sanitizer's PANIC
-// (no scoreboard), like a vector RAW. At the distances (4, then 3) the branch
+// A compare issued before its uniform source is visible, or a bra.uni issued before the
+// compare's predicate is in the file, is the sanitizer's PANIC. At qtxc's distances the branch
 // sees the new predicate, in both builds.
 TEST(Urf, early_uniform_compare_or_branch_panics) {
     const auto& profile = canonical_profile();

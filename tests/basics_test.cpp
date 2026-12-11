@@ -5,18 +5,13 @@ using namespace nanosm_test;
 
 namespace {
 
-// Hand assembly (controls default; fixed stalls raised).
+// Hand assembly: controls default, fixed stalls raised.
 nanosm::Kernel assemble(const std::string& body) {
     return hand_assemble(hand_asm(canonical_profile(), body), canonical_profile());
 }
 
-// The launch (docs/qtx.md "Launch"): the kernel's `.param` lines are its signature,
-// and with its `.mbar` and `.data` they are the launch block, in declaration
-// order at the top of shared memory. The host writes the block into global
-// memory; the launch copy brings it into shared memory from the first cycle,
-// and each launch flag clears when its part has landed. The kernel reads its
-// parameters and its constants and stores them to the global address it was
-// given; qtxc makes each instruction that names a section wait on its flag.
+// A kernel with a launch block (docs/qtx.md "Launch"): it reads its parameters and its constants
+// and stores them to the global address it was given.
 const char* const argument_kernel = R"(
 .warps 1
 .param ptr  OUT
@@ -91,15 +86,13 @@ TEST(Basics, encoding_round_trip) {
     require(immediate_decoded.dst == 200 && immediate_decoded.src0 == 129, "RRI register mismatch");
     require(immediate_decoded.imm == -1234567, "signed 22-bit immediate mismatch");
 
-    // A high register: the kernel's register count is the contiguous
-    // allocation up to it, and it survives the hex text.
+    // A high register: the kernel's register count reaches up to it and survives the hex text.
     const auto high = compile("mov r128, 7\nhalt");
     require(high.register_count == 129, "qtxas did not derive the contiguous RF allocation");
     require(nanosm::decode(high.words.front()).dst == 128, "r128 did not survive assembly");
     require(nanosm::load_hex(nanosm::emit_hex(high)).register_count == 129, "hex lost the kernel register count");
 
-    // The divergence forms parse, encode and print; an ssy's label may name
-    // any instruction.
+    // The divergence forms parse, encode and print. An ssy's label may name any instruction.
     const auto kernel = compile("sread %lane, LANE_ID\nsetp.eq.u32 p3, %lane, 0\nssy J\n@!p3 bra J\nJ: sync\nhalt\n");
     const auto ssy = nanosm::decode(kernel.words.at(2));
     const auto bra = nanosm::decode(kernel.words.at(3));
@@ -116,12 +109,9 @@ TEST(Basics, encoding_round_trip) {
     require(nanosm::decode(any.words.at(0)).opcode == nanosm::Opcode::ssy, "ssy naming a mov");
 }
 
-// The six vector memory forms carry a read depbar (bits 21..19) beside a
-// signed 19-bit immediate (bits 18..0); every other form keeps its fields.
-// The field round-trips through the word, the assembly text (printed only
-// when it names a counter) and hex. qtxc, the assembler and kernel load
-// refuse an offset past 19 bits and a read depbar naming the set depbar's
-// counter, each naming where.
+// The read depbar field of the six vector memory forms, beside their offset: it round-trips
+// through the word, the assembly text and hex, and every other form keeps its fields. Too wide
+// an offset, and a read depbar on the set depbar's counter, are refused wherever they can occur.
 TEST(Basics, read_depbar_field) {
     const auto& profile = canonical_profile();
     using nanosm::Opcode;
@@ -156,8 +146,7 @@ TEST(Basics, read_depbar_field) {
         wide.imm = enc::vector_memory_immediate_max + 1;
         expect_error([&] { (void)nanosm::encode(wide); }, {"19-bit"}, name + " with a 20-bit offset");
     }
-    // Every other form keeps its own fields: addi its 22-bit immediate (an
-    // offset of 0x40000 still fits there), and none has a read depbar.
+    // Every other form keeps its own fields: addi its wider immediate, and none has a read depbar.
     nanosm::Instruction addi;
     addi.opcode = Opcode::addi;
     addi.imm = 0x40000;
@@ -189,10 +178,7 @@ TEST(Basics, read_depbar_field) {
         "the disassembly did not assemble back to the same words");
     require(nanosm::load_hex(nanosm::emit_hex(kernel)).words == kernel.words, "hex lost the read depbar");
 
-    // Refused: an offset past 19 bits, at qtxc and the assembler (by line);
-    // the two fields on one counter, a read depbar on another form, at the
-    // assembler (by line) and at kernel load (by pc). A word cannot hold an
-    // offset past 19 bits, so kernel load sees only the field's values.
+    // The refusals: by line at qtxc and the assembler, by pc at kernel load.
     qtx_refused("mov %p, 0\nlds %x, [%p + 262144]\nhalt\n", "line 2: lds offset 262144 does not fit its signed 19-bit",
         "qtxc: an lds offset of 0x40000");
     qtx_refused("mov %p, 0\nmov %v, 1\nstg [%p - 262145], %v\nhalt\n", "line 3: stg offset -262145",
@@ -216,8 +202,7 @@ TEST(Basics, read_depbar_field) {
     six.words.at(4) &= ~(uint64_t{1} << 19); // sts: read field 6
     expect_error([&] { nanosm::Machine machine(profile, six, launch_warps(1)); }, {"kernel pc 32", "names no counter"},
         "kernel load: a read depbar field of 6");
-    // The set field's 6 is refused the same way, on every form: neither a
-    // counter nor none. (The assembler's text cannot name sb6 at all.)
+    // The set field's 6, neither a counter nor none, is refused the same way on every form.
     assembler_refuses("lds r1, [r0] {pred=PT, stall=0, set=sb6, wait=-}", "expected sb0..sb5",
         "assembler: set=sb6");
     for (const auto pc : {uint32_t{2}, uint32_t{3}}) { // the mov (no depbar of its own) and the lds
@@ -241,8 +226,7 @@ TEST(Basics, mbar_word_encoding) {
     state.valid = true;
     state.expected = 0x1234;
     state.remaining = 0x2345;
-    // The tx field is a signed 32-bit count (two's complement), bits 32-63:
-    // 0x89abcdef is a negative count.
+    // The tx field is a signed count: this one is negative.
     state.tx_bytes = static_cast<int32_t>(0x89abcdefu);
     const auto word = nanosm::encode_mbar_state(state);
     require(
@@ -270,16 +254,12 @@ TEST(Basics, rf_capacity_determines_residency) {
 
 TEST(Basics, compiler_controls) {
     const auto& profile = canonical_profile();
-    // src/timing.hpp: a fixed result is visible issue_to_visible after its
-    // issue; its consumer samples it issue_register_stages after its own.
+    // From a producer's issue to the issue of the instruction that reads its result.
     const auto distance = [&](const nanosm::Instruction& producer) {
         return nanosm::issue_to_visible(producer, profile) - nanosm::issue_register_stages;
     };
 
-    // The loads take sb0 and sb2 and name the one read depbar, sb1; their
-    // consumer waits for both loads, the store reuses a released depbar and
-    // names the same read depbar, and the halt waits for both. A producer
-    // right before its consumer stalls its full distance.
+    // Two loads, their reader, a store and a halt: the depbars each sets, names and waits for.
     const auto program = qtx_program(R"(
         mov  r0, 0
         lds  r1, [r0]
@@ -301,10 +281,7 @@ TEST(Basics, compiler_controls) {
     require(program.instructions[4].control.read_depbar == 1, "store did not share the read depbar");
     require(program.instructions[5].control.wait_mask == 0b000011, "halt did not wait for the store and the reads");
 
-    // With all six depbars live (five loads' and the read depbar), the
-    // instruction that needs another waits for the oldest live one and reuses
-    // it: the sixth load sb0. The seventh's completion takes the next oldest,
-    // the read depbar sb1, and its read depbar then the oldest left, sb2.
+    // Seven loads: with every depbar live, a load that needs one waits for the oldest and takes it.
     const auto seven = qtx_program(R"(
         mov r0, 0
         lds r1, [r0]
@@ -331,9 +308,7 @@ TEST(Basics, compiler_controls) {
         "the seventh load did not take the two oldest depbars");
     require(seven.instructions[8].control.wait_mask == 0b111111, "halt did not wait for every live depbar");
 
-    // A result consumed three instructions later: only what its distance
-    // exceeds those issues is a stall, on the instruction just before the
-    // consumer. The minimal schedule runs clean under the hazard sanitizer.
+    // A result read three instructions later: the stall left over sits just before the reader.
     const auto spaced = qtx_program(R"(
         mov  r0, 1
         fadd r1, r0, r0
@@ -353,10 +328,9 @@ TEST(Basics, compiler_controls) {
     machine.run();
 }
 
-// A loop head (src/qtxc/schedule.cpp LoopEntry): what the code before a loop
-// leaves pending is paid once, by the instruction before the head, not by a
-// stall inside the loop on every iteration. The body reads the ex2's result
-// on the first pass, so the sanitizer checks the fall-through edge.
+// An ex2 before a loop whose body reads it: qtxc and the hand assembler's stall pass put its
+// stall before the loop's head and none on the head, and both kernels run clean under the
+// sanitizer.
 TEST(Basics, loop_head_pays_the_entry_once) {
     const auto& profile = canonical_profile();
     const std::string source = R"(
@@ -417,9 +391,8 @@ TEST(Basics, counted_loop_and_label_relocation) {
     require_lanes(machine, 0, 4, "the counted loop's trip count");
 }
 
-// bra.uni reads its predicate from lane 0 (src/machine/branch.cpp); one that
-// differs across lanes is the sanitizer's PANIC. With the sanitizer compiled
-// out, every lane follows lane 0, which takes the branch here.
+// A bra.uni whose predicate differs across lanes is the sanitizer's PANIC. With the sanitizer
+// compiled out, every lane follows lane 0, which takes the branch here.
 TEST(Basics, nonuniform_bra_uni_panics) {
     nanosm::Machine machine(canonical_profile(), compile(
         "sread r0, LANE_ID\nsetp.lt.u32 p0, r0, 8\n@p0 bra.uni taken\nmov r5, 1\nhalt\ntaken:\nmov r5, 2\nhalt\n"),
@@ -432,8 +405,9 @@ TEST(Basics, nonuniform_bra_uni_panics) {
 #endif
 }
 
-// A branch waits only for its own predicate; async and fixed-latency state
-// flows across bra / bra.uni to halt or the consumer. sync drains both.
+// What qtxc makes a branch wait for: a bra waits for no load in flight and carries no stall for
+// a fixed-latency result nothing reads, and the halt behind it waits for the load. A sync the
+// kernel wrote waits for both.
 TEST(Basics, branch_boundary_drains_async_work) {
     const auto& profile = canonical_profile();
     const auto program = qtx_program(R"(
@@ -474,10 +448,9 @@ TEST(Basics, branch_boundary_drains_async_work) {
         "sync did not drain a live fadd writeback");
 }
 
-// qtx's wait is a nop that waits for every live depbar (no drain). Here a
-// live load depbar: the load's register is used right after the wait with no
-// second wait, and a fixed-latency result still in flight (the fadd) costs
-// the nop no drain stall, as it would cost a branch.
+// qtx's wait is a nop that waits for every live depbar. Here a load's: the load's register is
+// read right after the wait with no second wait, and a fixed-latency result still in flight
+// (the fadd) puts no stall on the nop.
 TEST(Basics, wait_on_a_load) {
     const auto& profile = canonical_profile();
     const std::string load_source = R"(
@@ -506,10 +479,9 @@ TEST(Basics, wait_on_a_load) {
     require_lanes(load_machine, 3, 42, "the sum after the wait");
 }
 
-// nop in hand assembly: it carries a wait and a stall like any instruction
-// and nothing else. Its word round-trips; a load's register is read after
-// the nop's wait for it; qtx's wait and assembly's nop are each refused on
-// the other side.
+// nop in hand assembly: it carries a wait and a stall and nothing else, its word round-trips,
+// and a load's register is read after the nop's wait for it. qtx's wait and assembly's nop are
+// each refused on the other side.
 TEST(Basics, nop_in_hand_assembly) {
     const auto& profile = canonical_profile();
     const auto kernel = nanosm::assemble_asm(hand_asm(profile, R"(
@@ -542,8 +514,8 @@ TEST(Basics, nop_in_hand_assembly) {
     expect_error([&] { (void)qtx_program("nop\nhalt\n", profile); }, {"qtx has no nop"}, "nop in qtx");
 }
 
-// fence.g's refusals: an operand and a mask, as on `wait`, the message naming
-// fence.g as written; and in hand assembly, where one writes the nop.
+// fence.g's refusals: an operand and a mask, as on `wait`, the message naming fence.g as
+// written. And in hand assembly, where one writes the nop.
 TEST(Basics, fence_g_refusals) {
     const auto& profile = canonical_profile();
     expect_error([&] { (void)qtx_program("mov r1, 0\nfence.g r1\nhalt\n", profile); },
@@ -556,10 +528,9 @@ TEST(Basics, fence_g_refusals) {
         {"line 2: fence.g is qtx", "nop {wait="}, "fence.g in assembly");
 }
 
-// An arrival's .release / .relaxed: qtx's, refused in hand assembly (which
-// writes the plain arrival and its wait); in qtx another suffix, or the two
-// in the wrong order, is refused as written, and so is a mask on a suffixed
-// arrival.
+// An arrival's .release / .relaxed are qtx's: hand assembly, which writes the plain arrival and
+// its wait, refuses them. In qtx another suffix, the two in the wrong order, and a mask on a
+// suffixed arrival are refused as written.
 TEST(Basics, arrival_suffix_refusals) {
     const auto& profile = canonical_profile();
     for (const std::string arrival : {"mbar.arrive.release [ur0]", "mbar.arrive.relaxed [ur0]",
@@ -596,8 +567,7 @@ TEST(Basics, mbar_try_wait_sleeps_and_engine_completion_wakes) {
         halt
     )"), std::move(launch), {.timeline = true});
 
-    // A bound only: the warp parks once its init, arrive and probe have
-    // crossed issue, dispatch and the RMW engine.
+    // The cycle limit is a bound only: the warp parks once its init, arrive and probe are through.
     while (machine.trace().summary().mbar_sleeps == 0 && machine.cycle() < 200) machine.tick();
     require(machine.trace().summary().mbar_sleeps == 1, "mbar.try_wait never parked the warp");
     machine.complete_mbar_tx(64, 8, 0);
@@ -617,17 +587,13 @@ TEST(Basics, mbar_try_wait_sleeps_and_engine_completion_wakes) {
     const auto services = events_named(machine, "mbar RMW");
     require(services.size() == 3, "trace did not contain every mbar RMW service interval");
     for (const auto& event : services) {
-        // Read grant to write grant, D + Lb + C + 1 cycles.
         require(event.duration_cycles == rmw_busy_cycles(), "mbar RMW did not hold A for D + Lb + C + 1 cycles");
     }
 }
 
-// A probe of the mbar at 64 (one arrival expected and pending, in phase
-// `phase`): a test_wait or try_wait for phase 0 when phase 0 has completed
-// answers true at once, in every lane; a try_wait on a phase that never
-// completes times out false; two warps time out in their own wait slots;
-// with one wait slot the second warp's try_wait is a PANIC (slot w is warp
-// w's).
+// Probes of a barrier with one arrival pending: a test_wait or try_wait for a phase that has
+// completed answers true at once in every lane, a try_wait on a phase that never completes times
+// out false, two warps time out in their own wait slots, and a try_wait with no slot is a PANIC.
 TEST(Basics, mbar_try_wait_immediate_success) {
     struct Row {
         std::string name;
@@ -678,10 +644,8 @@ TEST(Basics, mbar_try_wait_immediate_success) {
     }
 }
 
-// A phase flip that lands in the cycle of a try_wait's deadline wins: the
-// probe answers true, an exact wake, not a timeout. The wake comes when the
-// RMW's write reaches the RAM, 2D + Lb + C cycles after the event's claim,
-// which is the cycle after the park; the timeout puts the deadline there.
+// A phase flip that lands in the cycle of a try_wait's deadline wins: the probe answers true, an
+// exact wake and not a timeout. The profile's timeout is set so that the deadline falls there.
 TEST(Basics, mbar_phase_flip_wins_on_try_wait_deadline) {
     auto profile = canonical_profile();
     profile.mbar_try_wait_timeout_cycles = 2 * profile.shmem_port_a_depth + profile.shmem_read_latency_cycles +
@@ -724,9 +688,7 @@ TEST(Basics, mbar_arrival_underflow_panics) {
 TEST(Basics, launch_arguments_reach_the_kernel) {
     const auto& profile = canonical_profile();
     const auto kernel = compile(argument_kernel);
-    // Declaration order, each aligned to its own size: OUT 0, N 8, X 12, D 64,
-    // BAR 128, K 136, T 144; 152 bytes, so the block starts at the top minus
-    // 152, rounded down to 64.
+    // Where the block starts and each section's offset in it, in declaration order.
     const uint32_t start = (profile.shmem_bytes - 152) / 64 * 64;
     const std::vector<uint32_t> offsets{0, 8, 12, 64, 128, 136, 144};
     require(kernel.warps == 1 && kernel.sections.size() == offsets.size(), "the kernel lost a section");
@@ -734,8 +696,7 @@ TEST(Basics, launch_arguments_reach_the_kernel) {
         require(kernel.sections[index].address == start + offsets[index],
             "section " + kernel.sections[index].name + " is not where the block rule puts it");
     }
-    // Four launch flags (core.launch_flags): one each for OUT, N and X, the
-    // last for everything after them.
+    // One launch flag each for OUT, N and X, the last for everything after them.
     require(kernel.flags.size() == 4 && kernel.flags[0].bar == 5 && kernel.flags[0].bytes == 8 &&
             kernel.flags[1].bar == 4 && kernel.flags[1].bytes == 12 && kernel.flags[2].bar == 3 &&
             kernel.flags[2].bytes == 16 && kernel.flags[3].bar == 2 && kernel.flags[3].bytes == 152,
@@ -750,8 +711,7 @@ TEST(Basics, launch_arguments_reach_the_kernel) {
     auto loaded = nanosm::load_launch_image(serialized);
     require(nanosm::emit_launch_image(loaded) == serialized, "a launch image with arguments does not round-trip");
     nanosm::Machine machine(profile, std::move(loaded.kernel), std::move(loaded.launch));
-    // Nothing of the block is in shared memory at the first cycle: it is in
-    // global memory (by default at its top), and the copy has to bring it.
+    // At the first cycle the block is in global memory only, by default at its top.
     require(machine.read_shmem_u32(start + 8) == 0 && machine.read_shmem_u32(start + 136) == 0,
         "launch bytes were in shared memory before the first cycle");
     const uint32_t global = (static_cast<uint32_t>(profile.gmem_bytes) - 152) / profile.gmem_sector_bytes *
@@ -768,8 +728,7 @@ TEST(Basics, launch_arguments_reach_the_kernel) {
         (static_cast<uint64_t>(machine.read_shmem_u32(start + 132)) << 32));
     require(barrier.valid && !barrier.phase && barrier.expected == 3 && barrier.remaining == 3,
         "the kernel's .mbar did not start in phase 0 expecting 3");
-    // The copy pays global memory's latency, and the flags clear in order as
-    // the block's sectors land (152 bytes: five sectors).
+    // The copy pays global memory's latency, and the flags clear as the block's sectors land.
     const auto& summary = machine.trace().summary();
     const uint64_t latency = uint64_t{profile.gmem_latency_dram_ticks} * profile.core_clock_hz / profile.dram_clock_hz;
     require(summary.launch_block_bytes == 152 && summary.launch_flags.size() == 4, "the launch copy was not traced");
@@ -779,16 +738,13 @@ TEST(Basics, launch_arguments_reach_the_kernel) {
         "the flags did not clear with their sectors: three in the first, the last with the fifth");
     require(machine.cycle() > summary.launch_flags[3].cycle, "the kernel ended before its launch block landed");
 
-    // There is no untimed way for the block to reach shared memory: a profile
-    // must reserve at least one launch flag.
+    // A profile must reserve at least one launch flag.
     auto untimed = profile;
     untimed.core_launch_flags = 0;
     expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(untimed); },
         {"launch_flags must be in 1..6"}, "a profile with no launch flags");
 
-    // The declared order is the delivery order, and it survives scheduled
-    // assembly, the hex text and a saved image (so a replay has the same
-    // timing): sections and flags come back the same.
+    // The block's order and flags survive scheduled assembly, the hex text and a saved image.
     const auto same_block = [&](const nanosm::Kernel& other, const std::string& what) {
         require(other.sections.size() == kernel.sections.size() && other.flags.size() == kernel.flags.size(),
             what + " lost sections or flags");
@@ -829,8 +785,7 @@ TEST(Basics, launch_refusals) {
     refused(launch_with(".param desc D\nhalt\n", 1, {{"D", std::vector<uint8_t>(8, 0)}}), "64 bytes");
     refused(launch_with(".warps 2\nhalt\n", 1, {}), "the kernel is written for 2");
     refused(launch_with("halt\n", 0, {}), "gives no warp count");
-    // The launch block's global address: inside global memory, and not over
-    // the launch's own global bytes.
+    // The launch block's global address may not lie over the launch's own global bytes.
     refused([] {
         auto launch = launch_warps(1);
         launch.args = {{"P", uint64_t{0}}, {"N", uint64_t{2}}};
@@ -858,9 +813,7 @@ TEST(Basics, launch_refusals) {
         nanosm::compile_and_assemble(".param ptr A\nhalt\n", profile);
     }, "no TMA to copy");
 
-    // The launch formats. A launch declares the mbars a test initialized in
-    // its shmem image (Launch::mbars): the "mbars" field, absent when there is
-    // none; the machine refuses one that is not an 8-byte aligned shmem slot.
+    // The launch formats carry the mbars a test initialized in its shmem image (Launch::mbars).
     nanosm::LaunchImage input;
     input.kernel = compile("halt");
     input.launch = launch_warps(1);
@@ -880,9 +833,7 @@ TEST(Basics, launch_refusals) {
             nanosm::Machine machine(canonical_profile(), input.kernel, std::move(launch));
         }, "launch declares an mbar at " + std::to_string(bad));
     }
-    // An integer that is not what its field holds is refused before it is
-    // narrowed: 4294967296 is not address 0, 4160.9 not 4160, -8 not
-    // 0xfffffff8.
+    // A number that is not what its field holds is refused before it is narrowed.
     const auto reload = [](bool image, const std::string& text) {
         return [=] {
             if (image) {
@@ -928,9 +879,8 @@ TEST(Basics, launch_refusals) {
     refused([&] { (void)nanosm::load_launch_image(serialized); }, "non-hex");
 }
 
-// umov urD, imm takes any 32-bit word (dst[6] imm[32]): a float literal is its
-// IEEE bits, with no memory behind the constant; it survives the encoding,
-// scheduled assembly and the hex text.
+// umov of a constant takes any 32-bit word, a float literal as its bits: it survives the
+// encoding, scheduled assembly and the hex text, and an immediate that does not fit is refused.
 TEST(Basics, umov_takes_a_32_bit_word) {
     const auto& profile = canonical_profile();
     const char* const source =
@@ -994,10 +944,9 @@ TEST(Basics, test_preload_is_reported_and_kept_off_the_block) {
     }, {"touches the kernel's launch block"}, "a test preload over the launch block");
 }
 
-// A hand-written kernel that reads its parameter, or probes a barrier of the
-// block, without waiting on the launch flag reads bytes that are still on
-// their way: the sanitizer names the launch copy. Waiting on the flag first
-// is what makes it legal.
+// A hand-written kernel that reads its parameter, or probes a barrier of the launch block,
+// without waiting on the launch flag: the sanitizer's PANIC names the launch copy. With the wait
+// on the flag the probe runs.
 TEST(Basics, early_launch_read_panics) {
     const auto probe = [](const std::string& wait) {
         return assemble(".mbar B, expect 1\n.flag sb5, 8\numov ur1, B " + wait +
@@ -1021,8 +970,8 @@ TEST(Basics, early_launch_read_panics) {
 #endif
 }
 
-// Hand assembly: a register index overflowing unsigned long produces the same
-// line-numbered SimError as r256 / ur32, not an uncaught std::out_of_range("stoul").
+// Hand assembly: a register index too long for any integer is refused with its line, as r256
+// and ur32 are.
 TEST(Basics, assembler_rejects_overflowing_register_index) {
     const auto& profile = canonical_profile();
     const auto check = [&](const std::string& inst, std::initializer_list<std::string_view> needles,
@@ -1037,8 +986,8 @@ TEST(Basics, assembler_rejects_overflowing_register_index) {
         "overflowing uniform register");
 }
 
-// qtxc checks mbar immediate bounds per instruction and reports the QTX source
-// line rather than letting the emitted assembly fail later in assemble_asm.
+// qtxc refuses an mbar constant out of range (a negative byte count, written or named, a zero
+// arrival count, a bad parity) and names the qtx line.
 TEST(Basics, qtxc_refuses_negative_mbar_tx_count_at_source_line) {
     const auto& profile = canonical_profile();
     const std::string direct =
