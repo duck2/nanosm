@@ -2824,9 +2824,10 @@ private:
     // Issue: the scheduler's registers, read only by the scheduler before it
     // accepts and driven from its acceptance (drive_scheduler): fetch never
     // reads them.
-    // The round-robin cursor: the warp the scan starts from (the one after
-    // the warp accepted last), bits_for(core.warps) bits.
-    Reg<uint32_t> scheduler_cursor_{clocked_,Unit::issue, "scheduler round-robin cursor"};
+    // The warp whose instruction was accepted last (warp 0 at launch; it
+    // holds while nothing issues): the scheduler tries it first, then the
+    // other warps from warp 0 up. bits_for(core.warps) bits.
+    Reg<uint32_t> last_issued_{clocked_,Unit::issue, "scheduler last issued warp"};
     // Per warp slot (core.warps), its stall countdown: the cycles before the
     // warp may issue again. An instruction accepted at t loads its stall
     // count (5 bits) less one, so the warp is held while it is nonzero, from

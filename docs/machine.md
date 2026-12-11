@@ -171,8 +171,21 @@ pipeline stage there moves a number. Issue is a loop: a warp that issues in one 
 be able to issue again in the next, so this has to close in one cycle:
 
 ```
- stored bits --> ready, per warp --> pick, round robin over 16 warps --> winner --> next stored bits
+ stored bits --> ready, per warp --> pick: last warp, else lowest ready --> winner --> next stored bits
 ```
+
+The pick: the warp that issued last issues again if it is ready. Otherwise the
+lowest-numbered ready warp does, warp 0 first. "Last" is one register, the warp of the
+most recent accepted instruction. It holds through cycles in which nothing issues. A warp
+that has halted stays in it until another warp issues (it is never ready, so the fixed
+order decides). At launch it is warp 0. Nothing ages a waiting warp: a high-numbered warp
+issues only in the cycles every lower one leaves.
+
+Fetch does not follow the pick. It stays round robin over the warps with room in their
+instruction buffers, whichever warp issue is taking. (Huerta et al., "Dissecting and
+Modeling the Architecture of Modern GPU Cores", MICRO 2025, measure NVIDIA's issue as
+greedy and then the youngest warp, and assume a fetch that follows the warp that issued.
+Ours is greedy and then the lowest number, and its fetch does not follow.)
 
 Everything issue asks is a register: the warp's own state (stall count, depbars, a probe
 out, asleep, a branch pending), a credit count for the queue or engine it goes to (one
@@ -183,13 +196,19 @@ cycle. A profile in which two of the ALU, FPU and special-function unit's write 
 differ by exactly one cycle is refused, so that a calendar booking is never looked at in
 the cycle after it is made.
 
-How deep the loop is has only been mapped, never placed or routed (7-series, LUT6 levels):
+How deep the loop is has only been mapped, never placed or routed (7-series, LUT6 levels).
+The whole loop was mapped with a round-robin pick, which the machine had before this one:
 about 12 with the inhibits in the same cycle, 10 with them a cycle late, 8 with the three
-stages written by hand. Each next-state bit depends on about 550 register bits, so no
-mapping can be shallower than 4. The simulator models cycles and cannot see depth; what a
-hardware build would add to get to 6 or 7 levels (a registered winner, one stored
-"own ok" bit and one stored calendar bit per warp, the calendar written a cycle late)
-changes no cycle count.
+stages written by hand, each next-state bit depending on about 550 register bits (so no
+mapping could be shallower than 4). Since then only a specimen has been mapped
+(2026-12-09): the pick alone, sixteen warps and fifteen global busy bits, every piece of
+logic written as one LUT, without the logic that prepares a warp's stored bits. It maps at
+6 levels with the round-robin pick and at 5 with this one, for 15 more flip-flops (a copy
+of which global bits the last warp's next instruction tests, so that "the last warp can
+issue" is known early). A specimen is not the machine. The simulator models cycles and
+cannot see depth; what a hardware build would add (a registered winner, one stored "own
+ok" bit and one stored calendar bit per warp, the calendar written a cycle late, those 15
+flip-flops) changes no cycle count.
 
 The simulator is written so that it could be hardware: state that takes the clock edge is
 a register, a group of registers, a pipeline, a FIFO, a memory or a black box

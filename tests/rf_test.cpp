@@ -852,8 +852,9 @@ TEST(Rf, write_delays_one_apart_are_refused) {
 // sources at its own issue + issue_to_sample, and the stg's r9 in the lds's
 // round (its command slot is denied bank 0 the cycle before, in the add's
 // round); the data are right. Then four warps run the arithmetic part of
-// it: their issues interleave one per cycle with no gap, and bank 0 is
-// sampled once per cycle.
+// it: each warp's six issue back to back (the warp that issued last goes
+// again), one warp's run after another's, and in each run bank 0 is sampled
+// once per cycle.
 TEST(Rf, back_to_back_same_bank_reads) {
     const std::string setup = R"(
         sread r9, LANE_ID
@@ -902,7 +903,6 @@ TEST(Rf, back_to_back_same_bank_reads) {
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
         require_eq(machine->trace().summary().rf_simt_read_inhibited, 0, what + "reads inhibited");
-        std::set<uint64_t> run_issues;
         std::set<uint64_t> bank0_rounds;            // the read rounds of run instructions that read bank 0
         std::map<uint64_t, uint32_t> bank0_samples; // SIMT samples of bank 0 by cycle
         for (const auto& event : machine->trace().events()) {
@@ -918,7 +918,6 @@ TEST(Rf, back_to_back_same_bank_reads) {
                 require_eq(cycles.size(), 1, what + "issues of run instruction " + std::to_string(index), log);
                 const auto cycle = cycles[0];
                 issues.push_back(cycle);
-                run_issues.insert(cycle);
                 if (std::any_of(sources[index].begin(), sources[index].end(),
                         [&](uint32_t reg) { return reg % profile.rf_banks == 0; })) {
                     bank0_rounds.insert(cycle + 1);
@@ -936,13 +935,19 @@ TEST(Rf, back_to_back_same_bank_reads) {
                         std::to_string(index) + " at issue + 1", log);
                 }
             }
-            if (warps == 1) {
-                for (std::size_t i = 1; i < issues.size(); ++i) {
-                    require_eq(issues[i], issues[0] + i, what + "run instruction " + std::to_string(i) +
-                        "'s issue (back to back)", log);
-                }
-                // The stg's command slot reads r9 in the lds's round.
-                bank0_rounds.insert(issues[7] + 1);
+            for (std::size_t i = 1; i < issues.size(); ++i) {
+                require_eq(issues[i], issues[0] + i, what + "warp " + std::to_string(warp) + "'s run instruction " +
+                    std::to_string(i) + "'s issue (back to back)", log);
+            }
+            // The stg's command slot reads r9 in the lds's round.
+            if (warps == 1) bank0_rounds.insert(issues[7] + 1);
+            // Full sampling rate: from the run's first issue to its last, an
+            // instruction is accepted every cycle and bank 0 is sampled in
+            // every following cycle, once -- but in the lds.uni's round
+            // (uniform base only), where it is not sampled at all.
+            for (auto cycle = issues.front() + 1; cycle <= issues.back() + 1; ++cycle) {
+                const auto expected = static_cast<uint32_t>(bank0_rounds.count(cycle));
+                require_eq(bank0_samples[cycle], expected, what + "bank 0 samples at c" + std::to_string(cycle), log);
             }
             const auto base = [warp](uint32_t lane) { return 4 * lane + 64 * warp; };
             require_lanes(*machine, 10, 104, what + "arithmetic data", warp);
@@ -957,17 +962,6 @@ TEST(Rf, back_to_back_same_bank_reads) {
                 require_lanes([&](uint32_t lane) { return machine->read_gmem_u32(4096 + base(lane)); }, 100,
                     what + "memory data (the stg)");
             }
-        }
-        // Full sampling rate: from the run's first issue to its last, an
-        // instruction is accepted every cycle and bank 0 is sampled in
-        // every following cycle, once -- but in the lds.uni's round
-        // (uniform base only), where it is not sampled at all.
-        const auto first = *run_issues.begin();
-        const auto last = *run_issues.rbegin();
-        require_eq(run_issues.size(), last - first + 1, what + "the run's issue cycles (no gap)", log);
-        for (auto cycle = first + 1; cycle <= last + 1; ++cycle) {
-            const auto expected = static_cast<uint32_t>(bank0_rounds.count(cycle));
-            require_eq(bank0_samples[cycle], expected, what + "bank 0 samples at c" + std::to_string(cycle), log);
         }
         check_read_capacity(*machine, profile);
     }
@@ -1066,17 +1060,21 @@ TEST(Rf, same_bank_sources_are_malformed) {
 // same cycle. Every accepted instruction samples at its issue + 1; the beat
 // waits two cycles and the stream loses exactly one.
 //
-// Unrelated banks proceed: three warps, warps 0 and 1 reading bank 0 (r27)
-// every cycle they issue, warp 2 only bank 1 (r28); warp 0 issues an acc.st
-// of r0 amid its stream. In steady round-robin (w0, w1, w2) the beat wants
-// bank 0 at a + 4, right after warp 0's addi at a + 3, and is denied at a + 4
-// and a + 5 (warp 1's bank-0 addi, accepted at a + 4). Warp 2's bank-1 addi,
-// accepted at a + 5, reads no bank 0, so no inhibit bit is set and no warp is
-// refused: the beat takes the hole that addi leaves at a + 6. The warps
-// first meet at an mbar barrier so that every stream starts with its FIFO
-// full (three warps issuing every cycle share one fetch a cycle, so a stream
-// started behind a taken branch would get its words just in time, not
-// early).
+// Unrelated banks proceed: three warps, warps 0 and 1 with streams that read
+// bank 0 (r27), warp 2 with one that reads only bank 1 (r28); warp 0 issues
+// an acc.st of r0 amid its stream. Warp 0 is the warp that issued last, so it
+// issues every cycle while warps 1 and 2 stand ready at the heads of theirs.
+// The beat wants bank 0 at a + 4 and is denied there (warp 0's addi accepted
+// at a + 3 owns the port, and the one accepted at a + 4 takes it too), so
+// bank 0's read inhibit bit is set for a + 5: warp 0's addi is refused, warp
+// 1's (bank 0 too) is refused, and warp 2's bank-1 addi is accepted in that
+// cycle. The beat takes the hole it leaves at a + 6. The inhibit refuses by
+// bank, and the cycle is not lost. (From a + 5 warp 2 is the warp that issued
+// last and runs its stream to the end; then warp 0's goes on.)
+// Each warp's first instruction after its branch carries a stall count: warp
+// 0's so that warps 1 and 2 get through their branches before its stream
+// starts, theirs so that they do not start their streams in that gap and come
+// ready only once warp 0 is issuing every cycle with its FIFO full.
 TEST(Rf, async_reader_gets_the_hole) {
     const auto& profile = canonical_profile();
     {
@@ -1123,60 +1121,55 @@ TEST(Rf, async_reader_gets_the_hole) {
         for (uint32_t i = 0; i < 24; ++i) bank0 += "addi r2, r27, 2\n";
         std::string bank1;
         for (uint32_t i = 0; i < 48; ++i) bank1 += "addi r4, r28, 3\n";
-        const auto meet = [](const std::string& label) {
-            return "mbar.arrive [ur6]\n" + label + ": mbar.try_wait p3, [ur6], 0\n@!p3 bra.uni " + label + "\n";
-        };
-        auto launch = launch_warps(3);
-        write_mbar(image_bytes(launch.test_shmem, 8192), 4096, mbar_state(3, 3));
         // Warp 0's bank-0 stream is its own copy: a branch to warp 1's would
         // drain the acc.st's depbar first.
-        nanosm::Machine machine(profile, compile(R"(
+        auto machine = debug_machine(profile, R"(
             usread ur1, WARP_ID
             ur2r r50, ur1
             mov r27, 5
             mov r28, 7
             umov ur2, 0
             umov ur3, 0
-            umov ur6, 4096
             sread r0, LANE_ID
             setp.eq.u32 p0, r50, 2
             @p0 bra.uni other
             setp.eq.u32 p1, r50, 1
             @p1 bra.uni plain
-        )" + meet("meet0") + pad + R"(
-            acc.st [ur2, 64], r0
+            mov r60, 0 {pred=PT, stall=10, set=-, wait=-}
+        )" + pad + R"(
+            acc.st [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
+        )" + bank0 + R"(
+            halt {pred=PT, stall=0, set=-, wait=sb0}
+        plain: mov r60, 0 {pred=PT, stall=12, set=-, wait=-}
         )" + bank0 + R"(
             halt
-        plain:
-        )" + meet("meet1") + bank0 + R"(
+        other: mov r60, 0 {pred=PT, stall=12, set=-, wait=-}
+        )" + bank1 + R"(
             halt
-        other:
-        )" + meet("meet2") + bank1 + R"(
-            halt
-        )", profile), std::move(launch), {.timeline = true, .debug = true});
-        machine.run();
-        const auto log = " | issues" + issue_log(machine);
-        const auto issues = issue_records(machine);
+        )", 3);
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto issues = issue_records(*machine);
         const auto acc_st = std::find_if(issues.begin(), issues.end(), [](const auto& i) { return i.opcode == "acc.st"; });
         require(acc_st != issues.end(), "the acc.st did not issue" + log);
         const auto a = acc_st->cycle;
-        const auto warp_issued_at = [&](uint32_t warp, uint64_t cycle) {
+        const auto issued_at_by = [&](uint32_t warp, uint64_t cycle, const std::string& opcode) {
             return std::any_of(issues.begin(), issues.end(),
-                [&](const auto& i) { return i.warp == warp && i.cycle == cycle; });
+                [&](const auto& i) { return i.warp == warp && i.cycle == cycle && i.opcode == opcode; });
         };
-        require(warp_issued_at(0, a + 3) && warp_issued_at(1, a + 1) && warp_issued_at(2, a + 2),
-            "the three warps were not in steady round-robin around the acc.st" + log);
-        require(warp_issued_at(1, a + 4) && warp_issued_at(2, a + 5),
-            "warp 1's bank-0 addi and warp 2's bank-1 addi did not follow at a + 4 and a + 5" + log);
-        for (uint32_t warp = 0; warp < 3; ++warp) {
-            require(refusals(machine, warp, "RF read inhibited").empty(),
-                "warp " + std::to_string(warp) + " was inhibited although the bank-1 addi left the hole" + log);
+        for (uint64_t k = 1; k <= 4; ++k) {
+            require(issued_at_by(0, a + k, "addi"), "warp 0 did not issue every cycle after its acc.st" + log);
         }
-        require_eq(last_rf_read(machine, 0), a + 6, "the beat's read (the hole at a + 6)", log);
+        require_eq(refusals(*machine, 0, "RF read inhibited"), Slices{{a + 5, 1}}, "warp 0's refusal (start, cycles)", log);
+        require_eq(refusals(*machine, 1, "RF read inhibited"), Slices{{a + 5, 1}}, "warp 1's refusal (start, cycles)", log);
+        require(refusals(*machine, 2, "RF read inhibited").empty(), "warp 2, which reads only bank 1, was inhibited" + log);
+        require(issued_at_by(2, a + 5, "addi") && issued_at_by(2, a + 6, "addi"),
+            "warp 2's bank-1 addis did not issue at a + 5 (the inhibited cycle) and a + 6" + log);
+        require_eq(last_rf_read(*machine, 0), a + 6, "the beat's read (the hole at a + 6)", log);
         for (uint32_t warp = 0; warp < 3; ++warp) {
-            require(machine.read_reg(warp, 0, warp == 2 ? 4 : 2) == (warp == 2 ? 10u : 7u), "data");
+            require(machine->read_reg(warp, 0, warp == 2 ? 4 : 2) == (warp == 2 ? 10u : 7u), "data");
         }
-        check_read_capacity(machine, profile);
+        check_read_capacity(*machine, profile);
     }
 }
 

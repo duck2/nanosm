@@ -93,7 +93,12 @@ TEST(Urf, uniform_arithmetic_and_moves) {
 // reader L + Wu = 4 after its writer and a vector reader of ur2r 6 after it
 // (like mov); each write is presented at the URF write port at its issue + L.
 // Four warps writing back to back present in four different cycles, each at
-// its own issue + L: one issue per cycle is one write per cycle.
+// its own issue + L: one issue per cycle is one write per cycle. The four
+// usreads issue in consecutive cycles (each warp then waits for its own
+// result, so the next warp up goes). Warp 0's uaddi issues L + Wu after its
+// usread; a warp that has issued goes again, so its halt follows at once and
+// each later warp's uaddi is one more cycle behind: warp w's is L + Wu + w
+// after its usread.
 TEST(Urf, write_and_read_timing) {
     const auto& profile = canonical_profile();
     require(nanosm::issue_to_urf_port(profile) == 3 && nanosm::issue_to_urf_visible(profile) == 5,
@@ -148,8 +153,9 @@ TEST(Urf, write_and_read_timing) {
             require(found != issues.end(), "warp " + std::to_string(warp) + " did not issue it");
             return found->cycle;
         };
-        require_eq(of_warp(uaddis), of_warp(usreads) + 4,
-            "warp " + std::to_string(warp) + ": the dependent uniform reader's issue (L + Wu after its writer)",
+        require_eq(of_warp(uaddis), of_warp(usreads) + 4 + warp,
+            "warp " + std::to_string(warp) + ": the dependent uniform reader's issue (L + Wu after its writer, "
+            "and one more cycle for each lower warp's halt)",
             issue_log(machine));
         require(machine.read_ureg(warp, 1) == warp + 10, "uaddi read its source too early");
     }

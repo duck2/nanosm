@@ -461,12 +461,13 @@ TEST(Shmem, stores_back_to_back_and_done) {
 
 // A-read and A-write are independent services: one warp's sixteen-round lds
 // and another warp's sixteen-round sts are granted in the same cycles. The
-// warps' bra.uni issue a cycle apart; the reader's lds follows its not-taken
-// branch by branch_not_taken_interval, the writer's sts its mov at the target
-// by alu_distance, the target the taken branch by branch_taken_interval
-// (src/timing.hpp). So the sts issues 1 + taken - not taken + alu_distance
-// after the lds, each is granted t + 1 after its issue, and both services
-// grant in every one of the cycles the two sixteen-cycle windows share.
+// reader (warp 0) issues its bra.uni first and, the warp that issued last
+// going again, its lds as soon as the branch has resolved not taken; the
+// writer's bra.uni issues the cycle after the lds, its mov at the target
+// branch_taken_interval later and its sts alu_distance after the mov
+// (src/timing.hpp). So the sts issues 1 + taken + alu_distance after the lds,
+// each is granted t + 1 after its issue, and both services grant in every one
+// of the cycles the two sixteen-cycle windows share.
 TEST(Shmem, a_read_and_a_write_same_cycle) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, compile(R"(
@@ -488,9 +489,9 @@ TEST(Shmem, a_read_and_a_write_same_cycle) {
     for (const auto& grant : grants_of(*machine, "A-read")) read_cycles.insert(grant.cycle);
     uint32_t together = 0;
     for (const auto& grant : grants_of(*machine, "A-write")) together += read_cycles.contains(grant.cycle) ? 1 : 0;
-    const auto apart = 1 + nanosm::branch_taken_interval - nanosm::branch_not_taken_interval + alu_distance(profile);
+    const auto apart = 1 + nanosm::branch_taken_interval + alu_distance(profile);
     require_eq(issued_at(*machine, 9 * 8).at(0), issued_at(*machine, 6 * 8).at(0) + apart,
-        "the sts's issue (1 + taken - not taken + alu_distance after the lds)", ":" + issue_log(*machine));
+        "the sts's issue (1 + taken + alu_distance after the lds)", ":" + issue_log(*machine));
     require_eq(read_cycles.size(), 16, "A-read grant cycles");
     require_eq(together, 16 - apart, "cycles both A-read and A-write granted");
     require_lanes(*machine, 3, [](uint32_t lane) { return 0x100 + 16 * lane; }, "the load's words");
@@ -516,7 +517,7 @@ TEST(Shmem, round_robin_tma_reads_and_loads) {
         const std::string priming = primed ? "lds.uni r5, [ur1 + 8] {pred=PT, stall=0, set=sb3, wait=-}\n"
                                              "lds.uni r6, [ur1 + 12] {pred=PT, stall=0, set=sb4, wait=-}\n"
                                            : "";
-        const std::string stall = primed ? "14" : "16";
+        const std::string stall = "16";
         // The TMA's operands (buffer at 1024 in ur10, completing into 4104 in
         // ur11, coordinate 0 in ur8); the last umov stalls.
         auto machine = gmem_debug_machine(profile, with_blocker(priming +
@@ -1648,10 +1649,15 @@ TEST(Shmem, try_wait_behind_its_warps_arrive) {
 
 // A full queue refuses issue, and only that warp: warp 0 issues five loads
 // into a short queue and is refused while its unit works through them; warp
-// 1's independent arithmetic issues in those cycles. Shared memory: five
-// sixteen-round lds into a two-entry read queue ("read queue full"). The LSU:
-// five ldg into a one-entry queue in front of two command slots ("LSU queue
-// full").
+// 1's independent arithmetic issues in a cycle warp 0 is refused in. (Warp
+// 1's first mov carries a stall count, so that warp 0, the lower-numbered
+// warp, gets to its loads meanwhile: a warp that issues goes on issuing while
+// it can, and warp 1's movs can always issue. Warp 1 comes back while warp 0,
+// the warp that issued last, is being refused, and takes that cycle. From
+// then warp 1 is the last to have issued and warp 0 is not asked again until
+// warp 1 has halted.) Shared memory: five sixteen-round lds into a two-entry
+// read queue ("read queue full"). The LSU: five ldg into a one-entry queue in
+// front of two command slots ("LSU queue full").
 namespace {
 
 struct FullQueueCase {
@@ -1682,7 +1688,7 @@ TEST_P(FullQueue, refuses_only_its_warp) {
         loads += c.load + " r" + std::to_string(3 + k) + ", [r0 + " + std::to_string(4 * (k + 1)) +
             "] {pred=PT, stall=0, set=sb" + std::to_string(k) + ", wait=-}\n";
     }
-    std::string movs = "math: ";
+    std::string movs = "math: mov r22, 0 {pred=PT, stall=20, set=-, wait=-}\n";
     for (uint32_t k = 0; k < 40; ++k) movs += "mov r" + std::to_string(10 + k % 12) + ", " + std::to_string(k) + "\n";
     const auto text = R"(
         usread ur9, WARP_ID
@@ -1697,9 +1703,9 @@ TEST_P(FullQueue, refuses_only_its_warp) {
     const auto refused = refusals(*machine, 0, c.reason);
     require(!refused.empty() && machine->trace().summary().*c.counter != 0,
         "warp 0 was never refused for '" + c.reason + "'" + issue_log(*machine));
-    uint64_t during = 0; // warp 1's movs (only warp 1 runs them, from pc 96)
+    uint64_t during = 0; // warp 1's forty movs (only warp 1 runs them, from pc 104)
     for (uint32_t k = 0; k < 40; ++k) {
-        for (const auto cycle : issued_at(*machine, 96 + 8 * k)) {
+        for (const auto cycle : issued_at(*machine, 104 + 8 * k)) {
             for (const auto& [first, cycles] : refused) {
                 if (cycle >= first && cycle < first + cycles) ++during;
             }

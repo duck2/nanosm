@@ -147,9 +147,17 @@ void Machine::lower_read_depbar(Wires& w, uint32_t warp, const Instruction& inst
 // Issue: the scheduler, after the units and the dispatch pipeline's end
 // ===========================================================================
 
-// The scheduler: from the cursor, the first warp whose next instruction can
-// be accepted issues (one per cycle). The heads are the FIFOs' Q, decoded as
-// they landed: a packet landing now is a candidate from the next cycle.
+// The scheduler: at most one warp issues a cycle. The warp that issued last
+// issues again if its next instruction can be accepted; otherwise the
+// lowest-numbered warp whose next instruction can be accepted does (a fixed
+// priority, warp 0 first). "Last" is a register (last_issued_): the warp of
+// the most recent accepted instruction, its halt included. It holds through
+// cycles in which nothing issues, a warp that has halted stays in it until
+// another warp issues (it is never ready, so the fixed priority decides), and
+// at launch it is warp 0, which the fixed priority would try first anyway.
+// Fetch does not follow this: it is round-robin over the warps with room
+// (front_end.cpp). The heads are the FIFOs' Q, decoded as they landed: a
+// packet landing now is a candidate from the next cycle.
 //
 // Every warp's trace state comes from its own registers whether or not the
 // scheduler reached it: halted, its own waits (probe, wait slot, stall
@@ -174,11 +182,13 @@ void Machine::decide_issue(Wires& w) {
         if (!front_end[warp].halted && front_end[warp].buffer.empty()) ++fifo_empty;
     }
     trace_->instruction_fifo_empty(fifo_empty);
-    // The scan keeps going past the winner (for the trace), so it walks from
-    // the cursor as it was at the start of the cycle.
-    const auto cursor = scheduler_cursor_.cur();
-    for (uint32_t offset = 0; offset < warps_.size(); ++offset) {
-        const auto index = (cursor + offset) % static_cast<uint32_t>(warps_.size());
+    // The scan tries the warp that issued last, then every other warp from
+    // warp 0 up. It keeps going past the winner (for the trace).
+    const auto last = last_issued_.cur();
+    const auto warp_count = static_cast<uint32_t>(warps_.size());
+    for (uint32_t step = 0; step < warp_count; ++step) {
+        // Step 0 is the last warp; steps 1.. are warps 0, 1, ... with it left out.
+        const uint32_t index = step == 0 ? last : step <= last ? step - 1 : step;
         auto& warp = warps_[index];
         if (front_end[index].halted) {
             states[index].state = WarpState::halted;
@@ -247,9 +257,9 @@ void Machine::decide_issue(Wires& w) {
 //      pipeline. Operand-value panics (alignment, bounds) happen in the
 //      unit, where the addresses are added.
 // What an acceptance changes goes into w.issue, which its drivers apply --
-// the warp's stall countdown, the SFU's occupancy and the scheduler's cursor
-// (drive_scheduler), the buffer's pop and the warp's pc (step_front_end)
-// included.
+// the warp's stall countdown, the SFU's occupancy and the scheduler's last
+// issued warp (drive_scheduler), the buffer's pop and the warp's pc
+// (step_front_end) included.
 Machine::IssueAttempt Machine::try_issue(Warp& warp, Wires& w) {
     const auto& head = head_entry(warp);
     const Instruction inst = head.instruction;
@@ -641,15 +651,15 @@ void Machine::drive_issue_read_banks(const Wires& w) {
     }
 }
 
-// The scheduler's registers. The cursor moves to the warp after the one
-// accepted now. The accepted warp's stall countdown loads its instruction's
-// stall count less one (0 for a stall of 0); every other count goes down to
-// 0. The SFU's occupancy countdown loads G - 1 at an SFU op's accept and
-// otherwise goes down to 0 (machine.hpp, beside the registers).
+// The scheduler's registers. The last issued warp becomes the one accepted
+// now (it holds when nothing is accepted). The accepted warp's stall
+// countdown loads its instruction's stall count less one (0 for a stall of
+// 0); every other count goes down to 0. The SFU's occupancy countdown loads
+// G - 1 at an SFU op's accept and otherwise goes down to 0 (machine.hpp,
+// beside the registers).
 void Machine::drive_scheduler(const Wires& w) {
-    if (w.issue.popped.has_value()) {
-        const uint32_t next = (*w.issue.popped + 1) % static_cast<uint32_t>(warps_.size());
-        if (next != scheduler_cursor_.cur()) scheduler_cursor_.set_next(next, "drive_scheduler");
+    if (w.issue.popped.has_value() && *w.issue.popped != last_issued_.cur()) {
+        last_issued_.set_next(*w.issue.popped, "drive_scheduler");
     }
     const auto& stalls = stall_left_.cur();
     for (uint32_t warp = 0; warp < stalls.size(); ++warp) {

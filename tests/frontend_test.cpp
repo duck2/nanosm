@@ -69,27 +69,55 @@ TEST(FrontEnd, lone_warp_issue_rate) {
 }
 
 // Several warps of independent instructions. Fetch serves the warps with room
-// in turn and issue takes the heads in turn: warp w's k-th instruction issues
-// at fetch_to_issue + w + W x k, one issue per cycle between the W warps
-// (with sixteen, each warp needs a packet every 32 cycles: the fetch port has
-// room to spare). From launch every warp has room for both its packet
-// entries, so the first 2W fetches go round the W warps twice: fetch i at
-// ci, warp i mod W, packet 16 x (i / W).
-TEST(FrontEnd, warps_interleave) {
+// in turn (round-robin: it does not follow issue). Issue takes the warp that
+// issued last while it has an instruction, and otherwise the lowest-numbered
+// warp that has one. An instruction issues in every cycle from fetch_to_issue
+// on, and a warp is left only after a packet's second word (its FIFO is
+// empty) or after its halt.
+//   Two warps: warp 1's two packet entries are full after its second fetch,
+//   so every later fetch is warp 0's and warp 0 issues its nine words back to
+//   back; warp 1's nine follow.
+//   Sixteen: the fetch round brings a warp one packet in sixteen cycles, so a
+//   warp issues its packet's two words and its FIFO is empty. Warp w's first
+//   two words issue at fetch_to_issue + 2w and the cycle after, for warps 0
+//   to 7; then warp 0's second packet (fetched at c16, when the round came
+//   back to it) goes ahead of warp 8's first. Issue takes one word a cycle
+//   and fetch brings two, so the lower warps are never all empty: warps 8 to
+//   15 issue nothing until warps 0 to 7 have halted.
+// From launch every warp has room for both its packet entries, so the first
+// 2W fetches go round the W warps twice: fetch i at ci, warp i mod W, packet
+// 16 x (i / W).
+TEST(FrontEnd, several_warps_issue_and_fetch) {
     for (const uint32_t warps : {2u, 16u}) {
         const auto& profile = canonical_profile();
         auto machine = machine_as_written(profile, independent_movs(8) + "halt\n", warps);
         machine->run();
         const auto issues = issue_records(*machine);
-        require_eq(issues.size(), 9u * warps, std::to_string(warps) + " warps: issue count");
+        const auto what = std::to_string(warps) + " warps: ";
+        const auto log = ":" + issue_log(*machine);
+        require_eq(issues.size(), 9u * warps, what + "issue count");
+        std::size_t lower_last = 0;
+        std::size_t upper_first = issues.size();
         for (std::size_t i = 0; i < issues.size(); ++i) {
             const auto& [cycle, warp, pc, opcode] = issues[i];
-            const uint64_t k = pc / 8;
-            require(cycle == nanosm::fetch_to_issue + i && warp == i % warps &&
-                    cycle == nanosm::fetch_to_issue + warp + warps * k,
-                std::to_string(warps) + " warps: issue " + std::to_string(i) + " at c" + std::to_string(cycle) +
-                    " warp " + std::to_string(warp) + " pc " + std::to_string(pc));
+            const auto at = what + "issue " + std::to_string(i) + " at c" + std::to_string(cycle) + " warp " +
+                std::to_string(warp) + " pc " + std::to_string(pc);
+            require(cycle == nanosm::fetch_to_issue + i, at + ": not one issue in every cycle" + log);
+            if (i + 1 < issues.size() && issues[i + 1].warp != warp) {
+                require(pc % 16 == 8 || opcode == "halt",
+                    at + ": the warp that issued last was left with an instruction in its FIFO" + log);
+            }
+            if (warps == 2) {
+                require(warp == i / 9 && pc == 8 * (i % 9), at + ": not warp 0's nine words, then warp 1's" + log);
+            } else if (i < 16) {
+                require(warp == i / 2 && pc == 8 * (i % 2), at + ": not the lower warps' first packets in turn" + log);
+            } else if (i < 18) {
+                require(warp == 0 && pc == 8 * (i - 14), at + ": not warp 0's second packet ahead of warp 8" + log);
+            }
+            if (warp < warps / 2) lower_last = i;
+            else upper_first = std::min(upper_first, i);
         }
+        require(lower_last < upper_first, what + "an upper warp issued before the lower warps had halted" + log);
         const auto fetches = fetch_records(*machine);
         for (std::size_t i = 0; i < 2u * warps; ++i) {
             const auto [cycle, warp, pc] = fetches.at(i);
