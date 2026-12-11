@@ -989,7 +989,7 @@ TEST(Shmem, cross_warp_race) {
         return by_warp("other") + R"(
             umov ur10, 1024
             umov ur11, 4104
-            umov ur8, 0 {pred=PT, stall=20, set=-, wait=-}
+            umov ur8, 0 {pred=PT, stall=30, set=-, wait=-}
             )" + command + R"(
             umov ur4, 4104
         wait: mbar.try_wait p0, [ur4], 0

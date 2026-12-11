@@ -1768,7 +1768,6 @@ private:
     struct FetchGrant {
         std::optional<uint32_t> warp; // granted now: the memory samples its fetch_pc at this edge
         uint32_t pc = 0;              // the packet's address (a multiple of 16)
-        uint32_t cursor_after = 0;
     };
     struct FetchedPacket {
         uint32_t warp = 0;
@@ -2098,12 +2097,14 @@ private:
 
     // ---- Registers: the declared storage boundaries ----
     // The front end: per warp slot its instruction buffer, PCs and halted bit, then the
-    // instruction memory's read in flight, the fetch round-robin cursor and the issue register's
-    // branch.
+    // instruction memory's read in flight and the issue register's branch.
     Regs<WarpFrontEnd> front_end_{clocked_,Unit::front_end, "instruction buffers (decoded instructions) and PCs"};
     Reg<std::optional<FetchRead>> fetch_read_{clocked_,Unit::front_end, "instruction memory read (address, tag)"};
-    Reg<uint32_t> fetch_cursor_{clocked_,Unit::front_end, "fetch round-robin cursor"};
     Reg<std::optional<IssuedBranch>> issue_branch_{clocked_,Unit::branches, "issue register: branch"};
+    // The warp whose instruction was accepted last (0 at launch, and it holds while nothing
+    // issues). Issue's scheduler drives it and tries it first, then the other warps from the
+    // highest-numbered down. Fetch takes the same order (decide_fetch).
+    Reg<uint32_t> last_issued_{clocked_,Unit::issue, "scheduler last issued warp"};
     // Per warp slot its active mask, stack depth and top copy, and the stack memory's one read
     // in flight.
     Regs<WarpDivergence> divergence_{clocked_,Unit::branches, "active masks, divergence stack depths and tops"};
@@ -2280,11 +2281,7 @@ private:
     Pipe<UrfWrite> urf_pipe_{clocked_,Unit::uniform_file, "URF write pipeline"};
 
     // ---- Unit-internal state (only its own unit's code touches it) ----
-    // Issue: the scheduler's registers (drive_scheduler).
-    // The warp whose instruction was accepted last (0 at launch, and it holds while nothing
-    // issues). The scheduler tries it first, then the other warps from the highest-numbered
-    // down.
-    Reg<uint32_t> last_issued_{clocked_,Unit::issue, "scheduler last issued warp"};
+    // Issue: the scheduler's registers (drive_scheduler), and last_issued_ above.
     // Per warp slot, its stall countdown: the cycles before the warp may issue again. It loads
     // the accepted instruction's stall count less one (the count includes the accept's own
     // cycle), and the warp is held while it is nonzero.

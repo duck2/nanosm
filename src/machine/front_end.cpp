@@ -12,27 +12,34 @@ namespace nanosm {
 // ===========================================================================
 
 // The fetch granted this cycle: one packet (the two words at an aligned 16-byte address) for
-// one warp, round-robin over the warps that ask. A read in flight counts against its warp's
-// buffer room, so a landing always finds room. Whether the warp could issue does not matter.
+// one warp. It goes to the warp that issued last (last_issued_) if that warp asks, else to the
+// highest-numbered warp that asks: issue's pick order. A read in flight counts against its
+// warp's buffer room, so a landing always finds room. Whether the warp could issue does not
+// matter.
 Machine::FetchGrant Machine::decide_fetch() const {
     const auto& front_end = front_end_.cur();
     const auto& read = fetch_read_.cur();
     const auto& branch = issue_branch_.cur();
-    std::vector<uint8_t> has_space(front_end.size(), 0);
-    for (uint32_t warp = 0; warp < front_end.size(); ++warp) {
+    const auto asks = [&](uint32_t warp) {
         const auto& slot = front_end[warp];
         const std::size_t in_flight = read.has_value() && read->warp == warp ? 1 : 0;
         const bool branch_unresolved = branch.has_value() && branch->warp == warp && holds_its_warp(*branch);
-        has_space[warp] = !slot.halted && !branch_unresolved &&
-            slot.buffer.size() + in_flight < config_.core_instruction_buffer_packets ? 1 : 0;
-    }
-    const auto choice = round_robin_grant(has_space, fetch_cursor_.cur(), 1);
+        return !slot.halted && !branch_unresolved &&
+            slot.buffer.size() + in_flight < config_.core_instruction_buffer_packets;
+    };
     FetchGrant grant;
-    grant.cursor_after = choice.cursor_after;
-    if (!choice.granted.empty()) {
-        grant.warp = choice.granted.front();
-        grant.pc = front_end[*grant.warp].fetch_pc;
+    const auto last = last_issued_.cur();
+    if (asks(last)) {
+        grant.warp = last;
+    } else {
+        for (auto warp = static_cast<uint32_t>(front_end.size()); warp-- > 0;) {
+            if (asks(warp)) {
+                grant.warp = warp;
+                break;
+            }
+        }
     }
+    if (grant.warp.has_value()) grant.pc = front_end[*grant.warp].fetch_pc;
     return grant;
 }
 
@@ -150,14 +157,10 @@ void Machine::drive_front_end(const Wires& w) {
     }
 }
 
-// The instruction memory's read register: the fetch granted now, else empty. The fetch
-// cursor moves only on a grant.
+// The instruction memory's read register: the fetch granted now, else empty.
 void Machine::drive_fetch(const Wires& w) {
     std::optional<FetchRead> next;
-    if (w.fetch.warp.has_value()) {
-        next = FetchRead{*w.fetch.warp, w.fetch.pc};
-        if (w.fetch.cursor_after != fetch_cursor_.cur()) fetch_cursor_.set_next(w.fetch.cursor_after, "drive_fetch");
-    }
+    if (w.fetch.warp.has_value()) next = FetchRead{*w.fetch.warp, w.fetch.pc};
     if (next != fetch_read_.cur()) fetch_read_.set_next(next, "drive_fetch");
 }
 

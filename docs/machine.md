@@ -8,7 +8,7 @@ a unit, find its source file in the list at the top of `src/machine/machine.cpp`
 
 ```
  instruction memory
-        |   fetch: one packet a cycle, round robin over the warps;
+        |   fetch: one packet a cycle, following issue's pick;
         |   each word is decoded once, as its packet lands
         v
  instruction buffers, one per warp (decoded instructions)
@@ -227,11 +227,10 @@ tried first and the fixed order after it. Fetch brings warp 0 the first packet, 
 issues first in any case unless its first instruction has to wait. Nothing ages a waiting
 warp: a low-numbered warp issues only in the cycles every higher one leaves.
 
-Fetch does not follow the pick. It stays round robin over the warps with room in their
-instruction buffers, whichever warp issue is taking (Huerta et al. assume a fetch that
-follows the warp that issued). So the warp that issued last can run out of instructions:
-with sixteen warps of straight-line code the round brings a warp one packet of two
-instructions in sixteen cycles, the warp issues the two, and the pick moves on.
+Fetch follows the pick: the instruction memory's one read a cycle goes to the warp in
+"last" if it has room in its instruction buffer, otherwise to the highest-numbered warp with
+room (`decide_fetch` in `src/machine/front_end.cpp`). Huerta et al. assume a fetch that
+follows the warp that issued. The fallback to the highest-numbered warp is this machine's.
 
 Everything issue asks is a register: the warp's own state (stall count, one bit per
 depbar, three bits for its shared-memory order, a probe out, asleep, a branch pending), a

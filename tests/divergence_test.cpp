@@ -577,7 +577,7 @@ DONE:   stg    [%out_ptr], %steps
     nanosm::Machine shipped_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(shipped_prog), profile), make_launch());
     shipped_machine.run(1000000);
     check_run(shipped_machine, "shipped diverge.qtx");
-    require_eq(shipped_machine.cycle(), uint64_t{7569}, "shipped kernels/diverge.qtx cycle count moved");
+    require_eq(shipped_machine.cycle(), uint64_t{7577}, "shipped kernels/diverge.qtx cycle count moved");
 
     nanosm::Machine plain_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(plain_prog), profile), make_launch());
     plain_machine.run(1000000);

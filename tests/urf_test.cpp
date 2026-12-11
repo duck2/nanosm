@@ -141,7 +141,7 @@ TEST(Urf, write_and_read_timing) {
             return found->cycle;
         };
         // Cycles each warp's uaddi waits for the issue slot.
-        const std::array<uint64_t, 4> late{0, 5, 0, 1};
+        const std::array<uint64_t, 4> late{1, 1, 1, 1};
         require_eq(of_warp(uaddis), of_warp(usreads) + 6 + late[warp],
             "warp " + std::to_string(warp) + ": the dependent uniform reader's issue (L + Wu after its writer, "
             "and its wait for the issue slot)",

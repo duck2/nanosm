@@ -1,4 +1,4 @@
-// The front end: the warps' instruction FIFOs, round-robin fetch, branch redirects, and words
+// The front end: the warps' instruction FIFOs, fetch, branch redirects, and words
 // that are fetched and never issued.
 #include "test_support.hpp"
 
@@ -53,55 +53,61 @@ TEST(FrontEnd, lone_warp_issue_rate) {
     }
 }
 
-// Several warps of independent instructions: one issue every cycle, a warp
-// left only when its FIFO is empty or it has halted, the order issue takes
-// the warps in, and the first fetches going round the warps.
+// Several warps of independent instructions: one issue every cycle, each warp run from its
+// first word to its halt (warp 0 first, then the rest from the highest-numbered down), and the
+// first fetches filling warp 0's FIFO, then the highest-numbered warp's.
 TEST(FrontEnd, several_warps_issue_and_fetch) {
     for (const uint32_t warps : {2u, 16u}) {
         const auto& profile = canonical_profile();
-        auto machine = machine_as_written(profile, independent_movs(8) + "halt\n", warps);
+        constexpr uint32_t movs = 8;
+        auto machine = machine_as_written(profile, independent_movs(movs) + "halt\n", warps);
         machine->run();
         const auto issues = issue_records(*machine);
         const auto what = std::to_string(warps) + " warps: ";
         const auto log = ":" + issue_log(*machine);
-        require_eq(issues.size(), 9u * warps, what + "issue count");
-        std::size_t upper_last = 0; // the last issue of a warp of the upper half (its halt)
-        for (std::size_t i = 0; i < issues.size(); ++i) {
-            if (issues[i].warp >= warps / 2) upper_last = i;
-        }
+        constexpr std::size_t words = movs + 1;
+        require_eq(issues.size(), words * warps, what + "issue count");
         for (std::size_t i = 0; i < issues.size(); ++i) {
             const auto& [cycle, warp, pc, opcode] = issues[i];
             const auto at = what + "issue " + std::to_string(i) + " at c" + std::to_string(cycle) + " warp " +
                 std::to_string(warp) + " pc " + std::to_string(pc);
             require(cycle == nanosm::fetch_to_issue + i, at + ": not one issue in every cycle" + log);
-            if (i + 1 < issues.size() && issues[i + 1].warp != warp) {
-                require(pc % 16 == 8 || opcode == "halt",
-                    at + ": the warp that issued last was left with an instruction in its FIFO" + log);
-            }
-            if (warps == 2) {
-                require(warp == i / 9 && pc == 8 * (i % 9), at + ": not warp 0's words, then warp 1's" + log);
-            } else if (i < 16) {
-                require(warp == 2 * (i / 2) && pc == 8 * (i % 2),
-                    at + ": not the even warps' first packets, each the highest landed" + log);
-            } else if (i < 24) {
-                require(warp == 15 - 2 * ((i - 16) / 2) && pc == 8 * (i % 2),
-                    at + ": not the first packets of warps 15, 13, 11 and 9, the highest waiting" + log);
-            } else if (i < 26) {
-                require(warp == 8 && pc == 8 * (i - 22), at + ": not warp 8's second packet ahead of warp 7's first" + log);
-            }
-            if (warps == 16 && warp < 8 && i >= 8) {
-                require(i > upper_last, at + ": a lower warp issued before the upper warps had halted" + log);
-                require(warp <= issues[i - 1].warp,
-                    at + ": the lower warps did not run to their halts from warp 7 down" + log);
-            }
+            const auto turn = static_cast<uint32_t>(i / words);
+            require(warp == (turn == 0 ? 0 : warps - turn) && pc == 8 * (i % words),
+                at + ": not warp 0 to its halt, then each warp to its halt from the highest-numbered down" + log);
         }
         const auto fetches = fetch_records(*machine);
-        for (std::size_t i = 0; i < 2u * warps; ++i) {
+        const uint32_t packets = profile.core_instruction_buffer_packets;
+        for (uint32_t i = 0; i < 2 * packets; ++i) {
             const auto [cycle, warp, pc] = fetches.at(i);
-            require(cycle == i && warp == i % warps && pc == 16 * (i / warps),
-                std::to_string(warps) + " warps: fetch " + std::to_string(i) + " was not round-robin");
+            require(cycle == i && warp == (i < packets ? 0 : warps - 1) && pc == 16 * (i % packets),
+                what + "fetch " + std::to_string(i) + " did not fill warp 0's FIFO, then the highest warp's");
         }
         for (uint32_t warp = 0; warp < warps; ++warp) require(machine->read_reg(warp, 0, 7) == 7, "mov data");
+    }
+}
+
+// Four warps of straight-line code: the fetch goes to the warp that issued last (warp 0 at
+// launch) while it has room, ahead of warps with empty FIFOs, and otherwise to the
+// highest-numbered warp with room.
+TEST(FrontEnd, fetch_follows_issue) {
+    const auto& profile = canonical_profile();
+    require(profile.core_instruction_buffer_packets == 2, "this test is written for another FIFO size");
+    auto machine = machine_as_written(profile, independent_movs(12) + "halt\n", 4);
+    machine->run();
+    const auto fetches = fetch_records(*machine);
+    require(fetches.size() >= 12, "too few fetches");
+    using Fetch = std::tuple<uint64_t, uint32_t, uint32_t>;
+    const std::vector<Fetch> last_warp{{0, 0, 0}, {1, 0, 16}, {4, 0, 32}, {6, 0, 48}, {8, 0, 64}, {10, 0, 80}};
+    const std::vector<Fetch> highest_with_room{{2, 3, 0}, {3, 3, 16}, {5, 2, 0}, {7, 2, 16}, {9, 1, 0}, {11, 1, 16}};
+    const auto log = ":" + issue_log(*machine);
+    for (const auto& fetch : last_warp) {
+        require(fetches.at(std::get<0>(fetch)) == fetch,
+            "cycle " + std::to_string(std::get<0>(fetch)) + ": not warp 0's next packet, the warp that issued last" + log);
+    }
+    for (const auto& fetch : highest_with_room) {
+        require(fetches.at(std::get<0>(fetch)) == fetch,
+            "cycle " + std::to_string(std::get<0>(fetch)) + ": not the highest-numbered warp with room" + log);
     }
 }
 
@@ -324,10 +330,10 @@ TEST(FrontEnd, warp_slots_and_profile_fields) {
     }
 }
 
-// A redirected warp refills behind the warps already asking for a fetch: with every warp
-// starting on a taken branch, warp 0's target packet is read only when the round-robin comes
-// back to warp 0.
-TEST(FrontEnd, redirect_behind_many_fetchers) {
+// Every warp starts on a taken branch: each redirected warp, the one that issued last, has its
+// target packet read as its branch resolves, and warp 0's is read ahead of the warps still
+// waiting for their first packet.
+TEST(FrontEnd, redirect_among_many_fetchers) {
     const auto& profile = canonical_profile();
     auto machine = machine_as_written(profile, R"(
             bra target
@@ -336,16 +342,26 @@ TEST(FrontEnd, redirect_behind_many_fetchers) {
             halt
     )", 16);
     machine->run();
+    using Fetch = std::tuple<uint64_t, uint32_t, uint32_t>;
     const auto fetches = fetch_records(*machine);
+    const auto log = ":" + issue_log(*machine);
+    constexpr uint32_t target_pc = 16;
+    uint64_t warp0_refill = 0;
     for (uint32_t warp = 0; warp < 16; ++warp) {
-        const auto [cycle, w, pc] = fetches.at(warp);
-        require(cycle == warp && w == warp && pc == 0, "packet 0 fetches were not one a cycle, in warp order");
+        const auto what = "warp " + std::to_string(warp) + ": ";
+        const auto branch = warp_issue_cycles(*machine, warp, 0);
+        require(branch.size() == 1, what + "the branch did not issue once" + log);
+        const auto refill = branch.front() + nanosm::branch_taken_interval - nanosm::fetch_to_issue;
+        require(std::count(fetches.begin(), fetches.end(), Fetch{refill, warp, target_pc}) == 1,
+            what + "the target packet was not read as the branch resolved" + log);
+        require(warp_issue_cycles(*machine, warp, target_pc) == std::vector<uint64_t>{branch.front() + nanosm::branch_taken_interval},
+            what + "the target did not issue the taken interval after the branch" + log);
+        if (warp == 0) warp0_refill = refill;
     }
-    const auto [cycle16, warp16, pc16] = fetches.at(16);
-    require(cycle16 == 16 && warp16 == 0 && pc16 == 16,
-        "warp 0's target packet was not read when the round-robin came back to it");
-    require(warp_issue_cycles(*machine, 0, 16) == std::vector<uint64_t>{16 + nanosm::fetch_to_issue},
-        "warp 0's target did not issue fetch_to_issue after its read:" + issue_log(*machine));
+    for (const auto& [cycle, warp, pc] : fetches) {
+        require(cycle > warp0_refill || warp == 0 || warp == 15,
+            "warp " + std::to_string(warp) + " was fetched for ahead of warp 0's target packet" + log);
+    }
     for (uint32_t warp = 0; warp < 16; ++warp) {
         require(machine->read_reg(warp, 0, 1) == 0 && machine->read_reg(warp, 0, 2) == 2,
             "warp " + std::to_string(warp) + ": data");
