@@ -960,9 +960,9 @@ TEST(Rf, back_to_back_same_bank_reads) {
     }
 }
 
-// Distinct sources of one instruction in one RF bank: qtxc parts them with a copy and a warning.
-// The assembler and kernel load take as many as a read window reads there and refuse more, naming
-// the instruction and the registers. Uniform operands and a register named twice are no more reads.
+// Distinct sources of one instruction in one RF bank: qtxc leaves them alone while they fit the
+// read window and parts them with a copy and a warning only past it, as the assembler and kernel
+// load refuse them. Uniform operands and a register named twice are no more reads.
 TEST(Rf, same_bank_sources) {
     const auto& profile = canonical_profile();
     const std::vector<std::tuple<std::string, std::string, uint32_t>> cases{
@@ -976,22 +976,26 @@ TEST(Rf, same_bank_sources) {
     };
     for (const auto& [line, registers, in_one_bank] : cases) {
         const auto source = line + "\nhalt\n";
-        // qtxc's copy passes the assembler.
-        const auto repaired = qtx_program(source, profile);
-        require(repaired.copies >= 1 && repaired.warnings.size() == repaired.copies &&
-                repaired.warnings.front().rfind("line 1: '", 0) == 0 &&
-                repaired.warnings.front().find("from one register-file bank; qtxc inserted a copy of %r") !=
-                    std::string::npos &&
-                repaired.instructions.size() == 2 + repaired.copies &&
-                repaired.instructions.front().opcode == nanosm::Opcode::addi,
-            "qtxc's repair of '" + line + "': " +
-                (repaired.warnings.empty() ? std::string("no warning") : repaired.warnings.front()));
-        (void)nanosm::assemble_asm(nanosm::emit_asm(repaired), profile);
-        // The same line compiled for a profile whose banks part its sources, restamped for one
-        // whose banks do not, at each read window.
         for (const uint32_t window : {3u, 2u}) {
             const auto what = "'" + line + "' at a window of " + std::to_string(window);
             const auto tight = window_profile(profile.rf_banks, window);
+            const auto compiled = qtx_program(source, tight);
+            if (in_one_bank <= window) {
+                require(compiled.copies == 0 && compiled.warnings.empty() && compiled.instructions.size() == 2,
+                    "qtxc on " + what + ": unexpected copy or warning");
+            } else {
+                require(compiled.copies == 1 && compiled.warnings.size() == 1 &&
+                        compiled.warnings.front().rfind("line 1: '", 0) == 0 &&
+                        compiled.warnings.front().find("from one register-file bank; qtxc inserted a copy of %r") !=
+                            std::string::npos &&
+                        compiled.instructions.size() == 3 &&
+                        compiled.instructions.front().opcode == nanosm::Opcode::addi,
+                    "qtxc's repair of " + what + ": " +
+                        (compiled.warnings.empty() ? std::string("no warning") : compiled.warnings.front()));
+            }
+            (void)nanosm::assemble_asm(nanosm::emit_asm(compiled), tight);
+            // The same line compiled for a profile whose banks part its sources, restamped for one
+            // whose banks do not, at each read window.
             auto loose = tight;
             loose.rf_banks = 4;
             auto program = qtx_program(source, loose);
@@ -1037,6 +1041,143 @@ TEST(Rf, same_bank_sources) {
     require_lanes(machine, 5, nanosm::float_bits(2.0f), "fma with a repeated source register");
     require_lanes(shmem_lanes(machine, 64), [](uint32_t lane) { return 4 * lane; }, "sts with a repeated source register");
     check_read_capacity(machine, profile);
+}
+
+// At a full read window, qtxc leaves same-bank sources of an add or a three-source fma uncopied
+// and unwarned on both bank counts, and the compiled kernel runs to the lane values.
+TEST(Rf, qtxc_window_three_same_bank) {
+    for (const uint32_t banks : {2u, 3u}) {
+        const auto profile = window_profile(banks, 3);
+        const auto b1 = std::to_string(banks);
+        const auto b2 = std::to_string(2 * banks);
+        const std::string source =
+            ".reg %g<8>\n"
+            "sread %lane, LANE_ID\n"
+            "addi %g0, %lane, 1\n"
+            "addi %g" + b1 + ", %lane, 2\n"
+            "add  %sum, %g0, %g" + b1 + "\n"
+            "shl  %t, %lane, 19\n"
+            "or   %g0, 0x3F800000, %t\n"
+            "fadd %g" + b1 + ", %g0, 1.0\n"
+            "fadd %g" + b2 + ", %g0, 2.0\n"
+            "fma  %prod, %g0, %g" + b1 + ", %g" + b2 + "\n"
+            "halt\n";
+        const auto what = std::to_string(banks) + " banks: ";
+        const auto program = nanosm::compile_qtx(source, profile);
+        require(program.copies == 0 && program.warnings.empty(), what + "unexpected copy or warning");
+        const auto g0 = number_of(program.register_names, "g0");
+        require(g0 % banks == number_of(program.register_names, "g" + b1) % banks &&
+                g0 % banks == number_of(program.register_names, "g" + b2) % banks,
+            what + "the group's sources did not share a bank");
+        const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
+        nanosm::Machine machine(profile, kernel, launch_warps(1), {.timeline = true, .debug = true});
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "sum"),
+            [](uint32_t lane) { return 2 * lane + 3; }, what + "same-bank add");
+        require_lanes(machine, number_of(kernel.register_names, "prod"),
+            [](uint32_t lane) {
+                const float x = 1.0f + static_cast<float>(lane) / 16.0f;
+                return nanosm::float_bits(x * (x + 1.0f) + (x + 2.0f));
+            },
+            what + "same-bank three-source fma");
+        check_read_capacity(machine, profile);
+    }
+}
+
+// Bank spreading stays active with the read window: on two banks, qtxc puts binary sources in
+// different banks and steers a three-source fma to two-and-one rather than all three in one.
+TEST(Rf, qtxc_spreads_on_two_banks) {
+    const auto profile = window_profile(2, 3);
+    const auto binary = nanosm::compile_qtx(
+        "sread %lane, LANE_ID\naddi %a, %lane, 1\naddi %b, %lane, 2\nadd %c, %a, %b\nhalt\n", profile);
+    require(binary.copies == 0 && binary.warnings.empty(), "free binary sources got a copy or warning");
+    require(number_of(binary.register_names, "a") % 2 != number_of(binary.register_names, "b") % 2,
+        "free binary sources were not spread across the banks");
+
+    std::string groups = ".reg %x<8>, %y<8>\n";
+    for (int j = 0; j < 8; ++j) groups += "mov %x" + std::to_string(j) + ", 0\nmov %y" + std::to_string(j) + ", 0\n";
+    for (int j = 0; j < 8; ++j) {
+        groups += "fadd %x" + std::to_string(j) + ", %x" + std::to_string(j) + ", %y" + std::to_string(j) + "\n";
+    }
+    const auto paired = nanosm::compile_qtx(groups + "halt\n", profile);
+    require(paired.copies == 0 &&
+            number_of(paired.register_names, "x0") % 2 != number_of(paired.register_names, "y0") % 2,
+        "paired groups were not spread across two banks");
+
+    const auto free_fma = nanosm::compile_qtx(
+        "mov %a, 2.0\nmov %b, 3.0\nmov %c, 4.0\nfma %d, %a, %b, %c\nhalt\n", profile);
+    require(free_fma.copies == 0 && free_fma.warnings.empty(), "free fma got a copy or warning");
+    const uint32_t ba = number_of(free_fma.register_names, "a") % 2;
+    const uint32_t bb = number_of(free_fma.register_names, "b") % 2;
+    const uint32_t bc = number_of(free_fma.register_names, "c") % 2;
+    require(!(ba == bb && bb == bc), "free three-source fma landed all in one bank");
+
+    const std::string pinned_src =
+        ".reg %g<8>\nmov %g0, 2.0\nmov %g2, 3.0\nmov %c, 4.0\nfma %d, %g0, %g2, %c\nhalt\n";
+    const auto pinned = nanosm::compile_qtx(pinned_src, profile);
+    require(pinned.copies == 0 && pinned.warnings.empty(), "pinned fma got a copy or warning");
+    require(number_of(pinned.register_names, "c") % 2 != number_of(pinned.register_names, "g0") % 2,
+        "third source of an fma was not steered to the other bank");
+    const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(pinned), profile);
+    nanosm::Machine machine(profile, kernel, launch_warps(1));
+    machine.run();
+    require_lanes(machine, number_of(kernel.register_names, "d"), nanosm::float_bits(10.0f), "steered fma result");
+}
+
+// At the narrower read window, two same-bank sources need no copy, a three-source fma is steered
+// away from one bank where possible and copied when forced, and one bank refuses three sources.
+TEST(Rf, qtxc_window_two_copies_and_refusal) {
+    const auto two = window_profile(2, 2);
+    const std::string pair_src =
+        ".reg %g<8>\nsread %lane, LANE_ID\naddi %g0, %lane, 1\naddi %g2, %lane, 3\nadd %out, %g0, %g2\nhalt\n";
+    const auto pair = nanosm::compile_qtx(pair_src, two);
+    require(pair.copies == 0 && pair.warnings.empty(), "two same-bank sources got a copy at the narrower window");
+    {
+        const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(pair), two);
+        nanosm::Machine machine(two, kernel, launch_warps(1));
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "out"),
+            [](uint32_t lane) { return 2 * lane + 4; }, "same-bank add at the narrower window");
+    }
+
+    // Two adds pull %c toward %g0's bank, while the fma must keep %c out of it to avoid a copy.
+    const auto steered = nanosm::compile_qtx(
+        ".reg %g<8>\nmov %g0, 2.0\nmov %g1, 1\nmov %g2, 3.0\nmov %g3, 5\nmov %c, 4.0\n"
+        "add %t1, %c, %g1\nadd %t2, %c, %g3\nfma %d, %g0, %g2, %c\nhalt\n",
+        two);
+    require(steered.copies == 0 && steered.warnings.empty(),
+        "bank choice did not prefer avoiding a copy over spreading binary adds");
+    require(number_of(steered.register_names, "c") % 2 != number_of(steered.register_names, "g0") % 2,
+        "third fma source landed in the crowded bank");
+
+    const std::string forced_src =
+        ".reg %g<8>\nsread %lane, LANE_ID\nshl %t, %lane, 19\nor %g0, 0x3F800000, %t\n"
+        "fadd %g2, %g0, 1.0\nfadd %g4, %g0, 2.0\nfma %d, %g0, %g2, %g4\nhalt\n";
+    const auto forced = nanosm::compile_qtx(forced_src, two);
+    require(forced.copies == 1 && forced.warnings.size() == 1, "forced same-bank fma got the wrong copy count");
+    {
+        const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(forced), two);
+        nanosm::Machine machine(two, kernel, launch_warps(1), {.timeline = true, .debug = true});
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "d"),
+            [](uint32_t lane) {
+                const float x = 1.0f + static_cast<float>(lane) / 16.0f;
+                return nanosm::float_bits(x * (x + 1.0f) + (x + 2.0f));
+            },
+            "forced same-bank fma after copy");
+        check_read_capacity(machine, two);
+    }
+
+    const auto one_narrow = window_profile(1, 2);
+    expect_error<nanosm::SimError>(
+        [&] { (void)nanosm::compile_qtx("mov %a, 2.0\nmov %b, 3.0\nmov %c, 4.0\nfma %d, %a, %b, %c\nhalt\n", one_narrow); },
+        {"line 4:", "fma %d, %a, %b, %c", "distinct vector registers", "read window"},
+        "three distinct sources on one bank at the narrower window");
+    const auto repeated = nanosm::compile_qtx("mov %a, 2.0\nmov %b, 3.0\nfma %d, %a, %a, %b\nhalt\n", one_narrow);
+    require(repeated.copies == 0 && repeated.warnings.empty(), "two distinct sources on one bank got a copy");
+    const auto one_full = window_profile(1, 3);
+    const auto full_fma = nanosm::compile_qtx("mov %a, 2.0\nmov %b, 3.0\nmov %c, 4.0\nfma %d, %a, %b, %c\nhalt\n", one_full);
+    require(full_fma.copies == 0 && full_fma.warnings.empty(), "three sources on one bank at the full window got a copy");
 }
 
 // RFC21's picture of one instruction alone: its sources of one bank are read in the window's

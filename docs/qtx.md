@@ -118,11 +118,14 @@ A kernel declares what a launch must give it, beside its code:
   uniform first source is swapped into the second; any other uniform first source, or an
   addend, needs `ur2r` first. The uniform source takes no bank.
 - Every warp has its own registers. Warps share only memory and barriers.
-- The vector file is banked and qtxc puts an instruction's distinct sources in different
-  banks; where it cannot, it inserts a copy and warns with the line. (The machine itself reads
-  same-bank sources in different cycles of the read window, `docs/machine.md`: qtxc does not
-  use that yet. An `sts`'s or a `stg`'s address and data may share a bank: they are read one
-  after the other, a cycle later.)
+- The vector file is banked and qtxc spreads an instruction's distinct sources over different
+  banks where it can (`src/qtxc/registers.cpp`), for fewer read-window refusals
+  (`docs/machine.md`). A bank reads one register in each cycle of `rf.read_window_cycles`
+  (3 in `nanosm-v0`), so same-bank sources need no copy at a window of 3; at a window of 2,
+  three distinct vector sources (`fma`) cannot all live in one bank, so qtxc avoids that by
+  bank choice, inserts a copy and warns with the line only if it cannot, and refuses it on a
+  one-bank profile. An `sts`'s or a `stg`'s address and data may share a bank: they are read
+  one after the other, after issue.
 - Some instructions take eight neighbouring registers and name the first. Declare the
   group: `.reg %a<8>` gives `%a0`..`%a7`; `.ureg %c<2>` is a uniform group.
 - `sread %x, LANE_ID` or `THREAD_ID`; `usread %u, WARP_ID` or `N_WARPS`.

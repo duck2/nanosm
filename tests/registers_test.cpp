@@ -59,9 +59,9 @@ TEST(Registers, refusals) {
         {"expected register, got '%a'"}, "a name in assembly");
 }
 
-// The bank rule is qtxc's business: one register in several slots is one read, two groups read
-// pairwise get different banks, and a value read beside registers of every bank gets a copy
-// just before the read, a warning, and the right answer. Also inside loops.
+// Bank choice spreads pairwise reads across banks without copies at the canonical read window.
+// When a narrower window forces a three-source fma over one bank, qtxc inserts a copy with a
+// warning, moves labels onto it, and prefers a loop-invariant source inside loops.
 TEST(Registers, banks_and_copies) {
     const auto& profile = canonical_profile();
     const auto once = nanosm::compile_qtx("mov %x, 3\nadd %x, %x, %x\nhalt\n", profile);
@@ -81,8 +81,8 @@ TEST(Registers, banks_and_copies) {
         require(number_of(paired.register_names, "a" + std::to_string(j)) == a0 + j, "a group's members are not neighbours");
     }
 
-    // %x, %y, %z are read pairwise and take a bank each: %v, read beside each, has no bank left.
-    const std::string source = R"(
+    // %x, %y, %z take a bank each and %v shares one: at the canonical window no copy is needed.
+    const std::string binary_clique = R"(
         sread  %lane, LANE_ID
         addi   %x, %lane, 1
         addi   %y, %lane, 2
@@ -91,27 +91,50 @@ TEST(Registers, banks_and_copies) {
         add    %t0, %x, %y
         add    %t1, %y, %z
         add    %t2, %x, %z
-A:      add    %r0, %v, %x
-B:      add    %r1, %v, %y
-C:      add    %r2, %v, %z
+        add    %r0, %v, %x
+        add    %r1, %v, %y
+        add    %r2, %v, %z
         add    %all, %r0, %r1
         add    %all, %all, %r2
         halt
     )";
-    const auto program = nanosm::compile_qtx(source, profile);
-    require(program.copies >= 1 && program.warnings.size() == program.copies,
-        "a value read beside every bank got no copy");
+    const auto uncopied = nanosm::compile_qtx(binary_clique, profile);
+    require(uncopied.copies == 0 && uncopied.warnings.empty(), "same-bank adds got a copy at the canonical window");
+    {
+        const auto kernel = compile(binary_clique, profile);
+        nanosm::Machine machine(profile, kernel, launch_warps(1));
+        machine.run();
+        require_lanes(machine, number_of(kernel.register_names, "all"), [](uint32_t lane) { return 306 + 3 * lane; },
+            "same-bank adds without a copy");
+    }
+
+    // At the narrower read window, three same-bank sources of an fma force a copy and a warning.
+    auto narrow = profile;
+    narrow.rf_read_window_cycles = 2;
+    const std::string source = R"(
+        .reg   %g<8>
+        sread  %lane, LANE_ID
+        shl    %t, %lane, 19
+        or     %g0, 0x3F800000, %t
+        fadd   %g3, %g0, 1.0
+        fadd   %g6, %g0, 2.0
+A:      fma    %res, %g0, %g3, %g6
+        halt
+    )";
+    const auto program = nanosm::compile_qtx(source, narrow);
+    require(program.copies == 1 && program.warnings.size() == program.copies,
+        "a crowded three-source fma at the narrower window got no copy");
     require(program.warnings.front().rfind("line ", 0) == 0 &&
-            program.warnings.front().find("%v") != std::string::npos &&
-            program.warnings.front().find("from one register-file bank; qtxc inserted a copy of %") !=
+            program.warnings.front().find("%g6") != std::string::npos &&
+            program.warnings.front().find("from one register-file bank; qtxc inserted a copy of %g") !=
                 std::string::npos,
         "the warning does not name the line, the registers and the copy: " + program.warnings.front());
-    require(nanosm::emit_asm(program).find("; qtxc: a copy of %") != std::string::npos,
+    require(nanosm::emit_asm(program).find("; qtxc: a copy of %g") != std::string::npos,
         "the copy is not marked in the assembly");
     // A label on the instruction moved to its copy.
     std::size_t copies_seen = 0;
     for (std::size_t index = 0; index < program.instructions.size(); ++index) {
-        if (program.notes[index].empty()) continue;
+        if (program.notes[index].find("a copy of %") == std::string::npos) continue;
         ++copies_seen;
         require(program.instructions[index].opcode == nanosm::Opcode::addi, "a copy is an addi");
         bool labelled = false;
@@ -119,82 +142,89 @@ C:      add    %r2, %v, %z
         require(labelled, "the label did not move to the copy");
     }
     require(copies_seen == program.copies, "copies and their notes disagree");
-    const auto kernel = compile(source, profile);
+    const auto kernel = compile(source, narrow);
     require(kernel.warnings.size() == program.copies, "the kernel lost qtxc's warnings");
-    nanosm::Machine machine(profile, kernel, launch_warps(1));
+    nanosm::Machine machine(narrow, kernel, launch_warps(1));
     machine.run();
-    // Read through %all: a name's register holds its value only until the last read that needs it.
-    require_lanes(machine, number_of(kernel.register_names, "all"), [](uint32_t lane) { return 306 + 3 * lane; },
-        "the repaired instructions' value");
+    require_lanes(machine, number_of(kernel.register_names, "res"),
+        [](uint32_t lane) {
+            const float x = 1.0f + static_cast<float>(lane) / 16.0f;
+            return nanosm::float_bits(x * (x + 1.0f) + (x + 2.0f));
+        },
+        "the repaired fma's value");
 
-    // In a loop: %v is the one source the loop does not write. Then a loop that writes them all.
+    // In a loop: %g6 is the one source the loop does not write. Then a loop that writes them all.
     const std::string loop = R"(
+        .reg   %g<8>
         sread  %lane, LANE_ID
-        addi   %x, %lane, 1
-        addi   %y, %lane, 2
-        addi   %z, %lane, 3
-        mov    %v, 100
+        shl    %t, %lane, 19
+        or     %g0, 0x3F800000, %t
+        mov    %g3, 1.0
+        mov    %g6, 2.0
         umov   %n, 0
-L:      add    %t0, %x, %y
-        add    %t1, %y, %z
-        add    %t2, %x, %z
-        add    %t3, %x, %y
-        add    %t4, %y, %z
-        add    %t5, %x, %z
-        add    %x, %v, %x
-        add    %y, %v, %y
-        add    %z, %v, %z
+L:      fma    %g0, %g6, %g0, %g3
+        fadd   %g3, %g3, 1.0
         uaddi  %n, %n, 1
         usetp.lt.u32 p0, %n, 2
 @p0     bra.uni L
-        add    %all, %x, %y
-        add    %all, %all, %z
         halt
     )";
-    const auto looped = nanosm::compile_qtx(loop, profile);
-    require(looped.copies >= 1, "the loop's crowded read got no copy");
+    const auto looped = nanosm::compile_qtx(loop, narrow);
+    require(looped.copies == 1, "the loop's crowded fma got no copy");
     for (const auto& warning : looped.warnings) {
-        require(warning.find("qtxc inserted a copy of %v before it") != std::string::npos &&
-                warning.find("it is inside a loop that does not write %v: copying it into a second name before the "
+        require(warning.find("qtxc inserted a copy of %g6 before it") != std::string::npos &&
+                warning.find("it is inside a loop that does not write %g6: copying it into a second name before the "
                              "loop, and reading that name here, avoids it") != std::string::npos,
-            "the copy inside the loop is not of the loop-invariant %v: " + warning);
+            "the copy inside the loop is not of the loop-invariant %g6: " + warning);
     }
-    const auto loop_kernel = compile(loop, profile);
-    nanosm::Machine loop_machine(profile, loop_kernel, launch_warps(1));
+    const auto loop_kernel = compile(loop, narrow);
+    nanosm::Machine loop_machine(narrow, loop_kernel, launch_warps(1));
     loop_machine.run();
-    require_lanes(loop_machine, number_of(loop_kernel.register_names, "all"),
-        [](uint32_t lane) { return 606 + 3 * lane; }, "the loop's repaired instructions' value");
-    std::string all_written = "mov %p, 1\nmov %q, 2\nmov %r, 3\nmov %s, 4\numov %n, 0\nL:\n";
-    for (const auto& [left, right] : std::vector<std::pair<std::string, std::string>>{
-             {"p", "q"}, {"p", "r"}, {"p", "s"}, {"q", "r"}, {"q", "s"}, {"r", "s"}}) {
-        all_written += "add %" + left + right + ", %" + left + ", %" + right + "\n";
-    }
-    all_written += "addi %p, %p, 1\naddi %q, %q, 1\naddi %r, %r, 1\naddi %s, %s, 1\n"
-                   "uaddi %n, %n, 1\nusetp.lt.u32 p0, %n, 2\n@p0 bra.uni L\nhalt\n";
-    const auto stays = nanosm::compile_qtx(all_written, profile);
-    require(stays.copies >= 1 && stays.warnings.front().find("so a copy made before the loop would not hold their "
+    require_lanes(loop_machine, number_of(loop_kernel.register_names, "g0"),
+        [](uint32_t lane) {
+            const float x = 1.0f + static_cast<float>(lane) / 16.0f;
+            return nanosm::float_bits(4.0f * x + 4.0f);
+        },
+        "the loop's repaired fma value");
+    const std::string all_written = R"(
+        .reg   %g<8>
+        mov    %g0, 1.0
+        mov    %g3, 2.0
+        mov    %g6, 3.0
+        umov   %n, 0
+L:      fma    %g0, %g0, %g3, %g6
+        fadd   %g3, %g3, 1.0
+        fadd   %g6, %g6, 1.0
+        uaddi  %n, %n, 1
+        usetp.lt.u32 p0, %n, 2
+@p0     bra.uni L
+        halt
+    )";
+    const auto stays = nanosm::compile_qtx(all_written, narrow);
+    require(stays.copies == 1 && stays.warnings.front().find("so a copy made before the loop would not hold their "
                                                              "values here: the copy stays") != std::string::npos,
         "the warning for a loop that writes every source does not say the copy stays: " +
             (stays.warnings.empty() ? std::string("(none)") : stays.warnings.front()));
 
-    // A loop with an early back edge and its main one: %v is written only between the two.
+    // A loop with an early back edge and its main one: %g6 is written only between the two.
     std::string early = loop;
     early.replace(early.find("@p0     bra.uni L"), std::string("@p0     bra.uni L").size(),
-        "@p0     bra.uni L\n        addi   %v, %v, 1\n        usetp.lt.u32 p1, %n, 4\n@p1     bra.uni L");
-    const auto continued = nanosm::compile_qtx(early, profile);
-    require(continued.copies >= 1, "the early-continue loop's crowded read got no copy");
-    bool names_v = false;
+        "@p0     bra.uni L\n        fadd   %g6, %g6, 1.0\n        usetp.lt.u32 p1, %n, 4\n@p1     bra.uni L");
+    const auto continued = nanosm::compile_qtx(early, narrow);
+    require(continued.copies >= 1, "the early-continue loop's crowded fma got no copy");
+    bool names_g6 = false;
     for (const auto& warning : continued.warnings) {
-        names_v = names_v || warning.find("%v") != std::string::npos;
-        require(warning.find("inside a loop that does not write %v") == std::string::npos,
-            "%v, written after the early back edge, was taken for loop-invariant: " + warning);
+        names_g6 = names_g6 || warning.find("%g6") != std::string::npos;
+        require(warning.find("inside a loop that does not write %g6") == std::string::npos,
+            "%g6, written after the early back edge, was taken for loop-invariant: " + warning);
     }
-    require(names_v, "no copy is beside %v, so the loop does not test the early back edge");
-    const auto continued_kernel = compile(early, profile);
-    nanosm::Machine continued_machine(profile, continued_kernel, launch_warps(1));
+    require(names_g6, "no copy is beside %g6, so the loop does not test the early back edge");
+    const auto continued_kernel = compile(early, narrow);
+    nanosm::Machine continued_machine(narrow, continued_kernel, launch_warps(1));
     continued_machine.run();
-    require_lanes(continued_machine, number_of(continued_kernel.register_names, "all"),
-        [](uint32_t lane) { return 1215 + 3 * lane; }, "the early-continue loop's value");
+    require_lanes(continued_machine, number_of(continued_kernel.register_names, "g0"),
+        [](uint32_t lane) { return nanosm::float_bits(112.0f + 3.0f * static_cast<float>(lane)); },
+        "the early-continue loop's value");
 }
 
 // A register file of one bank and one read port takes sts and stg as written, address and data
@@ -221,8 +251,8 @@ TEST(Registers, one_bank_store) {
 }
 
 // A uniform register as one source of a per-lane ALU / FPU instruction: a name in that slot has
-// the file the rest of the kernel gives it, a uniform multiplicand takes no bank (a bank copy is
-// of a vector source), and what is not allowed is refused with what is.
+// the file the rest of the kernel gives it, takes no vector bank even at a narrow read window,
+// and what is not allowed is refused with what is.
 TEST(Registers, uniform_source) {
     const auto& profile = canonical_profile();
     // %step is made uniform by a line below its read (the code runs INIT first).
@@ -250,23 +280,28 @@ INIT:   umov %step, 1.5
     const auto& swapped = scaled.instructions.at(scaled.instructions.size() - 2); // the last fma
     require(swapped.src1_uniform && swapped.text.find(", ur") != std::string::npos,
         "the uniform multiplicand written first did not move to the b slot: " + swapped.text);
-    // %a0 beside %b0, %b1 and %b2, three banks in a row: one fma's vector sources share a bank.
-    const auto crowded = nanosm::compile_qtx(".reg %a<8>, %b<8>\numov %s, 0.5\n"
-        "mov %a0, 0\nmov %b0, 0\nmov %b1, 0\nmov %b2, 0\nfma %d0, %a0, %s, %b0\n"
-        "fma %d1, %a0, %s, %b1\nfma %d2, %a0, %s, %b2\nhalt\n", profile);
-    require(crowded.copies == 1 && crowded.warnings.size() == 1, "the fma whose vector sources share a bank got no copy");
-    require(crowded.warnings.front().find("inserted a copy of %s") == std::string::npos &&
-            (crowded.warnings.front().find("inserted a copy of %a0") != std::string::npos ||
-             crowded.warnings.front().find("inserted a copy of %b") != std::string::npos),
-        "the copy is not of a vector source: " + crowded.warnings.front());
-    for (std::size_t index = 0; index + 1 < crowded.instructions.size(); ++index) {
-        const auto& copy = crowded.instructions[index];
-        if (copy.opcode != nanosm::Opcode::addi) continue;
-        const auto& next = crowded.instructions[index + 1];
-        require(next.opcode == nanosm::Opcode::fma && next.src1_uniform && next.text.find(", ur") != std::string::npos &&
-                (next.src0 == copy.dst || next.src2 == copy.dst),
-            "the fma behind the copy does not read it with its uniform multiplicand in place: " + next.text);
+    // Even on one bank at the narrower read window, a uniform multiplicand takes no vector bank.
+    auto one_narrow = profile;
+    one_narrow.rf_rows_per_bank *= one_narrow.rf_banks;
+    one_narrow.rf_banks = 1;
+    one_narrow.rf_read_window_cycles = 2;
+    nanosm::validate_device_profile(one_narrow);
+    const std::string uni_fma = "umov %s, 0.5\nmov %a, 4.0\nmov %b, 3.0\nfma %d, %a, %s, %b\nhalt\n";
+    const auto fits = nanosm::compile_qtx(uni_fma, one_narrow);
+    require(fits.copies == 0 && fits.warnings.empty(), "fma with a uniform multiplicand got a copy on one bank");
+    {
+        const auto kernel = compile(uni_fma, one_narrow);
+        nanosm::Machine one_machine(one_narrow, kernel, launch_warps(1));
+        one_machine.run();
+        require_lanes(one_machine, number_of(kernel.register_names, "d"), nanosm::float_bits(5.0f),
+            "fma with a uniform multiplicand on one bank");
     }
+    auto narrow = profile;
+    narrow.rf_read_window_cycles = 2;
+    const auto same_bank_uni = nanosm::compile_qtx(
+        ".reg %v<8>\numov %s, 0.5\nmov %v0, 2.0\nmov %v3, 3.0\nfma %d, %v0, %s, %v3\nhalt\n", narrow);
+    require(same_bank_uni.copies == 0 && same_bank_uni.warnings.empty(),
+        "fma with two same-bank vector sources and a uniform multiplicand got a copy");
 
     const std::string copy = "ur2r copies a uniform register into a vector register";
     qtx_refused("umov %u, 1\nsread %x, LANE_ID\nfsub %d, %u, %x\nhalt\n",
@@ -705,7 +740,7 @@ TEST(Registers, constant_operands) {
         phases += "ur2r %" + std::string(phase) + "_out, %" + phase + "0\n";
     }
     (void)compile(phases + "halt\n", profile);
-    // A site no path reaches, with a bank copy between the umov and its fma, still gets a register.
+    // A constant site no path reaches still gets a register.
     (void)compile(".reg %v<8>\nmov %v0, 1.0\nmov %v3, 2.0\nbra.uni END\nfma %res, %v0, 1.5, %v3\nEND:\nhalt\n", profile);
 
     // A uniform name written further down is swapped out of the first slot.
@@ -752,14 +787,13 @@ TEST(Registers, constant_operand_refusals) {
         "line 2: 'shl %y, %x, 32' shifts by 32, and a constant shift count is 0 .. 31", "shl by 32");
     qtx_refused("sread %x, LANE_ID\nshri %y, %x, -1\nhalt\n", "shifts by -1", "shri by -1");
     qtx_refused("umov %u, 1\nushr %v, %u, 0xffffffff\nhalt\n", "shifts by 0xffffffff", "ushr by a wide word");
-    // A warning quotes the line as written, not qtxc's rewriting of it.
-    const auto copied = nanosm::compile_qtx(
+    // A constant multiplicand takes no vector bank, and a diagnostic quotes the line as written.
+    const auto no_copy = nanosm::compile_qtx(
         ".reg %v<8>\nmov %v0, 1.0\nmov %v3, 2.0\nfma %res, %v0, 1.5, %v3\nhalt\n", canonical_profile());
-    require(copied.warnings.size() == 1 &&
-            copied.warnings.front().find("line 4: 'fma %res, %v0, 1.5, %v3' reads") != std::string::npos &&
-            copied.warnings.front().find("%qtxc_") == std::string::npos,
-        "the bank warning does not quote the line as written: " +
-            (copied.warnings.empty() ? std::string("(none)") : copied.warnings.front()));
+    require(no_copy.copies == 0 && no_copy.warnings.empty(), "fma with a float constant got a copy or warning");
+    qtx_refused("mov %a, 1.0\nfma %res, %a, 1.5, %missing\nhalt\n",
+        "line 2: %missing is read here ('fma %res, %a, 1.5, %missing') and never written",
+        "a diagnostic quotes a rewritten constant line as written");
     // Hand assembly keeps its own rule: a uniform register only second, but for fma.
     expect_error([] { (void)nanosm::assemble_asm(hand_asm(canonical_profile(), "add r1, ur0, r0\nhalt"),
                           canonical_profile()); },
@@ -821,20 +855,18 @@ TEST(Registers, virtual_names_exceed_8bit_cap) {
 // A label after the last halt stays at the end of the program when bank copies add instructions
 // before it.
 TEST(Registers, trailing_label_after_copies) {
-    const auto& profile = canonical_profile();
-    std::string source = "sread %lane, LANE_ID\nmov %sum, 0\n";
-    for (int i = 0; i < 9; ++i) {
-        source += "addi %v" + std::to_string(i) + ", %lane, " + std::to_string(i) + "\n";
-    }
-    for (int i = 0; i < 9; ++i) {
-        for (int j = i + 1; j < 9; ++j) {
-            source += "add %t, %v" + std::to_string(i) + ", %v" + std::to_string(j) + "\n";
-            source += "add %sum, %sum, %t\n";
-        }
-    }
-    source += "halt\nEND:\n";
-    const auto program = nanosm::compile_qtx(source, profile);
-    require(program.copies > 0, "expected bank-conflict copies for the pairwise-read registers");
+    auto narrow = canonical_profile();
+    narrow.rf_read_window_cycles = 2;
+    const std::string source =
+        ".reg %v<8>\n"
+        "mov %v0, 1.0\n"
+        "mov %v3, 2.0\n"
+        "mov %v6, 3.0\n"
+        "fma %t, %v0, %v3, %v6\n"
+        "halt\n"
+        "END:\n";
+    const auto program = nanosm::compile_qtx(source, narrow);
+    require(program.copies > 0, "expected a bank-conflict copy for the same-bank fma");
     const auto end_label = std::find_if(program.labels.begin(), program.labels.end(),
         [](const nanosm::AssemblyLabel& l) { return l.name == "END"; });
     require(end_label != program.labels.end(), "END label missing");
@@ -842,7 +874,7 @@ TEST(Registers, trailing_label_after_copies) {
         "trailing label moved inside the instruction stream after copies");
     const auto text = nanosm::emit_asm(program);
     require(text.find("END:") == std::string::npos, "trailing END: label emitted before the end:\n" + text);
-    (void)nanosm::assemble_asm(text, profile);
+    (void)nanosm::assemble_asm(text, narrow);
 }
 
 // Scheduled assembly keeps immediates as the author wrote them (names, floats,

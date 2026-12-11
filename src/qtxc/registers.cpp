@@ -117,28 +117,66 @@ File make_file(const IrProgram& ir, bool uniform) {
 struct Round {
     std::vector<std::pair<uint32_t, uint32_t>> members; // (node, offset within node)
     uint64_t weight = 1;
+    uint32_t min_soft = 0; // least soft excess possible for members.size() across the banks
+};
+
+struct BankCost {
+    uint64_t hard = 0; // reads over a bank's read window (forces a copy)
+    uint64_t soft = 0; // reads over one read port a cycle (fewer window refusals)
+
+    bool operator<(const BankCost& other) const {
+        return hard != other.hard ? hard < other.hard : soft < other.soft;
+    }
 };
 
 struct Banks {
     uint32_t banks = 1;
     uint32_t ports = 1;
+    uint32_t bank_reads = 1;
     std::vector<Round> rounds;
     std::vector<std::vector<uint32_t>> rounds_of;
     std::vector<int32_t> bank;
 
-    [[nodiscard]] uint32_t excess(const Round& round) const {
+    static uint32_t soft_for_count(uint32_t count, uint32_t ports) {
+        if (count <= ports) return 0;
+        const uint32_t over = count - ports;
+        return over * over;
+    }
+
+    static uint32_t min_soft_for(std::size_t members, uint32_t banks, uint32_t ports) {
+        const auto m = static_cast<uint32_t>(members);
+        const uint32_t q = m / banks, rem = m % banks;
+        return rem * soft_for_count(q + 1, ports) + (banks - rem) * soft_for_count(q, ports);
+    }
+
+    [[nodiscard]] std::pair<uint32_t, uint32_t> round_excess(const Round& round) const {
         std::vector<uint32_t> count(banks, 0);
         for (const auto& [node, offset] : round.members) {
             if (bank[node] >= 0) ++count[(static_cast<uint32_t>(bank[node]) + offset) % banks];
         }
-        uint32_t result = 0;
-        for (const auto c : count) result += c > ports ? c - ports : 0;
-        return result;
+        uint32_t hard = 0, soft = 0;
+        for (const auto c : count) {
+            if (c > bank_reads) hard += c - bank_reads;
+            soft += soft_for_count(c, ports);
+        }
+        return {hard, soft};
     }
 
-    [[nodiscard]] uint64_t cost_of(uint32_t node) const {
-        uint64_t cost = 0;
-        for (const auto idx : rounds_of[node]) cost += rounds[idx].weight * excess(rounds[idx]);
+    [[nodiscard]] bool at_floor(uint32_t node) const {
+        for (const auto idx : rounds_of[node]) {
+            const auto [hard, soft] = round_excess(rounds[idx]);
+            if (hard != 0 || soft > rounds[idx].min_soft) return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] BankCost cost_of(uint32_t node) const {
+        BankCost cost;
+        for (const auto idx : rounds_of[node]) {
+            const auto [hard, soft] = round_excess(rounds[idx]);
+            cost.hard += rounds[idx].weight * hard;
+            cost.soft += rounds[idx].weight * soft;
+        }
         return cost;
     }
 };
@@ -169,7 +207,7 @@ void choose_banks(Banks& state) {
         const auto node = order[pos];
         for (const auto cand : preference()) {
             state.bank[node] = static_cast<int32_t>(cand);
-            if (state.cost_of(node) == 0) {
+            if (state.at_floor(node)) {
                 ++used[cand];
                 if (self(self, pos + 1)) return true;
                 --used[cand];
@@ -181,7 +219,7 @@ void choose_banks(Banks& state) {
     };
     if (search(search, 0)) return;
 
-    const auto best_bank_for = [&](uint32_t node, const std::vector<uint32_t>& candidates, uint32_t initial, uint64_t best_cost) {
+    const auto best_bank_for = [&](uint32_t node, const std::vector<uint32_t>& candidates, uint32_t initial, BankCost best_cost) {
         uint32_t best = initial;
         for (const auto cand : candidates) {
             state.bank[node] = static_cast<int32_t>(cand);
@@ -195,7 +233,7 @@ void choose_banks(Banks& state) {
     };
     std::fill(used.begin(), used.end(), 0u);
     for (const auto node : order) state.bank[node] = -1;
-    for (const auto node : order) ++used[best_bank_for(node, preference(), 0, ~uint64_t{0})];
+    for (const auto node : order) ++used[best_bank_for(node, preference(), 0, {~uint64_t{0}, ~uint64_t{0}})];
 
     std::vector<uint32_t> all_banks(state.banks);
     std::iota(all_banks.begin(), all_banks.end(), 0u);
@@ -561,22 +599,25 @@ std::optional<std::string> unwritten_read(const IrProgram& ir, const Cfg& cfg) {
 
 AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile) {
     const uint32_t banks = profile.rf_banks, ports = profile.rf_read_ports_per_bank;
+    const uint32_t bank_reads = ports * profile.rf_read_window_cycles;
     auto cfg = build_cfg(ir);
 
     // 1. Bank assignment for vector names read alongside another.
     const auto vectors = make_file(ir, false);
-    Banks bank_state{banks, ports, {}, std::vector<std::vector<uint32_t>>(vectors.nodes.size()),
+    Banks bank_state{banks, ports, bank_reads, {}, std::vector<std::vector<uint32_t>>(vectors.nodes.size()),
                      std::vector<int32_t>(vectors.nodes.size(), -1)};
     for (std::size_t i = 0; i < ir.insts.size(); ++i) {
         const auto needed = issue_places(ir.insts[i]).size();
-        if (needed > uint64_t{banks} * ports) {
+        if (needed > uint64_t{banks} * bank_reads) {
             throw SimError("line " + std::to_string(ir.insts[i].line) + ": '" + ir.insts[i].source +
-                "' reads " + std::to_string(needed) + " different registers at once; this profile's " +
-                "register file serves " + std::to_string(uint64_t{banks} * ports) + " (rf.banks x rf.read_ports_per_bank)");
+                "' reads " + std::to_string(needed) + " distinct vector registers, and this profile's " +
+                "register file serves " + std::to_string(uint64_t{banks} * bank_reads) +
+                " in a read window (rf.banks x rf.read_ports_per_bank x rf.read_window_cycles)");
         }
         const auto places = preferred_places(ir.insts[i]);
-        if (places.size() <= ports || places.size() > uint64_t{banks} * ports) continue;
-        Round round{{}, uint64_t{1} << (3 * std::min<uint32_t>(cfg.loop_depths[i], 6))};
+        if (banks <= 1 || places.size() <= ports) continue;
+        Round round{{}, uint64_t{1} << (3 * std::min<uint32_t>(cfg.loop_depths[i], 6)),
+                    Banks::min_soft_for(places.size(), banks, ports)};
         for (const auto p : places) {
             const auto node = vectors.node_of[p];
             round.members.emplace_back(node, p - vectors.nodes[node].first);
@@ -595,7 +636,8 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile) 
     const auto bank_of = [&](uint32_t p) {
         if (const auto f = scratch_banks.find(p); f != scratch_banks.end()) return f->second;
         const auto node = vectors.node_of[p];
-        return (static_cast<uint32_t>(bank_state.bank[node]) + p - vectors.nodes[node].first) % banks;
+        const uint32_t base = bank_state.bank[node] >= 0 ? static_cast<uint32_t>(bank_state.bank[node]) : 0;
+        return (base + p - vectors.nodes[node].first) % banks;
     };
     const auto scratch_place = [&](uint32_t bank, uint32_t nth, uint32_t line) {
         if (const auto f = scratch.find({bank, nth}); f != scratch.end()) return f->second;
@@ -623,12 +665,12 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile) 
         for (;;) {
             const auto places = issue_places(inst);
             std::vector<std::vector<uint32_t>> by_bank(banks);
-            if (places.size() > ports) {
+            if (places.size() > bank_reads) {
                 for (const auto p : places) by_bank[bank_of(p)].push_back(p);
             }
             uint32_t crowded = banks, free_bank = 0;
             for (uint32_t b = 0; b < banks; ++b) {
-                if (by_bank[b].size() > ports && crowded == banks) crowded = b;
+                if (by_bank[b].size() > bank_reads && crowded == banks) crowded = b;
                 if (by_bank[b].size() < by_bank[free_bank].size()) free_bank = b;
             }
             if (crowded == banks) break;
@@ -671,10 +713,11 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile) 
             const std::string advice = invariant
                 ? "; it is inside a loop that does not write " + victim_written + ": copying it into a second name before the loop, and reading that name here, avoids it"
                 : loop.has_value()
-                ? "; it is inside a loop that writes " + victim_written + " and " + beside_written + ", so a copy made before the loop would not hold their values here: the copy stays"
+                ? "; it is inside a loop that writes " + beside_written + " and " + victim_written + ", so a copy made before the loop would not hold their values here: the copy stays"
                 : std::string();
-            ir.warnings.push_back("line " + std::to_string(inst.line) + ": '" + inst.source + "' reads " + victim_written +
-                " and " + beside_written + " from one register-file bank; qtxc inserted a copy of " + victim_written +
+            ir.warnings.push_back("line " + std::to_string(inst.line) + ": '" + inst.source + "' reads " +
+                beside_written + " and " + victim_written +
+                " from one register-file bank; qtxc inserted a copy of " + victim_written +
                 " before it (one more instruction each time it runs" + advice + ")");
             copied_from[place] = victim_written;
             rebuilt.push_back(std::move(copy));
