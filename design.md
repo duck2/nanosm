@@ -266,9 +266,12 @@ single warp. The machine should still work, sadly without one of its family jewe
 
 ### Warp scheduling
 
-Warps are scheduled in a round-robin way. We issue the next ready warp after the "head pointer"
-and move the ptr to the next slot after the issued warp. Nvidia does this differently:
-they issue the last issued warp if available, earliest PC ("youngest") otherwise.
+Each cycle we issue from:
+
+* Last scheduled warp, if available
+* A ready warp with the highest warp number
+
+This is simple in hardware and apparently what Nvidia does according to Huerta25[^1].
 
 ## Register file (RF)
 
