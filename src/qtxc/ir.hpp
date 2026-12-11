@@ -1,14 +1,9 @@
 #pragma once
 
-// Internal compiler IR and shared CFG / dataflow structures for src/qtxc/.
-//
-// QTX parses into IrProgram: register operands are 32-bit virtual IDs, branch
-// and ssy targets are symbolic label indices into IrProgram::labels, and
-// per-instruction metadata (source line, notes, written immediate text,
-// launch-flag mask, constant-load marker) lives on IrInst. Register allocation
-// operates on IrProgram, inserts bank-conflict copies as IR instructions, and
-// lowers to AssemblyProgram with physical 8-bit registers, resolved byte
-// displacements, and formatted assembly text.
+// qtxc's internal IR and the control-flow and dataflow structures its passes share. qtx parses
+// into an IrProgram: register operands are virtual IDs, branch and ssy targets are indices into
+// IrProgram::labels. Register allocation (registers.cpp) lowers it to an AssemblyProgram with
+// physical registers and byte displacements.
 
 #include "qtxc/qtxc.hpp"
 
@@ -59,12 +54,12 @@ struct IrInst {
     uint8_t named_flags = 0;   // launch-flag depbar mask for sections named on this line
     std::string source;        // line as written by the author (no mask), for diagnostics
     std::string note;          // assembly comment (bank copy or constant load)
-    std::array<std::string, 2> imm_text{}; // written immediate(s) for asm emission (e.g. name, float, offset, mma A/B spacing)
+    std::array<std::string, 2> imm_text{}; // the immediates as written, for the assembly text
     bool is_const_load = false;
     bool implicit_halt = false;            // true for the implicit halt appended at end of file
-    bool global_fence = false;             // a nop written fence.g: it waits for the store counters only
-    bool relaxed_arrival = false;          // an arrival written .relaxed: it waits for no stores or loads of the warp
-    std::vector<int32_t> sync_labels;      // exact label targets for compiler-placed sync; empty for manual sync
+    bool global_fence = false;             // a nop written fence.g: waits for the store counters
+    bool relaxed_arrival = false;          // a .relaxed arrival: waits for no store or load
+    std::vector<int32_t> sync_labels;      // the targets of a sync qtxc placed, else empty
 };
 
 struct IrProgram {
@@ -155,7 +150,8 @@ struct BlockLoops {
     // Innermost cyclic SCC containing each block (0 = outside all loops).
     std::vector<uint32_t> loop_id;
     std::vector<BlockLoop> loops;
-    // Parallel to cfg.blocks[b].succs: greatest loop depth entered by this edge (0 = not a loop entry).
+    // Parallel to cfg.blocks[b].succs: the greatest loop depth entered by this edge (0 = not a
+    // loop entry).
     std::vector<std::vector<uint32_t>> entry_depth;
 
     [[nodiscard]] uint32_t entry_depth_of(const Cfg& cfg, std::size_t pred, std::size_t succ) const {

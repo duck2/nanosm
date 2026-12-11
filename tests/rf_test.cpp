@@ -112,7 +112,7 @@ TEST(Rf, rf_one_round_war_and_branch) {
     )", profile), launch_warps(4), {.timeline = true, .debug = true});
     loop.run();
     for (uint32_t warp = 0; warp < 4; ++warp)
-        require(loop.read_reg(warp, 0, 0) == 9, "branch did not drain fixed read/predicate state");
+        require(loop.read_reg(warp, 0, 0) == 9, "the counted loop ended with the wrong count in a warp");
     check_read_capacity(loop, profile);
 }
 
@@ -207,7 +207,7 @@ TEST(Rf, lds_issue_ignores_its_rounds) {
     require_eq(one_round.written, one_round.issue + one_round_port + wd,
         "one round: the result's landing (issue + one_round_port + Wd)");
     require_eq(two_rounds.written, two_rounds.issue + one_round_port + 2 + wd,
-        "two rounds: the result's landing (ready when the fadd's booking holds bank 0: written one cycle later)");
+        "two rounds: the result's landing (a cycle behind the fadd's booking)");
 }
 
 // The RF write decision against fixed bookings: an async result denied its bank's port with and
@@ -556,7 +556,7 @@ TEST(Rf, helper_contract) {
         {
             const auto i = issue(12);
             const auto name = what + "lds: ";
-            require(sampled_once(6, i + 2), name + "the address was not sampled by the collect stage at i + 2" + log);
+            require(sampled_once(6, i + 2), name + "the address was not sampled by the collect stage in its cycle" + log);
             const auto reads = grants_of(*machine, "A-read");
             require(reads.size() == 1 && reads[0].cycle == i + issue_to_shmem_grant(profile, true),
                 name + "A-read grant:" + describe(reads));
@@ -576,7 +576,7 @@ TEST(Rf, helper_contract) {
             const auto i = issue(13);
             const auto name = what + "sts: ";
             require(sampled_once(4, i + 2) && sampled_once(6, i + 2),
-                name + "the address and data were not sampled together by the collect stage at i + 2" + log);
+                name + "the address and data were not sampled together by the collect stage in its cycle" + log);
             const auto writes = grants_of(*machine, "A-write");
             require(writes.size() == 1 && writes[0].cycle == i + issue_to_shmem_grant(profile, true),
                 name + "A-write grant:" + describe(writes));
@@ -619,7 +619,7 @@ TEST(Rf, helper_contract) {
     predicate.run();
     require(predicate.cycle() == nanosm::fetch_to_issue + nanosm::issue_to_sample + profile.rf_read_latency_cycles +
                 profile.timing.alu + 1,
-        "HALT dropped a pending predicate-only read pipeline");
+        "the run did not end as the setp's predicate landed");
     const auto reads = events_named(predicate, "RF read");
     require(reads.size() == 1 && reads[0].start_cycle == nanosm::fetch_to_issue + nanosm::issue_to_sample,
         "the repeated operand was not one RF read at issue + issue_to_sample");
@@ -831,7 +831,7 @@ TEST(Rf, back_to_back_same_bank_reads) {
                         }
                     }
                     require_eq(samples, 1, what + "samples of r" + std::to_string(reg) + " of run instruction " +
-                        std::to_string(index) + " at issue + 1", log);
+                        std::to_string(index) + " at issue + issue_to_sample", log);
                 }
             }
             for (std::size_t i = 1; i < issues.size(); ++i) {
@@ -965,9 +965,9 @@ TEST(Rf, async_reader_gets_the_hole) {
         require(reads.contains(a + 6) && reads.at(a + 6) == std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}},
             "in the hole cycle the beat was not the only read (a refused instruction read a register?)");
         require_eq(rf_events(*machine, "RF read", 27), std::vector<uint64_t>{a + 2, a + 3, a + 4, a + 5, a + 7},
-            "samples of r27 (each accepted instruction's at its issue + 1)");
+            "samples of r27 (each accepted instruction's at its issue + issue_to_sample)");
         require_eq(rf_events(*machine, "RF read", 28), std::vector<uint64_t>{a + 7},
-            "samples of r28 (each accepted instruction's at its issue + 1)");
+            "samples of r28 (each accepted instruction's at its issue + issue_to_sample)");
         require_eq(machine->trace().summary().rf_simt_read_inhibited, 1, "inhibited cycles");
         require_lanes(*machine, 4, 12, "the add");
         require_lanes(*machine, 10, [](uint32_t lane) { return lane; }, "the acc.st -> acc.ld round trip");
@@ -1113,7 +1113,7 @@ TEST(Rf, async_readers_round_robin) {
         for (uint32_t i = 0; i < 60; ++i) expected_r27.insert(issued_at(*machine, (acc_st + 2 + i) * 8).at(0) + 1);
         const auto r27 = rf_events(*machine, "RF read", 27);
         require(std::set<uint64_t>(r27.begin(), r27.end()) == expected_r27 && r27.size() == 60,
-            "an accepted addi was not sampled at its issue + 1" + log);
+            "an accepted addi was not sampled at its issue + issue_to_sample" + log);
         // Beat 0 wants its bank from dispatch + 1, beat j from the cycle after beat j - 1's grant.
         uint32_t longest = 0;
         auto ready = a + t + 1;
@@ -1188,7 +1188,7 @@ TEST(Rf, async_reader_under_a_read_stream) {
     for (uint32_t i = 0; i < 40; ++i) expected_r27.insert(issued_at(*machine, (acc_st + 1 + i) * 8).at(0) + 1);
     const auto r27 = rf_events(*machine, "RF read", 27);
     require(std::set<uint64_t>(r27.begin(), r27.end()) == expected_r27 && r27.size() == 40,
-        "an accepted addi was not sampled at its issue + 1" + log);
+        "an accepted addi was not sampled at its issue + issue_to_sample" + log);
     // Beat 0 wants its bank from dispatch + 1, beat j from the cycle after beat j - 1's grant.
     uint32_t longest = 0;
     auto ready = a + nanosm::issue_to_dispatch(profile) + 1;
@@ -1199,7 +1199,7 @@ TEST(Rf, async_reader_under_a_read_stream) {
         ready = grant + 1;
     }
     require(longest >= 1 && longest <= 2, "the longest beat wait was " + std::to_string(longest) +
-        " cycles (bound 2)" + log);
+        " cycles (outside its bound)" + log);
     require_holes_used(*machine, refusals(*machine, 0, "RF read inhibited"));
     for (uint32_t j = 0; j < 8; ++j) {
         require_lanes(*machine, 50 + j, [&](uint32_t lane) { return lane + 10 * j; }, "tmem data (acc.st.v8 -> acc.ld.v8)");
@@ -1238,7 +1238,7 @@ TEST(Rf, sixteen_warps) {
     for (const auto& event : machine.trace().events()) {
         if (event.category == nanosm::TraceCategory::warp) tracks.insert(event.track);
     }
-    require(tracks.size() == 16 && *tracks.begin() == 100 && *tracks.rbegin() == 115, "16 warp tracks");
+    require(tracks.size() == 16 && *tracks.begin() == 100 && *tracks.rbegin() == 115, "a trace track for every warp");
     for (uint32_t warp = 0; warp < 16; ++warp) {
         const auto where = "warp " + std::to_string(warp) + " data";
         require_lanes(machine, 10, [&](uint32_t lane) { return 16 * warp + lane; }, where + ": THREAD_ID", warp);
@@ -1250,9 +1250,9 @@ TEST(Rf, sixteen_warps) {
         for (uint8_t bar = 0; bar < 6; ++bar) require(machine.depbar_value(warp, bar) == 0, "a depbar left set");
     }
     const auto state = machine.read_mbar_state(4096);
-    require(state.phase && state.remaining == 16, "the barrier did not complete one phase with 16 arrivals");
+    require(state.phase && state.remaining == 16, "the barrier did not complete one phase with every warp's arrival");
     const auto& summary = machine.trace().summary();
     uint64_t warp_cycles = 0;
     for (const auto cycles : summary.warp_cycles) warp_cycles += cycles;
-    require(warp_cycles == summary.cycles * 16, "warp attribution does not cover 16 warps");
+    require(warp_cycles == summary.cycles * 16, "warp attribution does not cover every warp");
 }

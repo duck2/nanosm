@@ -1,7 +1,7 @@
 // The vector register file: the write calendar, the read and write port decisions, the
 // write ports' pipelines, the RAM stage, the issue register's read port and the predicate
-// files.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// files. Its cycle numbers and its edge convention are src/timing.hpp's.
+// (Machine is one class, src/machine/machine.hpp. The list of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -12,41 +12,16 @@
 namespace nanosm {
 
 // ===========================================================================
-// The RF ports: the write calendar, the RF read and write decisions, the
-// write port and the write pipelines (every cycle number follows
-// src/timing.hpp)
+// The RF ports
 // ===========================================================================
 
-// Fixed issue never contests the current cycle's RF ports: the issue
-// register's read round samples at issue + 1 through the ports it owns (each
-// unit's stage 0 reads its operands through read_rf_round), its fixed write
-// is booked in the write calendar at issue + issue_to_port and presented by
-// its arithmetic unit at that cycle. What the current cycle
-// leaves goes to the async clients, by one protocol:
-//   PRESENT  each async writer and reader presents at most one request a
-//            cycle, from its own Q, built in its own file: a writer the write
-//            it would make (RfWrite), a reader a register (and a pair's
-//            second register). tick() wires them to the RF.
-//   GRANT    per bank, round-robin from the bank's cursor over the requests
-//            in their fixed order, as many as the bank has ports the issue
-//            register's round (reads) or the calendar's bookings (writes)
-//            leave free. A granted write is presented at the write port now;
-//            a granted read samples the RF now and its words go back with the
-//            grant. Each client takes its grant in its own file.
-//   INHIBIT  a writer denied with its bank's async_owed bit set, or a reader
-//            denied in a cycle whose accepted instruction takes every read
-//            port of the bank too, sets the bank's inhibit bit: from the next
-//            cycle issue makes no booking to the bank / accepts no read of
-//            it, so a port is free for the denied client.
-// Each inhibit bit is a register: issue sees a denial one cycle after it.
-// A read SAMPLES the RF at its cycle and has its operand Lr cycles later; a
-// write PRESENTED at the port lands at the clock edge Wd cycles later and is
-// visible to samples from the next cycle (no same-edge forwarding).
+// The issue register's round and the calendar's bookings own their ports. The async writers
+// and readers share the ports those leave free in each bank, round-robin from the bank's
+// cursor. A denied one can set its bank's inhibit bit, a register: issue sees it a cycle
+// after the denial.
 
-// The calendar's stage that holds the bookings for the cycle `delay` cycles
-// from now: the last stage is this cycle, each stage before it one cycle
-// later. An instruction's delay is fixed by its opcode and the profile, so
-// its stage is the same at every attempt.
+// The calendar's stage that holds the bookings for the cycle `delay` cycles from now. The
+// last stage is this cycle's.
 std::size_t Machine::write_calendar_stage(uint32_t delay) const {
     if (delay >= write_calendar_.stages()) throw SimError("internal RF write booking beyond the write calendar");
     return write_calendar_.stages() - 1 - delay;
@@ -57,31 +32,23 @@ bool Machine::write_slot_free(uint32_t bank, uint32_t delay) const {
     return !booked.has_value() || booked->at(bank) < config_.rf_write_ports_per_bank;
 }
 
-// The booking enters the calendar at this edge (drive_write_calendar), at the
-// stage of its cycle.
+// Issue's booking of a write port of `bank`, `delay` cycles from now. It enters the calendar
+// at this edge (drive_write_calendar).
 void Machine::reserve_write(uint32_t bank, uint32_t delay, Wires& w) {
     if (delay == 0) throw SimError("internal RF write booking for the current cycle");
     if (!write_slot_free(bank, delay)) throw SimError("internal RF write booking over a full port");
     w.issue.rf_write_stage = write_calendar_stage(delay);
 }
 
-// The calendar's last stage: a bank's writes booked (in earlier cycles) for
-// this cycle.
+// A bank's writes booked for this cycle: the calendar's last stage.
 uint32_t Machine::writes_booked_now(uint32_t bank) const {
     const auto& now = write_calendar_.last();
     return now.has_value() ? now->at(bank) : 0;
 }
 
-// The RF write decision (make an opening, then choose a writer): one per RF
-// bank, from the writers' requests (Q).
-//   async_ready  = a request targets the bank
-//   async_grant  = async_ready AND one of this cycle's write ports is unbooked
-// The requests granted (round-robin from the bank's cursor, in the writers'
-// line order) are presented at the write port now; the owed bit, the inhibit
-// bit and the cursor take their next values in drive_rf_write_policy. Old
-// bookings always execute; issue's outcome cannot change these grants. A
-// bank that is ready, not granted and owed refuses issue's bookings from the
-// next cycle (its inhibit bit).
+// The RF write decision, per bank: the async writers' requests share the write ports the
+// calendar's bookings leave free this cycle, round-robin from the bank's cursor. A booking
+// is never displaced. The owed bit, the inhibit bit and the cursor: drive_rf_write_policy.
 Machine::RfWriteDecision Machine::decide_rf_writes(const RfWriteRequests& requests) const {
     RfWriteDecision decision;
     decision.granted.writeback.assign(requests.writeback.size(), 0);
@@ -104,12 +71,9 @@ Machine::RfWriteDecision Machine::decide_rf_writes(const RfWriteRequests& reques
     return decision;
 }
 
-// The RF write port at this cycle: every fixed result booked for it (`fixed`:
-// at its unit's output now), then the async writes the RF write decision
-// granted (never on a booked port, in the writers' line order), are
-// presented, each on the next free write port of its bank, and enter that
-// port's write pipeline. From its grant on the write pipeline owns a granted
-// write's data.
+// The RF write port this cycle: the fixed results booked for it (`fixed`), then the async
+// writes the decision granted, each on the next free write port of its bank. Each enters
+// that port's write pipeline, which holds the write's data from here on.
 void Machine::rf_write_port(const FixedRfWrites& fixed, const RfWriteRequests& requests, Wires& w) {
     w.rf_port_writes.assign(rf_write_pipes_.size(), std::nullopt);
     std::vector<uint32_t> port_uses(config_.rf_banks, 0);
@@ -142,13 +106,9 @@ void Machine::rf_write_port(const FixedRfWrites& fixed, const RfWriteRequests& r
     }
 }
 
-// The RAM stage: each write port's last stage holds the write at the RAM now.
-// It lands at this cycle's clock edge (land_rf_writes, after every read of
-// the cycle). Its completion is presented now: a cleared depbar counter is 0
-// in Q from the next cycle -- the write's visibility -- and the waiting warp
-// issues the cycle after that at the earliest (issue tests the nonzero bits,
-// drive_depbar); an async result is visible to the sanitizer from the next
-// cycle.
+// The RAM stage: each write port's last stage holds the write at the RAM now, landing at this
+// cycle's edge (land_rf_writes). Its depbar completion is presented now, and the sanitizer
+// takes its registers as readable from the next cycle.
 void Machine::rf_ram_stage(Wires& w) {
     for (const auto& pipe : rf_write_pipes_) {
         const auto& write = pipe.last();
@@ -161,9 +121,8 @@ void Machine::rf_ram_stage(Wires& w) {
     }
 }
 
-// The RF writes at their RAM now (each write port's last stage): each goes
-// through its own port, its lanes enabled one by one, and lands at the clock
-// edge.
+// The RF writes at their RAM now: each goes through its own write port with its lane
+// enables, and the memory lands it at the clock edge.
 void Machine::land_rf_writes() {
     for (std::size_t port = 0; port < rf_write_pipes_.size(); ++port) {
         const auto& write = rf_write_pipes_[port].last();
@@ -175,10 +134,9 @@ void Machine::land_rf_writes() {
     }
 }
 
-// The predicate files (flip-flops): a predicate presented now (a setp's at
-// its port cycle, a usetp's at the URF write port's) is in the file from the
-// next cycle, in its enabled lanes. One write per predicate is ever in flight
-// (src/timing.hpp), so each register takes at most one.
+// The predicate files (flip-flops): a predicate presented now is in the file from the next
+// cycle, in its enabled lanes. Each register takes at most one write a cycle because a
+// kernel keeps one write per predicate in flight (Sanitizer::check_pred_waw).
 void Machine::drive_predicates(const Wires& w) {
     for (const auto& write : w.predicate_writes) {
         if (write.predicate >= predicates_per_warp) throw SimError("internal: a write of predicate p" +
@@ -189,26 +147,10 @@ void Machine::drive_predicates(const Wires& w) {
     }
 }
 
-// The async RF readers' decision, per RF bank, from their requests and the
-// issue register's bank use (`round_banks`: the ports its round samples now):
-//   read_ready   = a reader's request is for the bank
-//   read_grant   = read_ready AND the issue register's round leaves one of
-//                  the bank's read ports free
-// A bank that is ready and not granted, in a cycle whose accepted
-// instruction takes every read port of it, sets its read inhibit bit
-// (drive_rf_read_policy): the next cycle issue accepts no instruction whose
-// round uses the bank, so the issue register leaves it free the cycle after
-// -- the hole the denied reader is owed. (If this cycle's accepted
-// instruction leaves a port of the bank free, the issue register leaves it
-// free next cycle anyway, and no bubble is needed.) Reads already accepted
-// are never stopped. The readers granted (round-robin from the bank's
-// cursor, in RfReader order) sample the RF now, and their words go back in
-// the grant (at the RF output Lr later). The second register of a pair is
-// outside the round-robin: it takes a port of its bank only if one is left
-// after it (in RfReader order: the write side's pair, then the command
-// slot's), so a pair never waits for two holes; if not granted now it is
-// asked for later on its own. A denied reader holds its request. The
-// inhibit bit and the cursor change in drive_rf_read_policy.
+// The async RF readers' decision, per bank: their requests share the read ports the issue
+// register's round (`round_banks`) leaves free, round-robin from the bank's cursor. A granted
+// read samples the RF now. A pair's second register is outside the round-robin: it takes a
+// port of its bank only if one is left. The inhibit bit and the cursor: drive_rf_read_policy.
 Machine::RfReadDecision Machine::decide_rf_reads(const RfReadRequests& requests,
     const std::vector<uint8_t>& round_banks) {
     static constexpr std::array<const char*, rf_readers> tags{"RF read: acc.st beat", "RF read: store data",
@@ -259,21 +201,16 @@ Machine::RfReadDecision Machine::decide_rf_reads(const RfReadRequests& requests,
     return decision;
 }
 
-// The RF read stage (src/timing.hpp): the round of the instruction in the
-// issue register (accepted last cycle) samples the RF now, before this
-// cycle's writes land at its edge (READ_FIRST), through the read ports the
-// round owns (the issue register's bank use, which the async readers' decision
-// left it). Each unit's stage 0 samples its own operands through this port
-// (tick()'s read stage); the samples are counted for check_round_reads.
+// One register of the issue register's round, sampled now through a read port the round
+// owns. Counted for check_round_reads.
 std::vector<uint32_t> Machine::read_rf_round(Wires& w, uint32_t warp, uint8_t reg) {
     ++w.round_reads.rf.at(reg % config_.rf_banks);
     trace_->rf_read(cycle_, warp, reg, reg % config_.rf_banks);
     return read_rf(warp, reg, "RF read: the issue register's round");
 }
 
-// After the read stage: each bank's samples -- the round's and the async
-// readers' -- never exceed its read ports, and the round's are exactly the
-// issue register's bank use.
+// After the read stage: each bank's samples, the round's and the async readers', fit its
+// read ports, and the round's are exactly the issue register's bank use.
 void Machine::check_round_reads(const Wires& w) const {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         const auto round = w.round_reads.rf[bank];
@@ -286,14 +223,9 @@ void Machine::check_round_reads(const Wires& w) const {
     }
 }
 
-// The RF write decision's state, per bank:
-//   async_owed_next = simt_booked_this_cycle OR (async_owed AND NOT async_grant)
-// (a successful SIMT booking sets it, an actual async grant clears it, set
-// wins);
-//   inhibit_next    = async_ready AND NOT async_grant AND async_owed
-// (issue refuses every booking to the bank while it is set: from the cycle
-// after a denial with service owed through the cycle of the grant); the cursor
-// moves past the writer granted last, only on a grant.
+// The RF write decision's state, per bank. owed: set by issue's booking to the bank, cleared
+// by an async grant, and the set wins. inhibit: a writer is ready, not granted and owed.
+// Issue refuses bookings to the bank while it is set. The cursor moves only on a grant.
 void Machine::drive_rf_write_policy(const Wires& w) {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         const auto& cur = rf_write_policy_.cur()[bank];
@@ -307,17 +239,9 @@ void Machine::drive_rf_write_policy(const Wires& w) {
     }
 }
 
-// The RF read decision's state, per bank:
-//   inhibit_next = read_ready AND NOT read_grant
-//                  AND simt_accepted_takes_every_port
-// (issue refuses every instruction whose round uses the bank while it is
-// set). A reader is denied only when the issue register's round holds every
-// read port of the bank. The last term: the round accepted now, the issue
-// register's next cycle, takes every port of the bank too; if it leaves one
-// free, the reader gets it next cycle without a bubble. The cursor moves past
-// the reader granted last, only on a grant. (The read side needs no owed bit
-// like the write side's: a reader is denied only by the round accepted the
-// cycle before, so service is always owed at a denial.)
+// The RF read decision's state, per bank. inhibit: a reader is ready, not granted, and the
+// instruction accepted now takes every read port of the bank too (if it leaves one free the
+// reader gets it next cycle anyway). Issue accepts no read of the bank while it is set.
 void Machine::drive_rf_read_policy(const Wires& w) {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         const auto& cur = rf_read_policy_.cur()[bank];
@@ -331,9 +255,8 @@ void Machine::drive_rf_read_policy(const Wires& w) {
     }
 }
 
-// The RF write calendar: this cycle's bookings leave (the last stage); a
-// booking made now enters at the stage of its cycle, added to the bank's
-// count there.
+// The RF write calendar: a booking made now enters at the stage of its cycle, added to the
+// bank's count there.
 void Machine::drive_write_calendar(const Wires& w) {
     if (!w.issue.rf_write_stage.has_value()) return;
     const auto stage = *w.issue.rf_write_stage;
@@ -349,23 +272,16 @@ void Machine::drive_rf_write_pipes(const Wires& w) {
     }
 }
 
-// A masked instruction's write mask as lanes, read from the predicate
-// file in the instruction's operand round, as a branch reads its predicate:
-// the lanes whose predicate bit differs from the invert bit (PT is set in
-// every lane, so @!PT is no lane). Sixteen XORs, beside the round's reads.
+// A masked instruction's write mask as lanes: the lanes whose predicate bit differs from the
+// invert bit. PT is set in every lane, so @!PT is no lane.
 uint64_t Machine::write_mask_lanes(const Warp& warp, const Instruction& inst) const {
     const uint64_t bits =
         inst.control.predicate == 7 ? full_mask() : predicates_.cur().at(predicate_index(warp.id, inst.control.predicate));
     return (inst.control.predicate_invert ? ~bits : bits) & full_mask();
 }
 
-// Where warp `warp`'s register `reg` is: bank reg mod rf.banks, row
-// warp x rows per warp + reg / rf.banks. Rows per warp is the kernel's
-// register count over the banks, rounded up (bank 0 holds the most of a
-// warp's registers), the same in every bank; the launch fits when active
-// warps x that many rows fit rf.rows_per_bank (checked when the machine is
-// built). So the kernel's register count sets each warp's stride, and the
-// warps sit one after another from row 0.
+// Where warp `warp`'s register `reg` is. Every warp takes rf_rows_per_warp_ rows of every
+// bank, one warp after another from row 0.
 Machine::RfAddress Machine::rf_address(uint32_t warp, uint32_t reg) const {
     return RfAddress{reg % config_.rf_banks, warp * rf_rows_per_warp_ + reg / config_.rf_banks};
 }

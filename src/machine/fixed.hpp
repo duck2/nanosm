@@ -1,15 +1,9 @@
 #pragma once
 
-// A payload of up to N items: N places and a count. Hardware state has a
-// fixed size, so a field whose length varies (the lanes of a round, the words
-// of a beat, the packets of a buffer) is declared at its architectural
-// maximum (limits.hpp) with a count of how many are meant. Going past N is an
-// internal error: the profile is checked against the maxima when it is
-// loaded, so a kernel cannot get there.
-//
-// It reads like the std::vector it replaces (size, [], push_back, a range)
-// and is trivially copyable when T is, which is what a register's payload
-// must be (state.hpp).
+// Bounded<T, N>: a payload of up to N items, as N places and a count. A field whose length
+// varies is declared at its architectural maximum (limits.hpp). Going past N is an internal
+// error. It reads like a std::vector and is trivially copyable when T is, which a register's
+// payload must be (state.hpp).
 
 #include "qtxc/qtxc.hpp"
 
@@ -125,8 +119,8 @@ public:
         count_ = static_cast<uint32_t>(count);
     }
 
-    // Places past the count are kept at T{}, so two equal payloads are equal
-    // bit for bit; the comparison still looks only at the counted items.
+    // Places past the count are kept at T{}, so two equal payloads are equal bit for bit. The
+    // comparison still looks only at the counted items.
     [[nodiscard]] bool operator==(const Bounded& other) const {
         if (count_ != other.count_) return false;
         for (std::size_t index = 0; index < count_; ++index) {
@@ -142,9 +136,9 @@ private:
         }
     }
 
-    // T{} in every place: T's default member initializers must be complete
-    // wherever a Bounded<T> is default-constructed, so the structs a Bounded<>
-    // holds are not nested in class Machine (machine.hpp says why).
+    // T{} in every place: T's default member initializers must be complete wherever a
+    // Bounded<T> is default-constructed, so the structs a Bounded<> holds are not nested in
+    // class Machine (src/machine/machine.hpp says why).
     std::array<T, N> items_{};
     uint32_t count_ = 0;
 };

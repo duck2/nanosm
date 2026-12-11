@@ -1,7 +1,6 @@
-// Hand-assembly parser, emitter, and assembler (src/qtxc/): emit_asm formats
-// a scheduled AssemblyProgram; assemble_asm parses assembly text (physical
-// registers and explicit {control} blocks), validates it against the profile,
-// and encodes it into a Kernel.
+// The assembly text and the assembler: emit_asm formats a scheduled AssemblyProgram. assemble_asm
+// parses assembly text (physical registers and explicit {control} blocks), validates it against
+// the profile and encodes it into a Kernel.
 
 #include "qtxc/internal.hpp"
 

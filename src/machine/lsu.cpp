@@ -1,62 +1,11 @@
-// The load / store unit: the register file's path to global memory. The
-// memory front end, read top to bottom:
-//
-//   1. controller (src/machine/gmem.cpp): one request channel (TMA and LSU
-//      alternate; one select), a FIFO queue of gmem.queue_sectors entries, one
-//      bus beat per DRAM tick (reads into the ingress FIFO, writes out of the
-//      egress FIFO), one write contract
-//   2. the LSU's front end: its queue, its command slots reading their
-//      registers and planning their requests, and request generation (one
-//      per core cycle; reads from the command, writes from the egress FIFO's
-//      request pointer)
-//   3. ingress: ingress FIFO -> TMA sector register (TMA stream) or the load
-//      buffer (ldg.v8, gather, ldg.uni)
-//   4. RF stages: load buffer -> RF, RF -> store buffer (stg.v8), each a
-//      client of the RF's async ports (src/machine/rf.cpp): the load buffer
-//      presents its next write, the store data its next beat's read, the
-//      command slots their next register read; each takes its grant here
-//   5. egress write port: store buffer / TMA store sector registers -> egress
-//      FIFO, one client per cycle, TMA priority
-//
-// Every named storage element is a register (Reg<T>, read through cur()), so
-// a datum written in cycle t is visible to the next stage at t+1; the two
-// BRAM FIFOs add their declared latency on top. Every edge moves at most its
-// declared width per cycle. No coalescer, no address comparison: every lane
-// of a scalar access is its own request. One load buffer and one store buffer,
-// each held only while data is in it: a store can never hold the buffer that
-// returning data needs. Structures, owners and lifetimes: machine.hpp.
-//
-// The front end, in order (one queue, strictly first in first out, for
-// every warp):
-//   issue       an ldg / stg / ldg.v8 / stg.v8 / ldg.uni enters the queue at
-//               its issue's edge; at issue + 1 it samples its predicate and
-//               an ldg.uni its base register, and one left with no lane
-//               leaves then and makes no request (the memory queues,
-//               src/machine/dispatch.cpp).
-//   head        the queue's head leaves for a command slot, in order, when a
-//               slot is free (as this cycle's releases leave them (d)) and,
-//               for a scalar stg, the store buffer is free (Q). An ldg.uni
-//               adds its immediate and is planned as it leaves (its base at
-//               the URF output then).
-//   slot        an unplanned command reads its vector registers through the
-//               RF's async read ports (it presents lsu_collect_rf_read and
-//               takes the grant in take_lsu_collect_read, below),
-//               the oldest first: its address; a scalar stg's address and
-//               data in one cycle when both banks are granted, else the
-//               address first (the collect rule, src/machine/dispatch.cpp).
-//               The grant of the last one lowers the read depbar (a
-//               stg.v8's falls at its last data beat).
-//   plan        when the address is at the RF output (Lr after its grant)
-//               the command adds the immediate, checks every lane and plans
-//               its requests; a scalar stg's data at the RF output fills the
-//               store buffer. From the next cycle it is a command as below.
-// Requests leave in command order: an unplanned oldest command holds the
-// request channel's LSU candidate, so a warp's stg then ldg of one word
-// reach the controller in that order and the load reads the store.
-//
-// In this file: parts 2 to 5, then the front end's queue head and command
-// slots (step_lsu_queue) and the unit's register drivers.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// The load / store unit: the register file's path to global memory. In this file: the commands'
+// plans and requests, the ingress FIFO's read port, the load and store buffers' register-file
+// stages, the egress FIFO's write port, the queue's head and the command slots, and the unit's
+// register drivers. The memory controller is src/machine/gmem.cpp.
+// Units: a word is 4 bytes, a sector gmem.sector_bytes, a beat the bytes of one DRAM tick on
+// the bus. The ingress FIFO holds words, the egress FIFO whole sectors (slots). Times are core
+// cycles, except a request's ready_dram_tick.
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -84,24 +33,17 @@ void Machine::probe(LsuEdge edge, uint64_t id, uint64_t aux, uint32_t bytes) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. The commands' plans and request generation (the queue and the command
-//    slots' reads: "The front end", below)
+// The commands' plans and request generation
 // ---------------------------------------------------------------------------
 
 bool Machine::is_store(LsuKind kind) {
     return kind == LsuKind::vector_store || kind == LsuKind::scalar_store;
 }
 
-// A command's plan: its lanes' addresses (base + immediate, the plan's
-// adders) and checks. `bases` is its address register as read, every lane
-// (an ldg.uni's: its uniform base in lane 0). Contract violations panic
-// here: a misaligned or out-of-bounds lane (a v8 lane must be
-// sector-aligned) or uniform base (and, in the sanitizer, two lanes of a
-// stg.v8 naming one sector, or two lanes of a scalar store naming one word:
-// UB, as on NVIDIA -- the machine sends every lane's write, one
-// request per lane in lane order, and with the placeholder controller's
-// queue-front order the highest lane's lands last; a reordering controller
-// may land another, which is why no program may rely on it).
+// A command's plan: one sector request per active lane at the lane's address (base + immediate),
+// one in all for an ldg.uni. `bases` is the address register as read (an ldg.uni's uniform base
+// in lane 0). PANICs on a misaligned or out-of-bounds address. Two lanes of a store naming one
+// word (a stg.v8: one sector) is the sanitizer's PANIC only: the machine sends both writes.
 Machine::LsuFrontEnd::Plan Machine::plan_lsu_command(const LsuCommand& command, const LaneWords& bases) const {
     const auto& inst = command.instruction;
     LsuFrontEnd::Plan plan;
@@ -114,10 +56,9 @@ Machine::LsuFrontEnd::Plan Machine::plan_lsu_command(const LsuCommand& command, 
     switch (command.kind) {
     case LsuKind::vector_load:
     case LsuKind::vector_store: {
-        // One sector per ACTIVE lane, at that lane's own address: the
-        // sector's eight words are rD..rD+7 (rS..rS+7) at that lane. An
-        // inactive lane's address is never checked and it makes no request.
-        if (config_.gmem_sector_bytes != 32) { // refused at kernel load (check_kernel)
+        // A lane's sector is that lane's rD..rD+7 (a store: rS..rS+7). An inactive lane's address
+        // is never checked.
+        if (config_.gmem_sector_bytes != 32) { // refused at kernel load (qtxc's check_kernel)
             throw SimError("internal: " + opcode_name(inst.opcode) + " planned on a profile without 32-byte sectors");
         }
         std::vector<uint64_t> named;
@@ -141,8 +82,6 @@ Machine::LsuFrontEnd::Plan Machine::plan_lsu_command(const LsuCommand& command, 
     }
     case LsuKind::scalar_load:
     case LsuKind::scalar_store: {
-        // Only the active lanes: an inactive lane's address is never
-        // checked, it makes no request, and a load leaves its lane unwritten.
         std::vector<uint64_t> words;
         for (uint32_t lane = 0; lane < config_.lanes; ++lane) {
             if ((command.lanes >> lane & 1) == 0) continue;
@@ -182,9 +121,8 @@ Machine::LsuCommand Machine::lsu_command_from(const QueuedEntry& entry) const {
     command.pc = entry.pc;
     command.instruction = inst;
     command.depbar = inst.control.set_depbar;
-    // A stg.v8 reads its data in beats once planned: its read depbar rides
-    // with the command to its last data read. Every other form's is lowered
-    // when its command slot's read of its last register is granted.
+    // Only a stg.v8 uses this copy (take_lsu_store_read). The other forms' read depbar is
+    // lowered from the instruction (take_lsu_collect_read).
     command.read_depbar = inst.control.read_depbar;
     command.lanes = entry.lanes;
     switch (inst.opcode) {
@@ -216,20 +154,16 @@ Machine::LsuCommand Machine::lsu_command_from(const QueuedEntry& entry) const {
     return command;
 }
 
-// A store whose data has not all been moved into the egress FIFO (in Q). Such
-// a store holds the store buffer or is waiting for it; stores take the buffer
-// in command order. A store not yet planned has all its data left.
+// Whether a store still has data to move into the egress FIFO. One not yet planned has all of
+// it left.
 bool Machine::store_has_data_left(const LsuCommand& command) {
     if (!command.planned) return is_store(command.kind);
     return (command.kind == LsuKind::vector_store && command.sectors_pushed < command.requests_total) ||
         (command.kind == LsuKind::scalar_store && command.words_pushed < command.sectors.size());
 }
 
-// The lanes a command's buffer group holds (fixed lane groups, so a lane's
-// place in the buffer is wiring): a v8 load's lsu.load_group_lanes, a v8
-// store's lsu.store_group_lanes, a gather's as many lanes as the load buffer
-// has words (all sixteen when it has that many); a uniform load is one word,
-// a scalar store brings every lane with its data read.
+// How many lanes one buffer group of the command holds. A gather's group is as many lanes as
+// the load buffer has words.
 uint32_t Machine::lsu_group_width(const LsuCommand& command) const {
     switch (command.kind) {
     case LsuKind::vector_load: return config_.lsu_load_group_lanes;
@@ -249,9 +183,8 @@ uint64_t Machine::lsu_group_lanes(const LsuCommand& command, uint32_t group) con
     return mask & command.lanes;
 }
 
-// The store buffer is free for a scalar store leaving the queue: no admitted
-// store still has data to move (a released one has none). No store can come
-// between it and its data's landing: stores take the buffer in command order.
+// Whether the store buffer is free for a scalar store leaving the queue: no admitted store has
+// data left to move. Stores take the buffer in command order.
 bool Machine::store_buffer_free() const {
     const auto commands = lsu_commands_.cur().oldest_first();
     return std::none_of(commands.begin(), commands.end(),
@@ -270,27 +203,19 @@ const Machine::LsuCommand* Machine::find_lsu_command(uint64_t id) const {
     return lsu_commands_.cur().find(id);
 }
 
-// The egress FIFO's request pointer: the request FIFO's head, the oldest
-// complete slot whose write request has not been accepted. A slot is offered
-// to the controller only when it is readable there: all its words are in AND
-// the RAM's write-to-read latency has passed. head_requested_now: the
-// channel accepts the head's request in this cycle, and the pointer is seen
-// as that leaves it (the next entry). Only the LSU's request-wait count looks
-// there: the channel takes one request per cycle.
+// The egress FIFO's request pointer: the oldest complete slot whose write request has not been
+// accepted, once it is readable (lsu.egress_latency_cycles after its last word went in). With
+// `head_requested_now`, the slot behind the one the channel accepts this cycle.
 const Machine::EgressRequest* Machine::egress_request_slot(bool head_requested_now) const {
     const std::size_t index = head_requested_now ? 1 : 0;
     if (egress_requests_.readable() <= index) return nullptr;
     return &egress_requests_.front(index);
 }
 
-// The request channel serves LSU commands in admission order: the oldest
-// command with requests left is the only candidate, so one SM's gmem
-// accesses reach the controller in program order. A command not yet planned
-// has all its requests left, so it holds every younger one back. Its next
-// request is ready when: load - always (requests run ahead of the load
-// buffer: the data waits in DRAM, in the controller and in the ingress
-// FIFO); store - the egress request pointer is its next slot, complete and
-// visible (scatter: and a free-ID tag).
+// The LSU command whose request the channel may take: the oldest with requests left, when its
+// next one is ready (a store's: its slot at the egress request pointer, and for a scalar store
+// a free tag). Only the oldest, planned or not: requests must reach the controller in command
+// order, so that a warp's ldg after its stg of one word reads the store.
 const Machine::LsuCommand* Machine::lsu_request_candidate(bool head_requested_now) const {
     for (const auto* oldest : lsu_commands_.cur().oldest_first()) {
         const auto& command = *oldest;
@@ -335,8 +260,8 @@ Machine::GmemSectorRequest Machine::write_request(
     request.beats = beats_per_sector(config_);
     request.ready_dram_tick = dram_tick_; // the data is present: no latency before the bus
     if (tag.has_value()) request.stream = config_.lsu_read_streams + *tag;
-    // A TMA write names its store's record; the controller hands it back
-    // with the acknowledgement (an LSU write's is its command's: the caller's).
+    // A TMA write names its store's record. An LSU write's is set by the caller
+    // (accept_lsu_request, gmem.cpp).
     if (client == GmemClient::tma) request.ack_record = slot.owner;
     probe(LsuEdge::write_request, request.id, slot.id, 0);
     return request;
@@ -357,25 +282,13 @@ Machine::GmemSectorRequest Machine::lsu_read_request(const LsuCommand& command, 
 }
 
 // ---------------------------------------------------------------------------
-// 3. Ingress
+// Ingress
 // ---------------------------------------------------------------------------
 
-// The ingress FIFO read port: lsu.pluck_words_per_cycle words per cycle from
-// the head, only readable words (their RAM latency has passed), each word to
-// its stream's consumer. A word says which read stream it returns on; that
-// stream's oldest read record says where it goes, and the stream's count of
-// bytes consumed of that record's sector is the word's place in the sector
-// (each stream returns in request order and a sector's beats in order: the
-// controller's contract, which the sanitizer checks word by word). The words
-// go to their consumer in pieces: one stream's words inside one bus beat of
-// one sector. A consumer that cannot take its piece (the TMA sector register
-// still holds an unplaced sector; the load buffer still holds a group
-// waiting for the RF write port, the previous group of this load or an older
-// load's) stalls the head: shared-FIFO head-of-line blocking. Gathers read
-// the whole sector at this rate and keep one word. The destinations are seen
-// as this cycle's drains leave them (same-cycle space reuse (d)): a register
-// drained now takes new words now, visible next cycle; no word passes
-// through.
+// The ingress FIFO's read port this cycle: up to lsu.pluck_words_per_cycle readable words from
+// the head, each to its stream's consumer (the TMA sector register or the load buffer). A word
+// its consumer cannot take stops the read there, for both streams. A register or buffer
+// drained this cycle takes new words this cycle.
 Machine::IngressPluck Machine::decide_ingress(const Wires& w) {
     IngressPluck pluck;
     TmaSectorRegister tma_reg = tma_sector_.cur();
@@ -406,7 +319,8 @@ Machine::IngressPluck Machine::decide_ingress(const Wires& w) {
         piece.offset = head.received;
         piece.request = first.request;
         piece.sent_offset = first.offset;
-        // To the end of the read port's width, of the bus beat, or of the sector.
+        // A piece ends at the read port's width, a bus beat's end, the sector's end or a word of
+        // the other stream.
         while (true) {
             piece.words.push_back(ingress_.front(index + piece.words.size()).word);
             const uint32_t end = piece.offset + piece.bytes();
@@ -447,9 +361,9 @@ Machine::IngressPluck Machine::decide_ingress(const Wires& w) {
     return pluck;
 }
 
-// Ingress -> the TMA stream's 32 B sector register at the pluck rate. When
-// the sector is complete it becomes a placement ticket; the register stays
-// occupied until the placement's last port-B write round has read it.
+// A piece of the TMA stream's words into the TMA sector register. The piece that completes the
+// sector makes its placement ticket. The register stays held until its placement's last write
+// round has read it.
 void Machine::pluck_tma(const IngressPiece& piece, const TmaRun& run, TmaSectorRegister& reg, IngressPluck& pluck) {
     sanitizer_.check_ordered_beat(cycle_, tma_stream, piece.request, piece.sent_offset);
     if (!reg.request.has_value()) {
@@ -471,20 +385,16 @@ void Machine::pluck_tma(const IngressPiece& piece, const TmaRun& run, TmaSectorR
     pluck.tma_ticket = std::move(returned);
 }
 
-// The load buffer's group whose LAST RF write is granted now: the buffer is
-// free from now on (same-cycle reuse (d)).
+// Whether the last register-file write of the load buffer's group is granted this cycle. The
+// buffer may be claimed again in this same cycle.
 bool Machine::load_buffer_released(const Wires& w) const {
     const auto& start = lsu_buffers_.at(load_buffer).cur();
     return w.rf_write.granted.load_buffer != 0 && start.beats + 1 == start.beats_total;
 }
 
-// The load buffer as a word arriving for group `group` of `command` sees it
-// this cycle: free (never owned, or its group's last RF write is granted
-// now), or owned -- in Q or by a claim earlier in this cycle's pluck. A word
-// may enter when the buffer is free (it claims it for its group) or already
-// holds this group, unfinished. It waits at the FIFO head while the buffer
-// holds another group (this load's previous one or an older load's), or this
-// group complete. Returns whether the word may enter.
+// Whether a word arriving for group `group` of `command` may enter the load buffer this cycle.
+// It may when the buffer is free (the word then claims it, in `pluck`) or holds this group,
+// incomplete. Otherwise the word waits at the ingress FIFO's head.
 bool Machine::load_buffer_takes(const LsuCommand& command, uint32_t group, IngressPluck& pluck,
     const Wires& w) const {
     const auto& start = lsu_buffers_.at(load_buffer).cur();
@@ -525,18 +435,14 @@ const Machine::LsuCommand& Machine::lsu_read_command(const LsuRead& record) cons
     return command;
 }
 
-// Ingress -> the load buffer at the pluck rate: a v8 load's sector is one
-// lane's eight words, word w of lane l at buffer word (l - first lane of the
-// group) x 8 + w. No sector register.
+// A piece of a v8 load's sector into the load buffer: word w of lane l goes to buffer word
+// (l - the group's first lane) x 8 + w. Returns false when the ingress FIFO's head must wait.
 bool Machine::pluck_vector(const LsuRead& record, const IngressPiece& piece, IngressPluck& pluck, const Wires& w) {
     const auto& command = lsu_read_command(record);
     const auto width = lsu_group_width(command);
     const auto group = record.lane / width;
-    // The order of the FIFO head is checked before asking whether the buffer
-    // takes it: a sector returned out of request order may belong to a later
-    // group, which the buffer would refuse for good while it waits for the
-    // sector that was skipped (the check reads nothing forward: the count of
-    // bytes consumed moves only when they are consumed).
+    // The order check comes before the buffer is asked: a sector returned out of request order
+    // may belong to a later group, which the buffer would refuse for good (a hang, not a PANIC).
     sanitizer_.check_ordered_beat(cycle_, lsu_stream, piece.request, piece.sent_offset);
     if (!load_buffer_takes(command, group, pluck, w)) return false;
     for (std::size_t k = 0; k < piece.words.size(); ++k) {
@@ -548,12 +454,9 @@ bool Machine::pluck_vector(const LsuRead& record, const IngressPiece& piece, Ing
     return true;
 }
 
-// Gather / ldg.uni: no sector register. The lane's word is taken off the
-// FIFO read port into the load buffer (a gather: word l - first lane of its
-// group; uniform: the one word, fanned out to every lane by the RF write);
-// the rest of the sector is read at the same rate and dropped (those bytes
-// need no buffer). The word waits at the FIFO head while the buffer holds
-// another group. Returns false when the head must wait.
+// A piece of a gather's or an ldg.uni's sector: the lane's one word goes into the load buffer
+// (a gather's at its lane's place in the group, an ldg.uni's at word 0) and the rest of the
+// sector is dropped. Returns false when the ingress FIFO's head must wait.
 bool Machine::pick_scalar_word(const LsuRead& record, const IngressPiece& piece, IngressPluck& pluck,
     const Wires& w) {
     const uint32_t begin = piece.offset;
@@ -573,11 +476,9 @@ bool Machine::pick_scalar_word(const LsuRead& record, const IngressPiece& piece,
     return true;
 }
 
-// (T) A gather or ldg.uni may already have retired while the tail of its
-// last sector is still being read out of the FIFO and dropped (its read
-// record lives until the sector's last byte: drive_read_records), so this
-// tolerates retirement. It is given the command's number, not its slot: the
-// slot may already hold the next command.
+// (T) Notes the cycle a command's first word came back. The command may have retired already
+// (a gather's or an ldg.uni's tail, drive_read_records), so it is named by its number: its
+// slot may hold the next command.
 void Machine::note_first_return(uint64_t command) {
     const auto found = lsu_phases_.find(command);
     if (found == lsu_phases_.end()) return;
@@ -585,22 +486,18 @@ void Machine::note_first_return(uint64_t command) {
 }
 
 // ---------------------------------------------------------------------------
-// 4. RF stages: the load buffer's RF write requests (load buffer -> RF) and
-// the store-data reads (RF -> store buffer, vector stores), each a client of
-// the RF's async ports (src/machine/rf.cpp).
+// Register-file stages: the load buffer's writes, the store data's reads
 // ---------------------------------------------------------------------------
 
-// The buffer word an active lane's next write takes: a v8 group's lane l,
-// word j (the writes granted so far), at (l - the group's first lane) x 8 +
-// j; a gather group's lane l at l - its first lane.
+// The buffer word an active lane's next register-file write takes: a v8 group's lane l at
+// (l - the group's first lane) x 8 + the writes granted so far, a gather's at l - the first lane.
 uint32_t Machine::load_buffer_word(const LsuCommand& command, const LsuBuffer& buffer, uint32_t lane) const {
     const auto width = lsu_group_width(command);
     return command.kind == LsuKind::vector_load ? (lane - buffer.group * width) * 8 + buffer.beats
                                                 : lane - buffer.group * width;
 }
 
-// The group's next write is its command's last: the group's last write, and
-// with it every active lane written.
+// Whether the group's next write is its command's last.
 bool Machine::load_buffer_write_ends_command(const LsuCommand& command, const LsuBuffer& buffer) const {
     const bool group_done = buffer.beats + 1 == buffer.beats_total;
     const uint32_t lanes_done =
@@ -608,12 +505,9 @@ bool Machine::load_buffer_write_ends_command(const LsuCommand& command, const Ls
     return group_done && command.lanes_written + lanes_done == command.requests_total;
 }
 
-// The load buffer's RF write request, when it holds a complete group (in Q;
-// the store buffer never writes the RF): the group's next write, one a cycle
-// -- a v8 group's register rD + j with the group's active lanes enabled
-// (lane l's word j); a gather group's active lanes; an ldg.uni's one word to
-// every lane. The command's last write clears its depbar as it lands, and
-// rD..rD+7 count as in flight until then.
+// The load buffer's register-file write request, once it holds a complete group: one write a
+// cycle (a v8 group's register rD + j, a gather's rD, an ldg.uni's one word to every lane).
+// The command's last write carries its depbar and the registers that become visible with it.
 std::optional<RfWrite> Machine::load_buffer_rf_write() const {
     const auto& buffer = lsu_buffers_[load_buffer].cur();
     if (!buffer.owner.has_value() || buffer.valid_count != buffer.expected) return std::nullopt;
@@ -640,12 +534,9 @@ std::optional<RfWrite> Machine::load_buffer_rf_write() const {
     return write;
 }
 
-// The load / store unit takes its RF write grant, after the write port: a
-// store whose last sector request was accepted last cycle gives up its
-// command slot now; a granted write drains its lanes from the load buffer
-// (the sanitizer checks each was filled) and, when it is the command's last,
-// releases the load's slot now (the write pipeline owns its data from here);
-// a denied one is a wait (T). `request`: the write it presented now.
+// The unit's turn after the register file's write port has decided. Stores whose last request
+// was accepted give up their command slots. A granted load-buffer write that is its command's
+// last releases the load's slot. `request` is the write the load buffer presented this cycle.
 void Machine::take_load_buffer_grant(const std::optional<RfWrite>& request, Wires& w) {
     release_requested_stores(w);
     if (!request.has_value()) return;
@@ -663,24 +554,15 @@ void Machine::take_load_buffer_grant(const std::optional<RfWrite>& request, Wire
                 1, "RF drain");
         }
     }
-    // The bytes written: the group's enabled lanes (every lane for ldg.uni).
+    // The probe's bytes: the group's enabled lanes (every lane for an ldg.uni).
     probe(LsuEdge::rf_write_beat, command.id, request->reg, static_cast<uint32_t>(std::popcount(buffer.lanes)) * 4);
     if (load_buffer_write_ends_command(command, buffer)) release_lsu_command(w, command.id);
 }
 
-// RF -> the store buffer (v8 stores): the LSU's async RF reader, one
-// full-width read beat per cycle at most (the RF read decision grants it a
-// read port the issue register leaves free). Stores use the one store buffer
-// in command order, so the only candidate is the OLDEST store that still has
-// data to move (in Q), when it is a v8 store. Its lanes go in fixed groups of
-// lsu.store_group_lanes: for a group it reads rS .. rS+7 once, one beat a
-// cycle (the beats follow each other through the RF read stages), and keeps
-// the group's active lanes -- beat j's lane l lands in buffer word (l - first
-// lane of the group) x 8 + j. The group's first beat needs the buffer free:
-// empty in Q, or its previous data's last word pushed into the egress FIFO
-// now (d). A stg.v8 reads its data once it is planned (in Q).
-// `egress`: this cycle's egress decision, for that drain. Its request is the
-// beat's register.
+// The store-data beat the unit wants from the register file this cycle: one register of one
+// lane group of the oldest store with data left, when that is a planned stg.v8. Beat j of a
+// group reads rS + j. A group's first beat needs the store buffer free, which it also is when
+// `egress` (this cycle's egress decision) drains its last word.
 std::optional<Machine::LsuStoreRead> Machine::lsu_store_read(const EgressWrite& egress) const {
     for (const auto* command : lsu_commands_.cur().oldest_first()) {
         if (!store_has_data_left(*command)) continue;
@@ -690,7 +572,7 @@ std::optional<Machine::LsuStoreRead> Machine::lsu_store_read(const EgressWrite& 
         const uint32_t sector = command->sectors_pushed + (drained_now ? 1 : 0);
         if (sector == command->requests_total) return std::nullopt; // its last group has just left
         const uint32_t beat = drained_now ? 0 : command->group_beats_read;
-        if (beat == 8) return std::nullopt; // the group's eight beats are read; it is landing or draining
+        if (beat == 8) return std::nullopt; // its eight beats are read: it is landing or draining
         if (beat == 0 && !drained_now && !buffer_drained_now &&
             lsu_buffers_.at(store_buffer).cur().owner.has_value()) {
             return std::nullopt;
@@ -719,12 +601,9 @@ std::optional<Machine::RfReadRequest> Machine::lsu_store_rf_read(const EgressWri
     return RfReadRequest{read->warp, read->reg, std::nullopt};
 }
 
-// The store-data beat takes its RF read grant: denied, a wait (T); granted,
-// its words go into the RF's read stages toward the store buffer
-// (drive_lsu_read_pipe). A stg.v8 reads rS + j once per lane group, so the
-// register is read-owned no longer after its last group's read; rS + 7's in
-// the last group is the command's last source read and lowers its read
-// depbar.
+// The store-data beat takes its register-file read grant: its words enter the read stages
+// toward the store buffer (drive_lsu_read_pipe). A stg.v8 reads rS + j once per lane group, so
+// only the last group's read of rS + 7 lowers the read depbar.
 void Machine::take_lsu_store_read(Wires& w) {
     const auto read = lsu_store_read(w.egress);
     if (!read.has_value()) return;
@@ -744,18 +623,13 @@ void Machine::take_lsu_store_read(Wires& w) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Egress write port
+// Egress write port
 // ---------------------------------------------------------------------------
 
-// One shared write port of lsu.pluck_words_per_cycle words into the egress
-// FIFO, one client per cycle, granted per 32 B slot: a started slot is
-// finished by its client (never preempted); at each new grant the oldest TMA
-// store sector register (the ring's head), once complete, wins over the LSU.
-// The LSU's only candidate is its oldest store with data left (egress is in
-// command order). A slot holds one
-// sector: a TMA sector (8 words, its byte enables), one lane of a stg.v8
-// (8 words), or one scatter lane (1 word, 4 byte enables, a whole slot).
-// Sources are read through Q: written in an earlier cycle.
+// The egress FIFO's write port this cycle: up to lsu.pluck_words_per_cycle words into one slot.
+// A slot is one sector's write: a TMA store sector, one lane of a stg.v8, or one lane's word of
+// a scalar stg (a whole slot, four byte enables). A started slot is finished by its client. At
+// a new slot a complete TMA store register goes before the LSU's oldest store with data left.
 Machine::EgressWrite Machine::decide_egress_write() {
     EgressWrite write;
     const uint32_t sector_words = config_.gmem_sector_bytes / 4;
@@ -773,8 +647,7 @@ Machine::EgressWrite Machine::decide_egress_write() {
         if (lsu != nullptr) {
             const auto& buffer = lsu_buffers_.at(store_buffer).cur();
             if (!lsu->planned || buffer.owner != lsu->slot || buffer.valid_count != buffer.expected) {
-                // Not planned yet, or its data not all in: a v8 group's eight
-                // RF read beats, a scalar store's one data read.
+                // Not planned yet, or its data is not all in the store buffer.
                 lsu = nullptr;
             }
         }
@@ -834,7 +707,7 @@ Machine::EgressWrite Machine::decide_egress_write() {
             std::memcpy(&value, reg.data.data() + byte, 4);
             write.words.emplace_back(byte, value);
         }
-        write.tma_store_drained = reg.words_out + words == sector_words; // a source read may reserve it now (d)
+        write.tma_store_drained = reg.words_out + words == sector_words; // reusable this cycle
     } else {
         const auto* command = &lsu_commands_.cur().in_slot(open->owner);
         const auto& buffer = lsu_buffers_.at(store_buffer).cur();
@@ -851,8 +724,8 @@ Machine::EgressWrite Machine::decide_egress_write() {
                     "egress write port");
                 write.words.emplace_back(index * 4, buffer.words[at]);
                 if (index + 1 == sector_words) {
-                    // The lane's sector is complete; the group has left the
-                    // buffer when this was its last active lane (d).
+                    // The lane's sector is complete. The group has left the buffer when this
+                    // was its last active lane.
                     const auto next = command->sectors_pushed + 1;
                     if (next == command->requests_total ||
                         command->sectors.at(next).lane / width != buffer.group) {
@@ -865,8 +738,8 @@ Machine::EgressWrite Machine::decide_egress_write() {
                 sanitizer_.check_buffer_lanes_valid(cycle_, store_buffer, buffer.valid, sector.lane, 1,
                     "egress write port");
                 write.words.emplace_back(sector.word_offset, buffer.words[sector.lane]);
-                // Its last word leaves: the store buffer is free from the
-                // next cycle (the command still has its requests to send).
+                // Its last word leaves: the store buffer empties (the command still has its
+                // requests to send).
                 if (index + 1 == command->sectors.size()) write.lsu_store_drained = true;
             }
         }
@@ -890,10 +763,8 @@ std::string Machine::lsu_phase_detail(uint64_t command, bool store) const {
     return out.str();
 }
 
-// An LSU command leaves its slot, which is free for a new owner this same
-// cycle (d). A load ends here (its last register write is granted). A store
-// only hands over: all its sector requests are accepted, and it ends when its
-// record's last acknowledgement completes it (complete_stores).
+// An LSU command leaves its slot, which a new owner may take this same cycle. A load ends here.
+// A store goes on in its acknowledgement record and ends in complete_stores.
 void Machine::release_lsu_command(Wires& w, uint64_t id) {
     const auto* command = find_lsu_command(id);
     if (command == nullptr) throw SimError("internal release of an unknown LSU command");
@@ -904,8 +775,7 @@ void Machine::release_lsu_command(Wires& w, uint64_t id) {
     w.released_lsu_commands.push_back(id);
 }
 
-// Stores whose last sector request was accepted last cycle (in Q: every
-// request emitted) give up their command slots now. From Q only, before issue.
+// Stores whose last sector request was accepted last cycle give up their command slots.
 void Machine::release_requested_stores(Wires& w) {
     for (const auto* command : lsu_commands_.cur().oldest_first()) {
         if (is_store(command->kind) && command->planned && command->requests_emitted == command->requests_total) {
@@ -914,8 +784,8 @@ void Machine::release_requested_stores(Wires& w) {
     }
 }
 
-// Stores whose last acknowledgement came last cycle (in Q: a record with none
-// owed) complete now: the depbar counts down at the RF's RAM stage.
+// Stores whose last acknowledgement came last cycle (a record with none owed) complete: the
+// depbar is lowered and the command's trace ends.
 void Machine::complete_stores(Wires& w) {
     for (const auto& record : store_acks_.cur()) {
         if (!record.valid || record.acks_owed != 0) continue;
@@ -925,9 +795,8 @@ void Machine::complete_stores(Wires& w) {
     }
 }
 
-// The acknowledgement record a store planned now takes: the lowest one free
-// in Q. There is always one (store_acks_ is sized for every place a store
-// can be; Machine::Machine).
+// The acknowledgement record a store planned this cycle takes: the lowest free one. There is
+// always one: store_acks_ is sized for every place a store can be (Machine::Machine).
 uint32_t Machine::free_store_ack_record() const {
     const auto& records = store_acks_.cur();
     for (uint32_t index = 0; index < records.size(); ++index) {
@@ -937,9 +806,8 @@ uint32_t Machine::free_store_ack_record() const {
         std::to_string(records.size()) + ") at cycle " + std::to_string(cycle_));
 }
 
-// The acknowledgement records, each in one calculation: a store that
-// completed now leaves; this cycle's acknowledgements count down; a store
-// planned now takes the record its plan chose (free in Q).
+// The acknowledgement records' next values: a completed store's record is freed, this cycle's
+// acknowledgements count down, a store planned this cycle takes the record its plan chose.
 void Machine::drive_store_acks(const Wires& w) {
     const auto& records = store_acks_.cur();
     const LsuCommand* planned = nullptr;
@@ -953,7 +821,7 @@ void Machine::drive_store_acks(const Wires& w) {
         if (cur.valid && cur.acks_owed == 0) {
             next = StoreAckRecord{};
         } else if (index < w.controller.store_acks.size()) {
-            next.acks_owed -= w.controller.store_acks[index]; // (checked when each was delivered)
+            next.acks_owed -= w.controller.store_acks[index]; // checked in deliver_write_acks
         }
         if (planned != nullptr && w.lsu.plan->ack_record == index) {
             if (cur.valid) throw SimError("internal: a store took an acknowledgement record in use");
@@ -971,22 +839,18 @@ void Machine::drive_store_acks(const Wires& w) {
 // The front end: the queue and the command slots' reads and plans
 // ---------------------------------------------------------------------------
 
-// The queue this cycle, from Q (after the RF write port: a command slot its
-// grant releases now is free for the queue's head now (d)): the newest
-// entry's issue + 1 sample, the head's move into a command slot, and the plan
-// of the command whose address is at the RF output now.
+// The queue's cycle: the newest entry's sample a cycle after its issue, the head's move into a
+// command slot, and the plan of the command whose address is at the register file's output.
+// It runs after the register file's write port, whose grant may free a slot for the head.
 void Machine::step_lsu_queue(Wires& w) {
     sample_newest(MemoryQueue::lsu, w);
     advance_lsu_queue(w);
     plan_arriving_address(w);
 }
 
-// The queue's head leaves for a command slot when it may (head_may_leave:
-// its wait over -- an ldg.uni's base at the URF output -- and not dropped
-// now), a command slot is free as this cycle's releases leave them, and for
-// a scalar stg the store buffer is free (Q). It takes the lowest free slot
-// (drive_lsu_commands puts it there). An ldg.uni is planned as it leaves:
-// its one address needs no register read.
+// The queue's head leaves for the lowest free command slot (one released this cycle counts)
+// when head_may_leave says so and, for a scalar stg, the store buffer is free. An ldg.uni is
+// planned as it leaves: its address needs no vector register read.
 void Machine::advance_lsu_queue(Wires& w) {
     if (!head_may_leave(MemoryQueue::lsu)) return;
     auto& counters = trace_->lsu_counters();
@@ -1021,9 +885,9 @@ void Machine::advance_lsu_queue(Wires& w) {
     w.lsu.entering = std::move(command);
 }
 
-// The command slots' reads at the RF output now (the read stages' last
-// stage, Q): an address is planned now (its command is planned from the next
-// cycle); a scalar store's data goes into the store buffer.
+// The command slots' read that is at the register file's output this cycle: an address is
+// planned (its command counts as planned from the next cycle), a scalar store's data goes to
+// the store buffer.
 void Machine::plan_arriving_address(Wires& w) {
     const auto& arriving = lsu_collect_pipe_.last();
     if (!arriving.has_value()) return;
@@ -1057,9 +921,8 @@ void Machine::plan_arriving_address(Wires& w) {
     if (arriving->data.has_value()) w.lsu.store_data = std::make_pair(arriving->slot, *arriving->data);
 }
 
-// The command slots' reader, from Q: the oldest command with a register still
-// unread (next_collect_register; a scalar store's address and data are a
-// pair).
+// The command the command slots read for: the oldest with a vector register still unread
+// (next_collect_register, src/machine/dispatch.cpp).
 const Machine::LsuCommand* Machine::lsu_collect_command() const {
     for (const auto* command : lsu_commands_.cur().oldest_first()) {
         if (next_collect_register(command->instruction, command->kind == LsuKind::scalar_store, command->address_read,
@@ -1070,9 +933,8 @@ const Machine::LsuCommand* Machine::lsu_collect_command() const {
     return nullptr;
 }
 
-// The command slots' RF read request: that command's next register -- its
-// address, or a scalar store's data -- and a scalar store's data wanted with
-// its address in one cycle.
+// The command slots' register-file read request: that command's next register, and as a pair
+// a scalar store's data beside its address.
 std::optional<Machine::RfReadRequest> Machine::lsu_collect_rf_read() const {
     const auto* command = lsu_collect_command();
     if (command == nullptr) return std::nullopt;
@@ -1083,13 +945,10 @@ std::optional<Machine::RfReadRequest> Machine::lsu_collect_rf_read() const {
     return RfReadRequest{command->warp, *next(false), next(true)};
 }
 
-// The command slots take their RF read grant: each granted register is
-// read-owned no longer (the sanitizer) and its words go into the slots' read
-// stages as the collect rule says (collect_read: the address, the data, or
-// both for one register; a scalar store's data is the store buffer's,
-// probed). The read of the command's last vector register -- a scalar
-// store's data, any other's address (a stg.v8's falls at its last data beat
-// instead) -- lowers its read depbar.
+// The command slots take their register-file read grant: the granted words enter the slots'
+// read stages as address, data or both (collect_read). The grant of the command's last vector
+// register lowers its read depbar: a scalar store's data, any other form's address. Not a
+// stg.v8's, which falls at its last data beat (take_lsu_store_read).
 void Machine::take_lsu_collect_read(Wires& w) {
     const auto& grant = w.rf_read.granted[RfReader::lsu_collect];
     if (!grant.words.has_value()) return;
@@ -1114,18 +973,16 @@ void Machine::take_lsu_collect_read(Wires& w) {
     if (last) lower_read_depbar(w, command.warp, command.instruction);
 }
 
-// The command slots' reads in flight: the one sampled now enters the RF's
-// read stages; the one at the RF output leaves at this edge (it was planned
-// or filled the store buffer now).
+// The command slots' reads in flight through the register file's read stages: the one granted
+// this cycle enters.
 void Machine::drive_lsu_collect_pipe(const Wires& w) {
     if (w.lsu.read.has_value()) lsu_collect_pipe_.push(*w.lsu.read, "drive_lsu_collect_pipe");
 }
 
-// The LSU command slots (admission order): every stage's progress, the
-// releases, and the queue's head entering, in one calculation. A command
-// released now frees its slot for the head now (d).
+// The command slots' next value: every stage's progress this cycle, the releases and the
+// queue's head entering. A slot released this cycle may be the one the head takes.
 void Machine::drive_lsu_commands(const Wires& w) {
-    // A load group whose last RF write is granted now: its lanes are done.
+    // A load group whose last register-file write is granted this cycle: its lanes are done.
     std::optional<std::pair<uint64_t, uint32_t>> drained; // (command, lanes)
     if (load_buffer_released(w)) {
         const auto& buffer = lsu_buffers_[load_buffer].cur();
@@ -1155,7 +1012,6 @@ void Machine::drive_lsu_commands(const Wires& w) {
         if (w.egress.lsu_group_drained) store.group_beats_read = 0;
     }
     if (w.channel.granted == GmemClient::lsu) ++command(w.channel.lsu_command).requests_emitted;
-    // A command planned now: its requests; a command slot's read granted now.
     if (w.lsu.plan.has_value()) {
         auto& planned = command(w.lsu.plan->command);
         planned.sectors = w.lsu.plan->sectors;
@@ -1186,23 +1042,9 @@ void Machine::drive_lsu_commands(const Wires& w) {
     lsu_commands_.set_next(std::move(next), "drive_lsu_commands");
 }
 
-// The LSU's two buffers, each in one calculation. A buffer has an owner only
-// while data is in it (machine.hpp, LsuBuffer).
-//   load buffer   1. one of its group's RF writes is granted now: the beat
-//                    counter moves; the group's LAST write empties it, no
-//                    owner;
-//                 2. the first word plucked for a group claims it;
-//                 3. this cycle's plucked words.
-//   store buffer  1. its data's last word is pushed into the egress FIFO now
-//                    (a v8 store's lane group, a scalar store's vector):
-//                    empty, no owner;
-//                 2. a scalar store's data at the RF output now (its
-//                    command slot's read);
-//                 3. a v8 store's RF read beat at the RF output now: the
-//                    group's lanes of that register.
-// The emptying comes first, so a buffer reused in the cycle it empties (d)
-// keeps everything the new data put in. A fill is the next value; it is read
-// from the next cycle on.
+// The load buffer's and the store buffer's next values. A buffer has an owner only while data
+// is in it. In each the emptying comes first, so a buffer refilled in the cycle it empties
+// keeps what the new data put in.
 void Machine::drive_lsu_buffers(const Wires& w) {
     const auto clear = [&](LsuBuffer& reg) {
         std::fill(reg.valid.begin(), reg.valid.end(), 0);
@@ -1268,8 +1110,8 @@ void Machine::drive_lsu_buffers(const Wires& w) {
             reg.expected = config_.lanes;
         }
         if (const auto& arriving = lsu_read_pipe_.last(); arriving.has_value()) {
-            // The store-data beat at the RF output now (sampled Lr ago): the
-            // group's active lanes of register rS + beat.
+            // The store-data beat at the register file's output this cycle: the group's active
+            // lanes of register rS + beat.
             const auto& beat = *arriving;
             auto& reg = edit();
             const auto lanes = static_cast<uint32_t>(std::popcount(beat.lanes));
@@ -1292,8 +1134,8 @@ void Machine::drive_lsu_buffers(const Wires& w) {
     }
 }
 
-// The ingress FIFO: the read port's words leave the head; the bus's beats
-// enter at the tail, word by word, readable lsu.ingress_latency_cycles on.
+// The ingress FIFO: the read port's words leave the head, the bus's beats (bytes) enter at the
+// tail as 4-byte words, readable lsu.ingress_latency_cycles later.
 void Machine::drive_ingress(const Wires& w) {
     if (w.ingress.words != 0) ingress_.pop(w.ingress.words, "drive_ingress");
     if (w.controller.ingress_beats.empty()) return;
@@ -1310,10 +1152,9 @@ void Machine::drive_ingress(const Wires& w) {
     }
 }
 
-// The egress FIFO: the request FIFO's head leaves when the channel accepts
-// its write request, the data FIFO's head when its last beat has left; the
-// write port's words go into the open slot (a new grant opens it), and its
-// last word pushes it, complete, into both FIFOs (the write pointer moves on).
+// The egress FIFO is two FIFOs of slots and one open slot. The request FIFO's head leaves when
+// the channel accepts its write request, the data FIFO's head when its last beat has left the
+// bus. The write port's words go into the open slot, whose last word pushes it into both.
 void Machine::drive_egress(const Wires& w) {
     if (w.channel.egress_requested) egress_requests_.pop(1, "drive_egress");
     if (w.controller.egress_slots_freed != 0) egress_data_.pop(w.controller.egress_slots_freed, "drive_egress");
@@ -1333,19 +1174,10 @@ void Machine::drive_egress(const Wires& w) {
     if (egress_open_.cur().has_value()) egress_open_.set_next(std::nullopt, "drive_egress");
 }
 
-// The read records, per stream: a read accepted now enters its stream's FIFO
-// (it cannot return now); the heads whose sector's last byte was consumed now
-// leave, and the count of the bytes consumed of the head moves on.
-// The LSU stream's size: requests run ahead of the load buffer, so each
-// command slot may have all its sectors in flight (one per lane). One more
-// entry is the tail of a retired gather or ldg.uni: such a load writes the
-// RF, and frees its command slot, once its last word is in, while the rest of
-// that word's sector is still coming off the bus and being read out of the
-// ingress FIFO and dropped; its entry lives until the sector's last byte.
-// Only one such tail can exist: the stream is ordered and the FIFO is read in
-// order, so the next load to retire has its last word behind that tail and
-// retires after it is gone. Hardware: lsu.active_commands x lanes + 1
-// entries (the FIFO's capacity; a push past it is an internal error).
+// The read records, one FIFO per stream: a read accepted this cycle enters, a head whose
+// sector's last byte was consumed leaves, and the count of bytes consumed of the head moves.
+// A gather's or an ldg.uni's last record outlives its command: the load retires at its word,
+// the record at its sector's last byte.
 void Machine::drive_read_records(const Wires& w) {
     if (w.channel.new_tma_read.has_value()) tma_reads_.push(*w.channel.new_tma_read, "drive_read_records");
     if (w.channel.new_lsu_read.has_value()) lsu_reads_.push(*w.channel.new_lsu_read, "drive_read_records");
@@ -1357,19 +1189,16 @@ void Machine::drive_read_records(const Wires& w) {
     if (lsu.changed) lsu_read_received_.set_next(lsu.received, "drive_read_records");
 }
 
-// Free-ID tags (scatter writes only): returned when a scatter's write is
-// acknowledged; then taken by a scatter's request now (a tag free in Q, so
-// today never one returned now).
+// The tags of the scalar stores' writes: a scalar store's request takes one and that write's
+// acknowledgement returns it. A tag returned this cycle is not taken this cycle.
 void Machine::drive_free_id_tags(const Wires& w) {
     if (!w.channel.lsu_tag.has_value() && w.controller.freed_tags.empty()) return;
-    // (A tag is taken only when free in Q, so no tag is both freed and taken now.)
     for (const auto tag : w.controller.freed_tags) free_id_tags_.set_next(tag, 0, "drive_free_id_tags");
     if (w.channel.lsu_tag.has_value()) free_id_tags_.set_next(*w.channel.lsu_tag, 1, "drive_free_id_tags");
 }
 
-// The LSU's store-data reads in flight: the one sampled now enters the RF's
-// read stages; the one at the RF output leaves at this edge (it fills the
-// store buffer, drive_lsu_buffers).
+// The store-data beats in flight through the register file's read stages: the one granted
+// this cycle enters. The one at the output fills the store buffer (drive_lsu_buffers).
 void Machine::drive_lsu_read_pipe(const Wires& w) {
     if (w.lsu_rf_read.command.has_value()) lsu_read_pipe_.push(w.lsu_rf_read, "drive_lsu_read_pipe");
 }

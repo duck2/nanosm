@@ -1,5 +1,8 @@
 #pragma once
 
+// What a run records about itself: the summary counters (always on) and, when asked for, the
+// timeline events of a Perfetto trace.
+
 #include "isa.hpp"
 
 #include <array>
@@ -14,8 +17,8 @@
 namespace nanosm {
 
 enum class WarpState : uint8_t {
-    // Has an instruction and no wait of its own, but another warp issued
-    // first this cycle, so its depbars and resources were not checked.
+    // Has an instruction and is neither asleep nor stalled, but another warp issued first this
+    // cycle, so its depbars and resources were not checked.
     not_examined,
     issued,
     stall_count,
@@ -24,9 +27,8 @@ enum class WarpState : uint8_t {
     structural,
     shmem_queue,  // a shared-memory instruction whose queue is full
     shmem_order,  // a shmem access ordered behind the warp's own unserviced access
-    // The warp has no instruction to offer issue: its instruction FIFO is
-    // empty, or its branch has not resolved.
-    // Instruction supply, not a dependency or resource wait.
+    // The warp has no instruction to offer issue: its instruction FIFO is empty, or its branch
+    // has not resolved. Instruction supply, not a dependency or resource wait.
     no_instruction,
     halted,
     count,
@@ -70,9 +72,9 @@ struct TimelineEvent {
     uint64_t duration_cycles = 0;
     int64_t value = 0;
     uint64_t id = 0;
-    // Lifetimes that may partially overlap others on their track (gmem commands from
-    // different warps in flight together). The exporter must not render these as
-    // complete 'X' slices: overlapping completes on one track are ambiguous to nest.
+    // A lifetime that may partially overlap others on its track (gmem commands from different
+    // warps in flight together). The exporter must not render it as a complete 'X' slice:
+    // overlapping completes on one track are ambiguous to nest.
     bool async = false;
 };
 
@@ -83,25 +85,22 @@ struct TraceSummary {
     uint64_t scheduler_idle_cycles = 0;
     uint64_t scheduler_draining_cycles = 0;
     std::array<uint64_t, static_cast<std::size_t>(WarpState::count)> warp_cycles{};
-    // SIMT lds / lds.uni / sts accesses and TMA shmem transactions (data and
-    // descriptor), and their bank rounds; probes and RMW steps are counted by
-    // the mbar line.
+    // SIMT lds / lds.uni / sts accesses and TMA shmem transactions (data and descriptor), and
+    // their bank rounds. Probes and RMW steps are counted by the mbar line.
     uint64_t shmem_requests = 0;
     uint64_t shmem_rounds = 0;
-    // Warp-cycles a read-side (write-side) instruction was refused because
-    // its queue was full, and warp-cycles a shmem access was ordered behind
-    // the warp's own unserviced access.
+    // Warp-cycles a read-side (write-side) instruction was refused because its queue was full,
+    // and warp-cycles a shmem access was ordered behind the warp's own unserviced access.
     uint64_t shmem_read_queue_full = 0;
     uint64_t shmem_write_queue_full = 0;
     uint64_t shmem_order_waits = 0;
-    // Per side: cycles the queue's head could leave but the collect stage was
-    // busy, and cycles the collect stage asked for an RF bank and was denied.
+    // Per side: cycles the queue's head could leave but the collect stage was busy, and cycles
+    // the collect stage asked for an RF bank and was denied.
     uint64_t shmem_read_head_waits = 0;
     uint64_t shmem_write_head_waits = 0;
     uint64_t shmem_read_bank_waits = 0;
     uint64_t shmem_write_bank_waits = 0;
-    // Cycles a store waited to start (the write side's serve holds it, not
-    // started) while an RMW's store pause held A-write.
+    // Cycles a store waited to start while an RMW's store pause held A-write.
     uint64_t shmem_store_paused = 0;
     // Rounds granted, per service and client.
     uint64_t shmem_a_read_simt = 0;
@@ -111,26 +110,21 @@ struct TraceSummary {
     uint64_t shmem_a_write_simt = 0;
     uint64_t shmem_a_write_rmw = 0;
     uint64_t shmem_b_write_tma = 0;
-    // The RF write decision: vector beats written by async writers (the
-    // write-back entries, the old-word register, the load buffer, the acc.ld
-    // pipeline); writer-cycles a writer's request was not granted;
-    // warp-cycles a SIMT instruction was refused because its result bank
-    // was inhibited (async service owed); and the read side's: warp-cycles
-    // refused because a bank its reads use was inhibited (an async reader
-    // denied the cycle before).
+    // The register file: vector beats written by the asynchronous writers, writer-cycles such a
+    // writer's request was not granted, and warp-cycles a SIMT instruction was refused because
+    // its result bank was inhibited, or because a bank its reads use was.
     uint64_t rf_async_writes = 0;
     uint64_t rf_async_waits = 0;
     uint64_t rf_simt_inhibited = 0;
     uint64_t rf_simt_read_inhibited = 0;
-    // Uniform-register writes presented at the URF write port; warp-cycles a
-    // uniform reader was refused because a tma's later operand rounds held
-    // the URF read ports (src/timing.hpp tma_operand_rounds).
+    // Uniform-register writes presented at the URF write port, and warp-cycles a uniform reader
+    // was refused because another instruction's later operand rounds held the URF read ports.
     uint64_t urf_writes = 0;
     uint64_t urf_read_ports_held = 0;
     uint64_t mbar_rmw_requests = 0;
     uint64_t mbar_phase_changes = 0;
-    // Cycles an engine's held mbar event (TMA complete_tx / MMA commit arrive)
-    // waited while the RMW engine served the OTHER engine's event.
+    // Cycles an engine's held mbar event (TMA complete_tx / MMA commit arrive) waited while the
+    // RMW engine served the other engine's event.
     uint64_t mbar_engine_waits_on_other = 0;
     uint64_t mbar_initial_probes = 0;
     uint64_t mbar_immediate_successes = 0;
@@ -154,19 +148,18 @@ struct TraceSummary {
     uint64_t lsu_useful_bytes = 0;      // bytes the instructions named
     uint64_t lsu_queue_full_cycles = 0; // warp-cycles: an LSU op refused at issue, its queue full
     uint64_t lsu_no_slot_cycles = 0;    // cycles the queue's head waited for a command slot
-    uint64_t lsu_store_buffer_wait_cycles = 0; // cycles the queue's head (a scalar stg) waited for the store buffer
+    uint64_t lsu_store_buffer_wait_cycles = 0; // cycles the head (a scalar stg) waited for it
     uint64_t lsu_request_wait_cycles = 0; // LSU request ready, controller queue full
     uint64_t lsu_ingress_full_cycles = 0; // cycles a read beat was held: ingress FIFO full
     uint64_t lsu_rf_write_wait_cycles = 0;
     uint64_t lsu_rf_read_wait_cycles = 0;
     uint64_t lsu_egress_wait_cycles = 0;
     uint64_t gmem_bus_turns = 0;        // changes of direction on the data bus
-    uint64_t gmem_turnaround_ticks = 0; // DRAM ticks a ready entry waited for gmem.turnaround_dram_ticks
-    // The launch copy (0 bytes: none): where the block came from and went,
-    // and when each launch flag cleared (depbar, block bytes, cycle).
-    // Bytes a TEST placed in shared memory before the first cycle, untimed
-    // (Launch::test_shmem). 0 for a launch that used no such access.
+    uint64_t gmem_turnaround_ticks = 0; // DRAM ticks a ready entry waited for the turnaround
+    // Bytes a test placed in shared memory before the first cycle, untimed (Launch::test_shmem).
     uint64_t test_preload_bytes = 0;
+    // The launch copy (0 bytes: none): where the block came from and went, and when each launch
+    // flag cleared (depbar, block bytes, cycle).
     uint64_t launch_block_bytes = 0;
     uint64_t launch_global_address = 0;
     uint32_t launch_shared_address = 0;
@@ -181,9 +174,9 @@ struct TraceSummary {
     uint64_t tma_logical_bytes = 0;
     uint64_t tma_useful_bytes = 0;
     uint64_t tma_sector_bytes = 0;
-    // Data placement (port-B write) and readback (A-read): one request per TMA
-    // load-write (incl. synthetic OOB zero fills) or store-read, and the bank
-    // rounds those requests consume. Descriptor reads are excluded.
+    // Data placement (port-B write) and readback (A-read): one request per TMA load write (zero
+    // fills of out-of-range elements included) or store read, and the bank rounds those requests
+    // take. Descriptor reads are not counted.
     uint64_t tma_port_requests = 0;
     uint64_t tma_port_rounds = 0;
     uint64_t tma_max_command_depth = 0;
@@ -200,17 +193,10 @@ struct TraceSummary {
     uint64_t sfu_ops = 0;
     uint64_t sfu_busy_cycles = 0;
     uint64_t sfu_unit_stalls = 0;
-    // The front end: instruction-memory reads (one packet each, one per cycle
-    // at most), and fetched words that never issued -- dropped as they came
-    // out of the memory, or cleared from a FIFO, by a taken branch or a halt,
-    // or the first half of a packet fetched for a second-half branch target,
-    // skipped as it landed. Once the run is done (every warp halted, no read
-    // in flight): 2 x fetches = instructions + fetches_discarded.
-    // The warp-cycles with no instruction to offer are
-    // warp_cycles[no_instruction] (the warp's state: its own waits come
-    // first). instruction_fifo_empty counts every running warp's cycles with
-    // an empty FIFO whatever else it waits on: a supply observation, not a
-    // count of lost issues.
+    // The front end. fetches: instruction-memory reads, one packet each. fetches_discarded:
+    // fetched words that never issued. instruction_fifo_empty: every running warp's cycles with
+    // an empty FIFO, whatever else it waits on (warp_cycles[no_instruction] counts a warp only
+    // when no wait of its own comes first), so it is not a count of lost issues.
     uint64_t fetches = 0;
     uint64_t fetches_discarded = 0;
     uint64_t instruction_fifo_empty = 0;
@@ -225,23 +211,23 @@ public:
         uint64_t dram_clock_hz,
         TraceOptions options = {});
 
-    // The profile's MMA shape list, so an issued mma.async is named by its
-    // shape (src/isa.hpp opcode_name).
+    // The profile's MMA shape list, so an issued mma.async is named by its shape (src/isa.hpp
+    // opcode_name).
     void set_mma_shapes(std::vector<MmaShape> shapes) { mma_shapes_ = std::move(shapes); }
     void issue(uint64_t cycle, uint32_t warp, uint32_t pc, const Instruction& instruction);
-    // A fetch granted (debug traces: an instant on the warp's track; its id
-    // is the pc read), and fetched words discarded without issuing.
+    // A fetch granted (debug traces: an instant on the warp's track, whose id is the pc read),
+    // and fetched words discarded without issuing.
     void fetch(uint64_t cycle, uint32_t warp, uint32_t pc);
     void fetches_discarded(uint64_t words) { summary_.fetches_discarded += words; }
     // This cycle's running warps with an empty instruction FIFO.
     void instruction_fifo_empty(uint64_t warps) { summary_.instruction_fifo_empty += warps; }
     void rf_read(uint64_t cycle, uint32_t warp, uint8_t reg, uint32_t bank);
-    // Debug only: a write presented at the RF write port (src/timing.hpp: it is
-    // at the RAM Wd cycles later and visible from the cycle after that).
+    // Debug only: a write presented at the RF write port. `cycle` is the presentation, not the
+    // cycle the write lands or is visible (src/timing.hpp).
     void rf_write(uint64_t cycle, uint32_t warp, uint8_t reg, uint32_t bank);
-    // A uniform-register write presented at the URF write port (src/timing.hpp:
-    // visible Wu + 1 later): an instant on the warp's track with the register
-    // and its value, in every timeline trace (one per uniform writer).
+    // A uniform-register write presented at the URF write port (not yet visible:
+    // src/timing.hpp). An instant on the warp's track with the register and its value, in every
+    // timeline trace.
     void urf_write(uint64_t cycle, uint32_t warp, uint8_t reg, uint32_t value);
     void sfu_accept(uint32_t occupancy_cycles);
     void sfu_unit_stall();
@@ -249,19 +235,18 @@ public:
     void warp_state(uint64_t cycle, uint32_t warp, WarpState state, std::string detail = {});
 
     void depbar(uint64_t cycle, uint32_t warp, uint8_t bar, uint32_t value);
-    // A SIMT access's or TMA transaction's slice on its service's track, from
-    // its first grant to its last; one shmem request.
+    // A SIMT access's or TMA transaction's slice on its service's track, from its first grant to
+    // its last. One shmem request.
     void shmem_begin(ShmemService service, uint64_t cycle, std::string operation, std::string detail,
         TraceCategory category, uint64_t id = 0);
     void shmem_end(ShmemService service, uint64_t end_cycle);
-    // One bank round granted (an instant on the service's track in debug
-    // traces; its value is the requester's slot index).
+    // One bank round granted (an instant on the service's track in debug traces, whose value is
+    // the requester's slot index).
     void shmem_grant(uint64_t cycle, ShmemService service, ShmemClient client, uint32_t slot = 0);
     void mbar_rmw_begin(uint64_t cycle, uint32_t byte_address, std::string operation);
     void mbar_rmw_end(uint64_t end_cycle, bool phase_changed);
-    // A uniform atomic's "atomic RMW" slice on the RMW engine's track, from
-    // its start to its write grant + 1 (not an mbar RMW: not counted in the
-    // mbar line; its read and write are a_read_rmw / a_write_rmw grants).
+    // A uniform atomic's "atomic RMW" slice on the RMW engine's track. Not an mbar RMW: it is
+    // not counted in the mbar line, and its read and write are a_read_rmw / a_write_rmw grants.
     void atomic_rmw_begin(uint64_t cycle, std::string detail);
     void atomic_rmw_end(uint64_t end_cycle);
     void mbar_engine_wait_on_other() { ++summary_.mbar_engine_waits_on_other; }
@@ -281,8 +266,8 @@ public:
     void rf_simt_inhibited() { ++summary_.rf_simt_inhibited; }
     void rf_simt_read_inhibited() { ++summary_.rf_simt_read_inhibited; }
     void urf_read_ports_held() { ++summary_.urf_read_ports_held; }
-    // One event per LSU command (gmem commands track): admit .. completion,
-    // its phases and stall reasons in the detail. No per-word events.
+    // One event per LSU command (gmem commands track), from admit to completion, its phases and
+    // stall reasons in the detail. No per-word events.
     void lsu_command_begin(uint64_t cycle, uint64_t command, uint32_t warp, std::string name);
     void lsu_command_end(uint64_t end_cycle, uint64_t command, const std::string& phases);
     [[nodiscard]] TraceSummary& lsu_counters() { return summary_; }
@@ -299,9 +284,9 @@ public:
         std::size_t command_depth);
     void tma_command_end(
         uint64_t end_cycle, uint64_t command, uint64_t logical_bytes, uint64_t useful_bytes);
-    // The launch copy: the TMA command the launch record starts (it counts in
-    // the tma and gmem numbers like any load), and each launch flag's
-    // decrement (the cycle from which a waiting instruction can issue).
+    // The launch copy: the TMA command the launch record starts (it counts in the tma and gmem
+    // numbers like any load), and each launch flag's decrement (the cycle from which a waiting
+    // instruction can issue).
     void launch_copy_begin(
         uint64_t cycle, uint64_t command, uint64_t global_address, uint32_t shared_address, uint32_t bytes);
     void launch_flag(uint64_t cycle, uint8_t bar, uint32_t bytes);
@@ -311,12 +296,12 @@ public:
     void tma_depths(
         uint64_t cycle, std::size_t command_depth, std::size_t credit_depth,
         std::size_t return_depth);
-    // One beat of the acc.ld engine (a tmem read) or the acc.st engine (a tmem
-    // write), on that engine's track; `address` is lane 0's logical tmem word.
+    // One beat of the acc.ld engine (a tmem read) or the acc.st engine (a tmem write), on that
+    // engine's track. `address` is lane 0's logical tmem word.
     void tmem_beat(uint64_t cycle, uint32_t warp, bool load, uint32_t address);
     void mma_command(uint64_t cycle, uint64_t command, uint32_t warp, bool init);
     void mma_input(uint64_t cycle, uint64_t command, uint32_t rounds, uint32_t step, bool reads_a);
-    // A result block's tmem write; `address` is its first logical tmem word.
+    // A result block's tmem write. `address` is its first logical tmem word.
     void mma_result(uint64_t cycle, uint64_t command, uint32_t address);
     void mma_recurrence_stall();
 

@@ -115,7 +115,7 @@ void check_edge_widths(const nanosm::Machine& machine, const nanosm::DeviceProfi
         case LsuEdge::tma_store_round: {
             const auto other = edge == LsuEdge::tma_place_round ? LsuEdge::tma_store_round : LsuEdge::tma_place_round;
             require(entry.events <= 1 && load.count({cycle, other}) == 0,
-                at + "more than one TMA port-A round");
+                at + "more than one TMA shmem round");
             break;
         }
         default:
@@ -196,7 +196,7 @@ Timelines lsu_timelines(uint32_t ingress_latency, uint32_t egress_latency) {
         std::vector<uint64_t> requests;
         for (const auto& [request, cycle] : last_word) requests.push_back(request);
         const auto writes = of(*machine, LsuEdge::rf_write_beat);
-        require(writes.size() == 8 && requests.size() == 16, "vector load: expected 8 RF beats from 16 sectors");
+        require(writes.size() == 8 && requests.size() == 16, "vector load: not one RF beat per register from one sector per lane");
         uint64_t group_done = 0; // the group's last word
         for (const auto request : requests) group_done = std::max(group_done, last_word[request]);
         for (uint32_t j = 0; j < 8; ++j) {
@@ -217,7 +217,7 @@ Timelines lsu_timelines(uint32_t ingress_latency, uint32_t egress_latency) {
             }
         }
         const auto rounds = of(*machine, LsuEdge::tma_place_round);
-        require(rounds.size() == 1 && t.tma_bus_to_register.size() == 4, "TMA load: expected 4 beats, 1 round");
+        require(rounds.size() == 1 && t.tma_bus_to_register.size() == 4, "TMA load: not one sector's beats and one placement round");
         t.tma_register_to_shmem = static_cast<int64_t>(rounds[0].cycle) - static_cast<int64_t>(last);
         t.tma_place = rounds[0].cycle;
         for (uint32_t i = 0; i < 8; ++i)
@@ -376,7 +376,7 @@ TEST(Lsu, lsu_v8_per_lane_mapping) {
             const bool active = !masked || lane % 2 == 1;
             if (active) {
                 require(machine.read_reg(0, lane, 11) == 123 - 8 * lane,
-                    "ldg.v8 r11 lane " + std::to_string(lane) + " is not word 3 of the sector at 32 x (15 - lane)" + what);
+                    "ldg.v8 r11 lane " + std::to_string(lane) + " is not word 3 of sector 15 - lane" + what);
             }
             for (uint32_t j = 0; j < 8; ++j) {
                 require(machine.read_reg(0, lane, 8 + j) == (active ? 8 * (15 - lane) + j : 0u),
@@ -697,7 +697,7 @@ TEST(Lsu, lsu_scatter_byte_enables) {
         if (!written[byte]) require(machine.gmem()[byte] == 0xA5, "a masked write damaged byte " + std::to_string(byte));
     const auto& summary = machine.trace().summary();
     require(summary.lsu_scalar_stores == 2 && summary.lsu_sectors == 32,
-        "each scatter is not sixteen masked sector writes");
+        "each scatter is not one masked sector write per lane");
 }
 
 // The backpressure chain from a blocked register-file write port back to the LSU queue's head:
@@ -984,37 +984,37 @@ TEST(Lsu, lsu_edge_widths) {
 TEST(Lsu, lsu_no_fall_through_timelines) {
     const auto t = lsu_timelines(1, 1);
     require(all_equal(t.vector_bus_to_assembly, 1),
-        "vector: bus beat -> load buffer is not exactly the ingress FIFO latency (1)");
+        "vector: bus beat -> load buffer is not exactly the ingress FIFO latency");
     require(all_equal(t.vector_assembly_to_rf, 1),
         "vector: the group's RF writes are not one a cycle from the cycle after its last word lands");
-    require(all_equal(t.tma_bus_to_register, 1), "TMA: bus beat -> TMA sector register is not 1 cycle");
+    require(all_equal(t.tma_bus_to_register, 1), "TMA: bus beat -> TMA sector register is not the ingress FIFO latency");
     require(t.tma_register_to_shmem == 1, "TMA: sector register -> shmem round is not the next cycle");
-    require(t.uni_bus_to_assembly == 1 && t.uni_assembly_to_rf == 1, "ldg.uni: bus -> assembly -> RF is not 1 + 1");
+    require(t.uni_bus_to_assembly == 1 && t.uni_assembly_to_rf == 1, "ldg.uni: bus -> load buffer -> RF is not the ingress latency, then a cycle");
     require(all_equal(t.gather_bus_to_read, 1) && t.gather_assembly_to_rf == 1,
-        "gather: bus -> FIFO read -> RF is not 1 + 1");
+        "gather: bus -> FIFO read -> RF is not the ingress latency, then a cycle");
     require(all_equal(t.store_rf_to_egress, canonical_profile().rf_read_latency_cycles + 1),
         "stg.v8: a group's eighth RF read beat -> its first egress word is not Lr + 1 cycles");
     require(all_equal(t.store_drain_to_next_rf, 0),
         "stg.v8: the next group's first read beat is not in the cycle the store buffer drained");
-    require(all_equal(t.store_slot_to_request, 1), "stg.v8: complete slot -> write request is not the egress latency (1)");
+    require(all_equal(t.store_slot_to_request, 1), "stg.v8: complete slot -> write request is not the egress latency");
     require(all_equal(t.store_request_to_bus, 0), "stg.v8: an accepted write did not start on the idle bus");
     require(all_equal(t.store_ack_after_last_beat, 4), "stg.v8: the ack is not latency_dram_ticks after the last beat");
 
     const auto three = lsu_timelines(3, 3);
     require(all_equal(three.vector_bus_to_assembly, 3) && all_equal(three.tma_bus_to_register, 3) &&
             three.uni_bus_to_assembly == 3 && all_equal(three.gather_bus_to_read, 3),
-        "ingress latency 3: bus -> plucked is not 3 cycles");
-    require(all_equal(three.store_slot_to_request, 3), "egress latency 3: slot -> write request is not 3 cycles");
+        "ingress latency 3: bus -> plucked is not that many cycles");
+    require(all_equal(three.store_slot_to_request, 3), "egress latency 3: slot -> write request is not that many cycles");
     for (std::size_t j = 0; j < 8; ++j) {
         require_eq(three.vector_rf_writes[j], t.vector_rf_writes[j] + 2,
-            "vector RF write " + std::to_string(j) + " (shifted by exactly 2)");
+            "vector RF write " + std::to_string(j) + " (shifted by the added latency)");
     }
     require(three.tma_place == t.tma_place + 2 && three.uni_rf_write == t.uni_rf_write + 2 &&
             three.gather_rf_write == t.gather_rf_write + 2 && three.store_first_beat == t.store_first_beat + 2,
-        "a FIFO-crossing timeline did not shift by exactly 2");
+        "a FIFO-crossing timeline did not shift by the added latency");
     for (std::size_t k = 0; k < t.total_cycles.size(); ++k) {
         require_eq(three.total_cycles[k], t.total_cycles[k] + 2,
-            "scenario " + std::to_string(k) + "'s total cycles (exactly +2)");
+            "scenario " + std::to_string(k) + "'s total cycles (shifted by the added latency)");
     }
 }
 
@@ -1084,7 +1084,7 @@ TEST(Lsu, lsu_one_write_contract) {
         for (uint32_t i = 0; i < 128; ++i) // lane i / 8's sector, word i % 8
             require(machine.read_gmem_u32(1024 + 4 * i) == i / 8 + 16 * (i % 8), "stg.v8 data");
     }
-    require(tma_lags.size() == 16 && lsu_lags.size() == 16, "expected sixteen writes per client");
+    require(tma_lags.size() == 16 && lsu_lags.size() == 16, "not one write per sector from each client");
     require(all_equal(tma_lags, config.gmem_latency_dram_ticks) && tma_lags == lsu_lags,
         "TMA store and stg.v8 acks are not both gmem.latency_dram_ticks after the last beat");
 }
@@ -1094,7 +1094,7 @@ TEST(Lsu, lsu_one_write_contract) {
 // last acknowledgement.
 TEST(Lsu, store_slot_freed_at_last_request) {
     const auto config = canonical_profile();
-    require(config.lsu_active_commands == 2, "the test is written for two command slots");
+    require(config.lsu_active_commands == 2, "the test is written for another count of command slots");
     std::string text = "sread r1, LANE_ID\nshli r0, r1, 5\naddi r2, r0, 1024\naddi r3, r0, 2048\n";
     for (uint32_t j = 0; j < 8; ++j) text += "addi r" + std::to_string(8 + j) + ", r1, " + std::to_string(16 * j) + "\n";
     text += "stg.v8 [r2], r8\nstg.v8 [r3], r8\nldg.v8 r16, [r0]\nhalt\n";
@@ -1116,7 +1116,7 @@ TEST(Lsu, store_slot_freed_at_last_request) {
     while (!machine.done()) {
         counted_at[machine.cycle()] = machine.depbar_value(0, bar);
         tick_capped(machine);
-        require(machine.lsu_commands_in_flight() <= 2, "more than two LSU commands hold slots");
+        require(machine.lsu_commands_in_flight() <= 2, "more LSU commands hold slots than there are slots");
         const auto value = machine.depbar_value(0, bar);
         // A step from 2 to 1 is the first store's, from 1 to 0 the second's.
         if (value < counted) lowered.at(1 - value) = machine.cycle() - 1;
@@ -1128,7 +1128,7 @@ TEST(Lsu, store_slot_freed_at_last_request) {
     std::vector<uint64_t> acks;
     for (const auto& event : machine.edge_events()) if (event.edge == LsuEdge::write_ack) acks.push_back(event.cycle);
     require(loads.size() == 1 && stores.size() == 2 && acks.size() == 32,
-        "expected three commands and thirty-two write acknowledgements");
+        "expected three commands and one write acknowledgement per stored sector");
     const auto load_admitted = loads[0].start;
     require(load_admitted > stores[1].start && counted_at.at(load_admitted) == 2,
         "the load took its slot only after a store had completed");
@@ -1159,7 +1159,7 @@ TEST(Lsu, dram_uses_its_own_clock) {
     )", config), std::move(launch), {.timeline = true, .debug = true});
     machine.run();
     const auto beats = events_named(machine, "bus beat");
-    require(beats.size() == 2, "one sector did not take two 16-byte DRAM beats");
+    require(beats.size() == 2, "one sector's count of DRAM beats");
     require(beats[1].start_cycle - beats[0].start_cycle == 4, "DRAM beats advanced at the core clock");
 }
 
@@ -1291,7 +1291,7 @@ TEST(Lsu, stg_registers_in_one_bank) {
     const auto address = rf_events(*machine, "RF read", 3);
     const auto data = rf_events(*machine, "RF read", 6);
     require(std::count(address.begin(), address.end(), i + 2) == 1 && std::count(data.begin(), data.end(), i + 3) == 1,
-        "the command slot did not read the address at i + 2 and the data at i + 3" + issue_log(*machine));
+        "the command slot did not read the address first and the data the cycle after" + issue_log(*machine));
     require_lanes(gmem_lanes(*machine, 64), 9, "stg data");
 }
 

@@ -1,73 +1,49 @@
 // The machine as a whole: construction, one core cycle (Machine::tick), run / done, the
 // register drivers' order, and the host's read accessors.
 //
-// The machine's files (src/machine/), one hardware unit each:
+// The machine's files (src/machine/):
 //   machine.hpp        class Machine: every unit's state and this cycle's wires.
-//   machine.cpp        the machine as a whole: construction, one core cycle (Machine::tick), run / done, the
-//                      register drivers' order, and the host's read accessors.
-//   launch_copy.cpp    the launch copy: the block the host placed in global memory is copied into the
-//                      parameter area of shared memory while the warps already run.
-//   front_end.cpp      the front end: fetch, the instruction memory's output and its decoder, packets,
-//                      redirects.
+//   machine.cpp        this file.
+//   launch_copy.cpp    the launch copy: the host's block, from global memory into shared memory.
+//   front_end.cpp      the front end: fetch, the instruction memory's output, decode, redirects.
 //   branch.cpp         branch resolution (bra, bra.uni, ssy, sync) and the divergence stack.
-//   issue.cpp          issue: admission, the scheduler, wait masks and depbar counters, accept, and the checks
-//                      made when an instruction issues.
-//   dispatch.cpp       dispatch: how an issued instruction reaches its unit. The dispatch pipeline and its end,
-//                      where the tensor core and the accumulator engines take it (their dispatch_* functions are
-//                      in their file), a dispatch entry's uniform operands; the memory queues of shared memory's
-//                      two sides and the load / store unit (an entry's sample, its drop, the head leaving).
-//   rf.cpp             the vector register file: the write calendar, the read and write port decisions over
-//                      the async clients' requests (each client presents and takes its grant in its own
-//                      file), the write ports' pipelines, the RAM stage and the predicate files. (Its timing
-//                      rules are src/timing.hpp.)
+//   issue.cpp          issue: admission, the scheduler, depbar counters, accept, checks at issue.
+//   dispatch.cpp       dispatch: the pipeline to the engines, and the three memory queues.
+//   rf.cpp             the vector register file: write calendar, port decisions, predicate files.
 //   urf.cpp            the uniform register file: its read rounds and its write pipeline.
-//   arith.cpp          the arithmetic pipeline: its operand read, ALU, FPU and the special-function unit
-//                      (black boxes with their contracts), their results at the RF write port.
-//   sfu.cpp            the special-function unit's arithmetic: what ex2, rcp, lg2 and rsqrt compute (sfu.hpp),
-//                      from the generated tables sfu_tables.inc (scripts/gen_sfu_tables.py).
-//   shmem.cpp          shared memory: ports A and B, the two sides (queues, collect and serve stages), the
-//                      write-back buffer, the selects, bank rounds, and what issue sees of them.
-//   barriers.cpp       barriers (mbar): probes, the read-modify-write engine, atomics, and the try-wait slots.
-//   tma.cpp            the TMA: its operand read, the command queue, the walker, requests and completions.
-//   tma_ports.cpp      the TMA's rounds on the shared-memory ports: descriptor and store reads, placement
-//                      writes, the sector register and the store registers.
-//   tensor_core.cpp    the tensor core: the MMA engine on port B, tensor memory, and the accumulator transfers.
-//   mma_numeric.cpp    the tensor core's arithmetic: what one step of the core computes (mma_numeric.hpp).
-//   lsu.cpp            the load / store unit: its queue and command slots (their register reads and plans),
-//                      requests, ingress, its register-file stages, the egress write port, and its register
-//                      drivers.
-//   gmem.cpp           the memory controller: the request channel, the queue, the bus, write acknowledgements.
-//   sanitizer.cpp      the sanitizer (sanitizer.hpp): shadow state that only decides whether to PANIC.
-//   sanitizer_arguments.cpp what the machine hands the sanitizer: pure reads of hardware state that feed
-//                      nothing in the machine.
-//   state_report.cpp   the state report: every piece of clocked state by unit, and the black boxes.
+//   arith.cpp          the arithmetic pipeline: ALU, FPU, special-function unit (black boxes).
+//   sfu.cpp            the special-function unit's arithmetic (sfu.hpp, tables in sfu_tables.inc).
+//   shmem.cpp          shared memory: ports A and B, its two sides, the write-back buffer.
+//   barriers.cpp       barriers (mbar): probes, the read-modify-write engine, atomics, wait slots.
+//   tma.cpp            the TMA: its operand read, command queue, walker, requests, completions.
+//   tma_ports.cpp      the TMA's rounds on the shared-memory ports, its sector and store registers.
+//   tensor_core.cpp    the tensor core: the MMA engine, tensor memory, the accumulator transfers.
+//   mma_numeric.cpp    the tensor core's arithmetic: one step of the core (mma_numeric.hpp).
+//   lsu.cpp            the load / store unit: its queue, command slots, ingress and egress.
+//   gmem.cpp           the memory controller: request channel, queue, bus, write acknowledgements.
+//   sanitizer.cpp      the sanitizer (sanitizer.hpp): shadow state that only decides a PANIC.
+//   sanitizer_arguments.cpp what the machine hands the sanitizer: pure reads of its state.
+//   state_report.cpp   the state report: every piece of clocked state by unit, the black boxes.
 //   trace.cpp          the trace writer (trace.hpp).
-//   common.cpp         helpers shared by the units: float bit conversions, round-robin grants, the lane mask and
-//                      panics.
+//   common.cpp         helpers the units share: float bit conversions, round-robin grants, panics.
 //   reg.hpp            Reg<T>, the clocked register every unit's state is made of.
-//   regs.hpp           Regs<T>, a group of registers under one name: one per warp, per bank, per slot.
-//   pipe.hpp           Pipe<T>, N stages in a row: what is in flight for a fixed number of cycles.
-//   fifo.hpp           Fifo<T>, the deep queues toward global memory: push at the tail, pop at the head.
-//   memory.hpp         Memory<T>, words in banks read and written only through their ports: the register
-//                      files, shared memory, tmem, the instruction memory, the divergence stack.
-//   blackbox.hpp       black boxes: units modelled opaquely behind a contract (registered inputs and outputs,
-//                      a fixed latency); the memories are black boxes.
-//   state.hpp          what a register may hold: a payload of a fixed size (checked when this compiles).
-//   fixed.hpp          Bounded<T, N>, a payload field of at most N items: N places and a count.
-//   internal.hpp       small pure functions that more than one unit uses (setp's comparison, a sector's
-//                      bus beats, which unit takes an opcode). The other opcode classes are src/isa.hpp's.
+//   regs.hpp           Regs<T>, a group of registers under one name.
+//   pipe.hpp           Pipe<T>, N stages in a row.
+//   fifo.hpp           Fifo<T>, the deep queues toward global memory.
+//   memory.hpp         Memory<T>, words in banks behind ports.
+//   blackbox.hpp       black boxes: units modelled opaquely behind a contract.
+//   state.hpp          what a register may hold: a payload of a fixed size.
+//   fixed.hpp          Bounded<T, N>, a payload field of at most N items.
+//   internal.hpp       small pure functions that more than one unit uses.
 //
-// What the machine shares with the toolchain (src/, beside src/qtxc/) and which unit it goes with:
+// What the machine shares with the toolchain (src/):
 //   limits.hpp         the architectural maxima a profile may give the knobs that size state.
-//   isa.hpp            the instruction set: opcodes, their classes, the instruction word. Every unit.
-//   profile.hpp        the device profile: every size and delay. Every unit.
-//   timing.hpp         every distance counted from an instruction's issue, and the read-port rule:
-//                      issue.cpp, dispatch.cpp, rf.cpp, urf.cpp, arith.cpp, branch.cpp, and the operand
-//                      reads of tma.cpp and tensor_core.cpp.
-//   layout.hpp         where a tile's bytes sit in shared memory and tmem: tma.cpp, tma_ports.cpp,
-//                      tensor_core.cpp.
-//   tma_descriptor.hpp the TMA descriptor, its encoding and a tile's addresses: tma.cpp, tma_ports.cpp.
-//   mbar.hpp           a barrier's eight bytes: barriers.cpp.
+//   isa.hpp            the instruction set: opcodes, their classes, the instruction word.
+//   profile.hpp        the device profile: every size and delay.
+//   timing.hpp         every distance counted from an instruction's issue, and the read-port rule.
+//   layout.hpp         where a tile's bytes sit in shared memory and tmem.
+//   tma_descriptor.hpp the TMA descriptor, its encoding and a tile's addresses.
+//   mbar.hpp           a barrier's eight bytes.
 
 #include "machine/machine.hpp"
 
@@ -89,8 +65,8 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
     } catch (const ProfileError& error) {
         throw SimError(error.what());
     }
-    // (validate_device_profile refused a profile with no lanes, banks, global
-    // memory or sectors.)
+    // (validate_device_profile refused a profile with no lanes, banks, global memory or
+    // sectors.)
     if (kernel_.register_count > 256 || config_.gmem_bytes > std::numeric_limits<std::size_t>::max() ||
         kernel_.words.empty()) {
         throw SimError("invalid zero-sized or unencodable machine resource");
@@ -103,22 +79,15 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
             config_.name + "@" + format_profile_fingerprint(expected_profile) + "' (the fingerprint stamps the "
             "device profile and the instruction-set revision, " + std::to_string(isa_revision) + " here)");
     }
-    // The rules every instruction must pass on this profile (src/qtxc/checks.cpp
-    // check_instruction: what the profile supports, write masks, the
-    // divergence stack, the one-round RF read (src/timing.hpp), mma.async
-    // shapes, acc.ld / acc.st words per row, ldg.v8 / stg.v8 sectors) and
-    // the uniform registers it names: refused here, at kernel load, in both
-    // builds.
+    // The kernel-load rules (src/qtxc/checks.cpp check_kernel), checked with the sanitizer
+    // compiled in or out.
     check_kernel(kernel_, config_);
-    // The host's part (src/image.hpp bind_launch): the warp count settled
-    // against the kernel's `.warps`; the kernel's launch block (its `.data`,
-    // its `.mbar` states, the launch's arguments) written into global memory
-    // with the launch record saying where. The launch copy below brings it
-    // into shared memory from the first cycle on.
+    // The host's part (src/image.hpp bind_launch): the warp count settled, and the kernel's
+    // launch block written into global memory. The launch copy (start_launch_copy, at the end)
+    // brings it into shared memory.
     launch = bind_launch(kernel_, std::move(launch), config_);
     if (launch.active_warps == 0) throw SimError("active warp count is zero");
-    // The SM's warp slots (core.warps): the scheduler's and the front end's
-    // per-warp state exists for that many warps, whatever the RF could hold.
+    // Per-warp state exists for core.warps warps, whatever the RF could hold.
     if (launch.active_warps > config_.core_warps) {
         throw SimError("launch of " + std::to_string(launch.active_warps) + " warps exceeds the SM's " +
             std::to_string(config_.core_warps) + " warp slots (core.warps)");
@@ -133,8 +102,8 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
                 " active warps (bank " + std::to_string(bank) + ")");
         }
     }
-    // Bank 0 holds the most of a warp's rows (registers 0, banks, 2 x banks,
-    // ...), so every warp takes that many rows in every bank (rf_address).
+    // Bank 0 holds the most of a warp's rows, so every warp takes that many rows in every bank
+    // (rf_address).
     rf_rows_per_warp_ = (kernel_.register_count + config_.rf_banks - 1) / config_.rf_banks;
     try {
         // The memories' shapes are beside them (machine.hpp).
@@ -160,8 +129,8 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         mbar_wait_slots_.build(config_.mbar_wait_slots);
         rf_read_policy_.build(config_.rf_banks);
         issue_read_banks_.build(config_.rf_banks);
-        // The load buffer: 8 words per lane of a group. The store buffer the
-        // same, and at least a word per lane (a scatter's data).
+        // The load buffer: 8 words per lane of a group. The store buffer the same, and at least
+        // a word per lane (a scatter's data).
         const uint32_t load_words = 8 * config_.lsu_load_group_lanes;
         const uint32_t store_words = std::max(8 * config_.lsu_store_group_lanes, config_.lanes);
         lsu_buffers_.build(2);
@@ -177,16 +146,12 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         lsu_collect_pipe_.build(config_.rf_read_latency_cycles);
         dispatch_pipe_.build(issue_to_dispatch(config_));
         arithmetic_reads_.build(issue_to_operands(config_));
-        // The furthest booking: the slowest fixed result's write port.
+        // One stage more than the furthest booking's delay (the slowest fixed result's write
+        // port): a booking enters by replace(), so it is in the stage after its own from the
+        // edge on, and stage 0 never holds one.
         write_calendar_.build(issue_to_operands(config_) +
             std::max({config_.timing.alu, config_.timing.fadd, config_.timing.sfu}) + 1);
-        // A booking d cycles ahead (1 .. stages - 1) enters at stage
-        // stages - 1 - d and is in the stage after it from the edge on, so
-        // stage 0 never holds one. Each other stage is a count of booked
-        // ports per bank, zero meaning free (no valid bit).
-        // The fixed units in the order of their delays (E each, src/timing.hpp;
-        // their black boxes are built with their contracts, arith.cpp), and one
-        // pipeline per RF write port, write_depth_cycles stages.
+        // The arithmetic units, slowest first.
         const std::array<uint32_t, arithmetic_units> unit_delays{
             config_.timing.alu, config_.timing.fadd, config_.timing.sfu};
         for (std::size_t unit = 0; unit < arithmetic_units; ++unit) {
@@ -203,19 +168,9 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
                 rf_write_pipes_.back().build(config_.rf_write_depth_cycles);
             }
         }
-        // One acknowledgement record per store that can be between its
-        // dispatch and its completion. Such a store is in exactly one of:
-        //   lsu.active_commands  its command slot, until its last sector
-        //                        request is accepted;
-        //   lsu.egress_sectors   requests all accepted, its last sector still
-        //                        in the egress FIFO (there until its last
-        //                        beat leaves the bus);
-        //   the write window     its last beat left, its last acknowledgement
-        //                        gmem.latency_dram_ticks later, the record
-        //                        free two core cycles after that (the
-        //                        completion's cycle, then free in Q): at most
-        //                        one sector's last beat every beats-per-sector
-        //                        ticks on the one bus.
+        // One acknowledgement record per store that can be between its dispatch and its
+        // completion: one per command slot, and store_ack_records_detached_ for the stores out
+        // of their slot (a sector still in the egress FIFO, or the last acknowledgement awaited).
         const auto ticks_per_cycle = static_cast<uint32_t>(
             (config_.dram_clock_hz + config_.core_clock_hz - 1) / config_.core_clock_hz);
         store_ack_records_detached_ = config_.lsu_egress_sectors + write_acks_in_flight_max(2 * ticks_per_cycle);
@@ -224,15 +179,13 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         sector.data.assign(config_.gmem_sector_bytes, 0);
         tma_sector_.poke(std::move(sector));
         tma_store_registers_.build(config_.tma_store_sector_registers);
-        // One record per tma.store between its push and its last
-        // acknowledgement, as many as the queue has commands: the bound on
-        // stores unacknowledged at once. A tma.store waits at issue for one.
+        // One record per tma.store not yet acknowledged, as many as the queue has commands. A
+        // tma.store waits at issue for one (Credit::tma_store_record).
         tma_store_records_.build(config_.tma_queue_commands);
-        // The FIFOs toward memory. The bus writes at most one beat per DRAM
-        // tick, ceil(DRAM clock / core clock) ticks in a core cycle; the
-        // ingress read port is a pluck wide, and the pluck may reach that
-        // many bytes into the read records of its sectors (one more when it
-        // starts inside one).
+        // The FIFOs toward memory. The bus writes at most one beat a DRAM tick, and there are
+        // ceil(DRAM clock / core clock) ticks in a core cycle. The ingress read port is a pluck
+        // wide, and a pluck may reach into one read record more than its bytes fill (it may
+        // start inside one).
         const uint64_t dram_ticks_per_cycle = config_.dram_clock_hz / config_.core_clock_hz +
             (config_.dram_clock_hz % config_.core_clock_hz != 0 ? 1 : 0);
         const uint32_t pluck_bytes = 4 * config_.lsu_pluck_words_per_cycle;
@@ -241,8 +194,8 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
             FifoPorts{static_cast<std::size_t>(dram_ticks_per_cycle * (config_.gmem_bus_bytes_per_dram_tick / 4)),
                 config_.lsu_pluck_words_per_cycle, config_.lsu_ingress_latency_cycles});
         egress_open_.poke(std::nullopt);
-        // The request pointer's FIFO shows its next entry too: the LSU's view
-        // of the channel after a TMA write took the head (egress_request_slot).
+        // The request pointer's FIFO shows its next entry too: the LSU's view of the channel
+        // after a TMA write took the head (egress_request_slot).
         egress_requests_.build(config_.lsu_egress_sectors, FifoPorts{1, 2, config_.lsu_egress_latency_cycles});
         // The bus may finish a slot and start the next within one core cycle.
         egress_data_.build(config_.lsu_egress_sectors,
@@ -260,8 +213,7 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         predicates_.build(std::size_t{config_.core_warps} * predicates_per_warp);
         urf_pipe_.build(config_.urf_issue_to_port_cycles + config_.urf_write_depth_cycles);
         tma_read_pairs_.build(config_.urf_read_latency_cycles);
-        // Every slot's FIFO empty and nothing in flight: launched warps fetch
-        // from pc 0; a slot not launched stays halted.
+        // Launched warps fetch from pc 0. A slot not launched stays halted.
         front_end_.build(config_.core_warps);
         for (uint32_t slot = launch.active_warps; slot < config_.core_warps; ++slot) {
             WarpFrontEnd idle;
@@ -280,62 +232,9 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         depbar_nonzero_.build(config_.core_warps);
         credits_.build(credit_kinds);
         stall_left_.build(config_.core_warps);
-        // The most one warp can have counted on one depbar. An instruction
-        // counts from its admission (lds, lds.uni, sts, an atomic, ldg / stg
-        // and their v8 forms, acc.ld / acc.st, tma.store; nothing else sets a
-        // depbar) until its decrement, and all that time it is in exactly
-        // one of these places, each of which holds only so many. A vector
-        // memory form's read depbar changes nothing here: it names a counter
-        // other than its set depbar, so one instruction counts at most once
-        // on any counter, and it is lowered at the instruction's last vector
-        // source read, which comes no later than its set depbar's decrement
-        // (an lds / sts in its queue or collect stage, an ldg / stg / ldg.v8 /
-        // stg.v8 in the LSU's queue or its command slot):
-        //   shmem.read_queue_entries + shmem.write_queue_entries
-        //                       an lds, lds.uni, sts or atomic in its queue
-        //                       (one whose lanes are all off is decremented
-        //                       there, at its issue + 1);
-        //   4                   the two collect stages and the two serve
-        //                       stages, one access each (an atomic until
-        //                       its RMW starts);
-        //   shmem.writeback_entries + 1
-        //                       a load in its write-back entry, an atomic
-        //                       in the old-word register, until the
-        //                       register-file write decision grants its
-        //                       write;
-        //   shmem.port_a_depth  an sts's last round on its way to the RAM:
-        //                       one round per A-write stage, decremented at
-        //                       the last (it has left serve);
-        //   lsu.queue_entries   an ldg or stg in the LSU's queue (one whose
-        //                       lanes are all off is decremented there, at
-        //                       its issue + 1);
-        //   lsu.active_commands an ldg or stg in its command slot, a load's
-        //                       until its last register write is granted, a
-        //                       store's until its last sector request is
-        //                       accepted;
-        //   the store records beyond the command slots
-        //                       a store out of its slot, until its last
-        //                       acknowledgement's decrement (store_acks_,
-        //                       above: lsu.egress_sectors + the write window);
-        //   2                an acc.ld and an acc.st: each engine, or the
-        //                       claim on it (acc.st is decremented as it
-        //                       frees its engine; acc.ld frees its engine
-        //                       when its last read is launched);
-        //   tmem.port_depth + tmem.read_latency_cycles
-        //                       an acc.ld's last beat in the acc.ld pipeline
-        //                       (one beat per stage, held there until its
-        //                       register write is granted);
-        //   rf.banks x rf.write_ports_per_bank x rf.write_depth_cycles
-        //                       a load's last register write (lds, atomic,
-        //                       ldg, acc.ld) between its grant and its
-        //                       landing, where it is decremented: every
-        //                       such write took a write port in its grant
-        //                       cycle and is write_depth_cycles on the way;
-        //   tma.queue_commands  a tma.store, from its issue (it holds a
-        //                       store record's credit) until its record's
-        //                       completion;
-        //   1                   a launch flag, counted from the launch until
-        //                       the copy passes its cut.
+        // The most one warp can have counted on one depbar: an instruction that counts is, from
+        // its admission to its decrement, in exactly one of these places, and each holds only so
+        // many. The last 1 is a launch flag.
         depbar_counter_max_ = config_.shmem_read_queue_entries + config_.shmem_write_queue_entries + 4 +
             config_.shmem_writeback_entries + 1 + config_.shmem_port_a_depth +
             config_.lsu_queue_entries + config_.lsu_active_commands + store_ack_records_detached_ +
@@ -365,11 +264,8 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
     for (const auto& segment : launch.test_shmem) test_preload_bytes += segment.bytes.size();
     trace_->test_preload(test_preload_bytes);
     apply_image(gmem_, launch.gmem_image, "gmem");
-    // The mbars the launch declares (the kernel's `.mbar` sections, and a
-    // test's own, initialized by hand in the shmem
-    // preload): live from launch for the sanitizer's live-mbar check,
-    // like a SIMT mbar.init's. A declaration is metadata;
-    // the machine only checks that it names an mbar slot.
+    // The mbars the launch declares are live from launch for the sanitizer. A declaration is
+    // metadata: the machine only checks that it names an 8-byte slot in shared memory.
     for (const auto address : launch.mbars) {
         if (address % 8 != 0 || static_cast<uint64_t>(address) + 8 > shmem_bytes()) {
             throw SimError("launch declares an mbar at " + std::to_string(address) +
@@ -385,102 +281,26 @@ void Machine::set_driver_shuffle_seed(uint64_t seed) {
 }
 
 // ===========================================================================
-// One core cycle.
-//
-// 1. WIRES. Every decision of the cycle is computed once, in the order below.
-//    A decision reads register Q values (cur()), memories, and the wires
-//    above it: requests flow toward the shared resource, the resource's one
-//    select function grants, data flows downstream. No register's next value
-//    is visible here. Same-cycle visibility exists only where a wire carries
-//    it. The declared ones:
-//      (a) None through the RF, the URF or the predicate file (src/timing.hpp):
-//          a write lands at the clock edge of its RAM cycle, after every
-//          read of that cycle (READ_FIRST); no same-edge forwarding.
-//      (b) None from a completion to issue: an mbar wait slot's completion
-//          (wake, immediate success, timeout) and a probe's return reach
-//          issue through their registers, the next cycle. A depbar's
-//          completion reaches issue a cycle after that (drive_depbar).
-//      (c) None into issue's admission: every question it asks reads Q
-//          (admission_refusal). A queue entry, an engine or a slot freed at
-//          t is seen from t + 1 -- the credits of the queues and engines (a
-//          credit is held from the accept, through the dispatch pipeline or
-//          the TMA operand read, until the unit frees the entry), a warp's
-//          probe bit. A warp's shared-memory order and fence.sh's count,
-//          freed at t, are seen from t + 2 (drive_shmem_counts).
-//          A bank's read and write inhibits are bits of the RF policy
-//          registers, set from the RF decisions of the cycle before: an
-//          async writer denied with service owed at t, or a reader denied
-//          at t while the instruction accepted at t takes every read port
-//          of its bank, refuses issue's use of the bank from t + 1.
-//      (d) Same-cycle space reuse: a register drained at t may be refilled at
-//          t (the load and store buffers, a shared-memory collect or serve
-//          stage whose access moves on at t, the TMA sector / store
-//          registers, the MMA event register, an LSU command slot taken by
-//          the LSU queue's head as the RF write grant releases it). The
-//          refill's data is visible at t+1; nothing passes through. (Not the
-//          write-back buffer or the old-word register: an entry whose RF
-//          write is granted at t is free from t + 1. Not an acc engine: its
-//          next transfer issues after it is empty in Q.)
-//      (e) (None: a stg.v8 reads its data only once its command is planned,
-//          from Q.)
-//      (f) Inside the MMA: a step whose tile's previous result lands at this
-//          cycle's edge may start its operand fetch now; its C is read from
-//          tmem cycles after that landing (tmem itself is read first).
-//      (g) The placeholder controller may put a request accepted at t on the
-//          bus at t (outside the SM; the timeline test pins request -> beat 0).
-//      (h) A TMA shmem transaction is granted its first round in the cycle
-//          it is requested: a declared combinational path from latched TMA
-//          state (its queue and sector registers, Q; for a store sector also
-//          this cycle's egress drain of a store register (d)) ->
-//          tma_requests builds the request -> select_a_read / select_b_write
-//          grants it -> round 0 enters its pipeline, all in one cycle. No
-//          register holds the transaction before round 0. Likewise an RMW's
-//          start (A-write's alternation lets it begin, the engine takes the
-//          request from its register) and its read grant may share a cycle:
-//          select_a_read sees the start (shmem wire order: A-write, RMW
-//          admission, A-read). A SIMT access or RMW enters its side's serve
-//          stage at an edge and is served from the next cycle. A new MMA
-//          fetch serves its first port-B round in the cycle it starts.
-//      (i) None from issue into fetch: the fetch decision reads registers
-//          only (the
-//          FIFOs' valid words, the read in flight, halted, the issue
-//          register's branch). A slot an issue frees at t is seen by fetch
-//          at t + 1; a branch accepted at t blocks its warp's fetch from
-//          t + 1. Issue sees the FIFO heads' Q: a word landing at t issues
-//          from t + 1.
-//      (j) A zero fill of the TMA walker goes only in a cycle the ingress
-//          completes no TMA sector (the placement tickets' one write port):
-//          the ingress read decision -> the walker's step, in one cycle.
-// 2. DRIVERS. Each register's next value, from Q and the wires. They run in
-//    any order (set_driver_shuffle_seed() permutes them every cycle).
-// 3. CLOCK EDGE. The writes at the memories' RAM this cycle go through their
-//    write ports (src/machine/memory.hpp); then every register takes D and
-//    every memory its writes (shmem: A-write's, then port-B write's).
+// One core cycle
 // ===========================================================================
+// First the wires: every decision of the cycle, computed once, in the order below. A decision
+// reads registers' Q, memories and the wires above it, never a register's next value. Then
+// the drivers: each register's next value, from Q and the wires. Then the clock edge.
 void Machine::tick() {
     if (done()) return;
     sanitizer_.record_cycle_start();
     Wires w;
 
-    // The front end, from Q only (i): the fetch grant, the word at the
-    // instruction memory's output, the control instruction in the issue
-    // register resolved (with its divergence-stack push or pop and the warp's
-    // next active mask), and the stack memory's output (a pop's refill).
+    // The front end, from Q only: the fetch grant, the instruction memory's output, the issue
+    // register's control instruction resolved, the divergence stack memory's output.
     w.fetch = decide_fetch();
     w.fetched = instruction_memory_output();
     w.branch = resolve_branch();
     w.divergence_refilled = divergence_memory_output();
 
-    // The RF write path, from Q: each async writer presents its write (the
-    // write-back entries and the old-word register of shared memory, the load
-    // / store unit's load buffer, the acc.ld pipeline's output); the one RF
-    // write decision shares this cycle's unbooked write ports among them;
-    // the write port (the arithmetic units' booked results and the granted
-    // writes enter their ports' write pipelines); the load / store unit takes
-    // its grant; the RAM stage (the writes landing at this cycle's edge, and
-    // their completions). Then the other completions presented from Q now: a
-    // store whose last acknowledgement came last cycle (an stg's, a
-    // tma.store's), a setp's predicate at the ALU's or the FPU's output.
+    // The RF write path, from Q: the async writers present their writes, the one decision
+    // shares this cycle's unbooked write ports among them, the write port takes the booked
+    // results and the granted writes, then the RAM stage. Then the other completions.
     RfWriteRequests rf_writes;
     rf_writes.writeback = writeback_rf_writes();
     rf_writes.atomic_return = atomic_return_rf_write();
@@ -493,15 +313,14 @@ void Machine::tick() {
     complete_stores(w);
     complete_tma_stores(w);
     present_setp_predicate(w);
-    // The URF write pipeline's write port and RAM stage, from Q: nothing
-    // contends for them (one writer per stage by construction).
+    // The URF write pipeline's write port and RAM stage, from Q. Nothing contends for them.
     urf_ram_stage(w);
 
-    // The store path's last stage frees a TMA store register / the store
-    // buffer for a refill this same cycle (d).
+    // The egress write comes before the requests: it frees a TMA store register or the store
+    // buffer for a refill in this same cycle.
     w.egress = decide_egress_write();
 
-    // Request generation: independent of each other.
+    // Request generation. The two are independent: the driver shuffle also swaps their order.
     if (shuffle_.has_value() && ((*shuffle_)() & 1u) != 0) {
         w.lsu_want = lsu_request_want();
         w.tma = tma_requests(w.egress);
@@ -510,15 +329,13 @@ void Machine::tick() {
         w.lsu_want = lsu_request_want();
     }
 
-    // The shared resources, one select each: the request channel; shmem's
-    // A-read, A-write and port-B write (after the RAM stage: the write rounds
-    // reaching the RAM and their completions, the read round at the port
-    // output and its requester).
+    // The shared resources, one select each: the request channel, then shared memory's A-read,
+    // A-write and port-B write.
     w.channel = select_request_channel(w.tma, w.lsu_want);
     step_shmem(w);
 
-    // The MMA and the acc engines, each on a copy of its Q. The MMA's commit
-    // may present into the event register the RMW engine claimed just now (d).
+    // The MMA and the acc engines. After step_shmem: the MMA's commit may present into the
+    // event register the RMW engine claimed just now.
     step_mma(w);
     step_acc_transfers(w);        // acc.ld advances on its RF grant
     decide_mbar_timeouts(w);      // a wake this cycle wins over the deadline
@@ -526,20 +343,15 @@ void Machine::tick() {
     step_gmem_controller(w);
     step_tma(w);
 
-    // The TMA operand read's end: a tma's last words at the URF output now
-    // push its command into the TMA queue. Then the dispatch pipeline's end:
-    // an engine instruction whose operands arrive now goes to its unit. The
-    // LSU's queue: its newest entry's issue + 1 sample, its head into a
-    // command slot (one the RF write grant released now included (d)), the
-    // plan of the address at the RF output now.
+    // The TMA operand read's end pushes a tma's command into the TMA queue. The dispatch
+    // pipeline's end hands an engine instruction to its unit. The LSU's queue: its newest
+    // entry's sample, and its head into a command slot (one the RF write grant released in
+    // this cycle included).
     arrive_tma_operands(w);
     dispatch_issued(w);
     step_lsu_queue(w);
-    // The async RF readers present their reads (the acc.st engine's beat, the
-    // LSU's stg.v8 data beat, the shared-memory collect stages, the LSU's
-    // command slots: from Q and the egress decision); the RF read decision
-    // grants them the read ports the issue register's round leaves free now
-    // and reads them; each reader takes its grant, in that order.
+    // The async RF readers present their reads, the one decision grants them the read ports
+    // the issue register's round leaves free and samples them, and each reader takes its grant.
     RfReadRequests rf_reads;
     rf_reads[RfReader::acc_st] = acc_st_rf_read();
     rf_reads[RfReader::lsu_store] = lsu_store_rf_read(w.egress);
@@ -552,24 +364,16 @@ void Machine::tick() {
     take_collect_reads(w);
     take_lsu_collect_read(w);
 
-    // The scheduler. Its admission reads Q only (c): no decision above
-    // reaches it. Its write booking is in a future cycle and its read round
-    // is the next cycle's (the issue register); with the RF decisions above
-    // it sets the owed and inhibit bits' next state.
+    // Issue. Its admission reads Q only: no decision above reaches it.
     decide_issue(w);
 
-    // The front ends' next state: issue's pop (and halt), the landing word,
-    // the redirect, the fetch grant -- one calculation per warp.
+    // The front ends' next state, one calculation per warp: issue's pop, the landing word, the
+    // redirect, the fetch grant.
     step_front_end(w);
 
-    // The RF read stage: the issue register's round samples now (vector and
-    // uniform registers), each unit's stage 0 its own operands -- the
-    // arithmetic pipeline (whose last stage executes now, its operands at the
-    // RF output), the shared-memory queues' newest entry, the dispatch
-    // pipeline, the URF write pipeline -- and the round counter its round;
-    // then the read ports used are checked. Then the URF write pipeline's work
-    // by stage: its sampled write, the uniform ALU and r2ur's results, issue's
-    // new write.
+    // The RF read stage: the issue register's round samples now, vector and uniform registers,
+    // each unit's stage 0 its own operands, and the round counter its round. Then the read
+    // ports used are checked, and the URF write pipeline does its work by stage.
     step_arithmetic_reads(w);
     sample_newest(MemoryQueue::shmem_read, w);
     sample_newest(MemoryQueue::shmem_write, w);
@@ -581,9 +385,8 @@ void Machine::tick() {
     step_urf(w);
 
     run_drivers(w);
-    // The memories' writes at their RAM now, through their write ports (the
-    // RF's, the URF's, shared memory's ports A and B, tmem's, the divergence
-    // stack's). Each memory holds them until the clock edge.
+    // The memories' writes at their RAM now go through their write ports. Each memory holds
+    // them until the clock edge.
     land_rf_writes();
     land_urf_write(w);
     land_shmem_writes(w);
@@ -593,10 +396,8 @@ void Machine::tick() {
     // Clock edge: every register takes D and every memory its writes.
     clocked_.commit();
     ++cycle_;
-    // Kernel end: the sanitizer's end-of-kernel checks (a nonzero mbar tx
-    // count). Every unit is idle then, so every credit has been given back
-    // and every depbar lowered as often as it was raised (a set depbar, a
-    // read depbar, a launch flag).
+    // Kernel end: the sanitizer's end-of-kernel checks. Every unit is idle then, so every
+    // credit must be back and every depbar counter at zero.
     if (done()) {
         sanitizer_.check_kernel_end(cycle_);
         for (std::size_t k = 0; k < credit_kinds; ++k) {
@@ -623,8 +424,8 @@ void Machine::run(uint64_t cycle_limit) {
 }
 
 bool Machine::done() const {
-    // Every warp halted and no instruction-memory read in flight (its word
-    // would be dropped, but the read is still under way).
+    // Every warp halted and no instruction-memory read in flight (its word would be dropped,
+    // but the read is still under way).
     const auto& front_end = front_end_.cur();
     const bool warps_halted = std::all_of(front_end.begin(), front_end.end(), [](const WarpFrontEnd& warp) {
         return warp.halted;
@@ -639,10 +440,8 @@ bool Machine::done() const {
     const auto all_empty = [](const auto& group) {
         return std::all_of(group.cur().begin(), group.cur().end(), [](const auto& slot) { return !slot.has_value(); });
     };
-    // The three memory queues. Shared memory's two sides (collect and serve
-    // stages), the write-back buffer and the old-word register, the RMW
-    // engine (its operation and ALU stages) and the services' pipelines (a
-    // store that has left serve may still be travelling to its write edge).
+    // The memory queues, and all of shared memory down to its ports' pipelines: a store that
+    // has left serve may still be on its way to its write edge.
     const bool queues_empty = std::all_of(std::begin(queues_), std::end(queues_), [](const auto& queue) {
         return queue.cur().empty();
     });
@@ -702,9 +501,8 @@ void Machine::complete_mbar_tx(uint32_t byte_address, uint32_t bytes, uint8_t pa
         throw SimError("invalid engine mbar address");
     }
     if (parity > 1) throw SimError("invalid engine mbar parity");
-    // A DMA complete_tx: it belongs in the TMA's event register. It changes the
-    // mbar's current phase; `parity` (the phase the host means) is sanitizer
-    // metadata only.
+    // The host's complete_tx goes into the TMA's event register. It acts on the mbar's current
+    // phase: `parity` (the phase the host means) is for the sanitizer only.
     if (tma_mbar_event_.cur().has_value()) {
         throw SimError("TMA mbar event register is occupied; an engine holds one event at a time");
     }
@@ -731,18 +529,12 @@ uint32_t Machine::read_ureg(uint32_t warp, uint32_t reg) const {
 }
 
 // ===========================================================================
-// Register drivers: the order they run in (each drive_* function is in its
-// unit's file). Each computes its register's next value from Q and the
-// wires, and writes it once (or not at all: hold). They read no other
-// register's D and no state another driver writes, so they run in any order;
-// set_driver_shuffle_seed() permutes them every cycle as a regression check.
-// Simultaneous events combine in one calculation (a release and a
-// reallocation, a pop and a push, completions and an admission); the
-// one-write rule is never a reason to defer an event. Inside a calculation
-// the old owner's drains, clears and release come before the new owner's
-// install and fills, so a same-cycle reuse (d) cannot erase the new state.
+// Register drivers
 // ===========================================================================
 
+// Each drive_* function (in its unit's file) computes its register's next value from Q and the
+// wires and writes it once. None reads another register's D or state another driver writes,
+// so they run in any order: set_driver_shuffle_seed() permutes them every cycle.
 void Machine::run_drivers(const Wires& w) {
     static constexpr std::array<Driver, 50> canonical = {
         &Machine::drive_front_end,

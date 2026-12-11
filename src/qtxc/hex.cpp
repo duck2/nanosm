@@ -1,9 +1,7 @@
-// The hex kernel text (src/qtxc/): emit_hex writes a Kernel as a .profile /
-// .registers header, what the kernel declares beside its code (.warps, its
-// sections .param / .mbar / .data each with its address, its launch flags
-// .flag: directives.cpp) and one 64-bit word per line; load_hex reads it back and runs validate_kernel
-// (checks.cpp). The qtx's register names are in it (.name lines); its other symbols are not. The encoding of a word is
-// src/isa.cpp's; this is only the text around the words.
+// The hex kernel text: emit_hex writes a Kernel as a .profile / .registers header, the lines the
+// kernel declares beside its code (directives.cpp, each section with its address) and one 64-bit
+// word per line. load_hex reads it back and runs validate_kernel (checks.cpp). The qtx's register
+// names are in it (.name lines), its other symbols are not. A word's encoding is src/isa.cpp's.
 
 #include "qtxc/internal.hpp"
 

@@ -1,6 +1,7 @@
-// The TMA's rounds on the shared-memory ports: descriptor and store reads, placement
-// writes, the sector register and the store registers.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// The TMA's rounds on the shared-memory ports: descriptor and store reads, placement writes,
+// the sector register and the store registers. A round is one cycle on a port, each bank
+// serving at most one 4-byte word. A piece is one element of a run.
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -26,9 +27,8 @@ const char* tma_port_label(int kind) {
 
 } // namespace
 
-// A TMA read's next round (round 0 when it starts now). A store-source round
-// carries its store register's index; descriptor rounds return to the
-// frontend latch.
+// A TMA read's next round (round 0 when it starts this cycle). A store-source round carries its
+// store register's index. Descriptor rounds return to the frontend latch.
 Machine::ReadBeat Machine::tma_read_round(const TmaPortRequest& request, bool start, uint32_t store_register) {
     const auto rounds = request.rounds;
     const auto command = request.run.command;
@@ -67,12 +67,10 @@ std::vector<uint32_t> Machine::tma_round_addresses(
     return addresses;
 }
 
-// The TMA read transaction after this cycle: a round granted (a new
-// transaction starts with round 0), a descriptor round's words back into the
-// frontend latch. A descriptor read ends when its last round's words are
-// back, and the TMA takes its data (step_tma); a store-source read ends at
-// its last round's grant (its words go to its store register:
-// fill_tma_store_register).
+// The TMA read transaction after this cycle's grant and return. A descriptor read ends when
+// its last round's words are back in the latch (step_tma takes them). A store-source read
+// ends sooner, at its last round's grant: its words go to its store register
+// (fill_tma_store_register).
 void Machine::advance_tma_read(Wires& w) {
     auto& shmem = w.shmem;
     const bool granted = shmem.a_read.user == AReadUser::tma;
@@ -93,8 +91,7 @@ void Machine::advance_tma_read(Wires& w) {
         return;
     }
     if (returned) {
-        // The descriptor's words into the frontend latch: element k is bytes
-        // 4k .. 4k + 3.
+        // The descriptor's words into the frontend latch: element k is bytes 4k .. 4k + 3.
         const auto& beat = *shmem.delivered;
         const auto plan = tma_round_plan(request);
         for (const auto& piece : plan.at(beat.round)) {
@@ -113,9 +110,9 @@ void Machine::advance_tma_read(Wires& w) {
     shmem.tma_read_after = std::move(transaction);
 }
 
-// A store-source round's words at the port output, for the TMA store
-// register the round names (its return context). The register's own source
-// map says where each byte goes in the sector; the last round completes it.
+// A store-source round's words at the port's output, for the TMA store register the round
+// names. The register's run says where each byte goes in the sector. The last round completes
+// the register.
 void Machine::fill_tma_store_register(const ReadBeat& beat, Wires& w) {
     const auto& reg = tma_store_registers_.at(beat.slot).cur();
     if (!reg.has_value() || reg->complete()) throw SimError("internal: a TMA store round returned to a free register");
@@ -123,8 +120,8 @@ void Machine::fill_tma_store_register(const ReadBeat& beat, Wires& w) {
     fill.store_register = beat.slot;
     fill.slot = reg->run.slot;
     fill.command = reg->run.command;
-    // The store-source read's request as its rounds were planned: the
-    // register's run (a store read: whole words, no rotation rule).
+    // The store-source read's request as its rounds were planned: the register's run (a store
+    // read: whole words, no rotation rule).
     TmaPortRequest source;
     source.kind = TmaPortKind::store_read;
     source.run = reg->run;
@@ -146,9 +143,8 @@ void Machine::fill_tma_store_register(const ReadBeat& beat, Wires& w) {
     w.shmem.tma_store_fill = std::move(fill);
 }
 
-// One placement round: its bytes from the TMA sector register's Q (filled in
-// earlier cycles), or zeros for an OOB fill. The last round carries the
-// placement to the RAM, where its load write ends.
+// One placement round's writes: its bytes from the TMA sector register (filled in earlier
+// cycles), or zeros for a zero fill. The last round carries the placement's end to the RAM.
 Machine::WriteBeat Machine::placement_round(const TmaPortRequest& request, bool start) {
     const auto rounds = request.rounds;
     const auto& run = request.run;
@@ -165,8 +161,8 @@ Machine::WriteBeat Machine::placement_round(const TmaPortRequest& request, bool 
     if (!run.zero_fill && (!sector.complete || sector.sector_address != run_sector_address(run))) {
         throw SimError("internal: TMA placement started before its sector register held its sector");
     }
-    // Each piece: its element's bytes from the sector register (the run's
-    // offset in the sector plus element x size), or zeros.
+    // Each piece: its element's bytes from the sector register (at the run's offset in the
+    // sector plus the element's index times its size), or zeros.
     WriteBeat beat;
     uint32_t bytes = 0;
     const uint32_t size = run.element_bytes;
@@ -191,8 +187,7 @@ Machine::WriteBeat Machine::placement_round(const TmaPortRequest& request, bool 
     for (const auto& write : beat.writes) {
         written.emplace_back(write.address, write.address + static_cast<uint32_t>(write.bytes.size()));
     }
-    // (The launch copy writes the kernel's `.mbar` states: that is how they
-    // get there.)
+    // The launch copy is exempt: it is what writes the kernel's `.mbar` states.
     const auto* placing = tma_.cur().commands.find_in_slot(run.slot, run.command);
     if (placing == nullptr || !placing->launch) {
         sanitizer_.check_live_mbar_write(cycle_, "tma load #" + std::to_string(run.command) + " placement", written);
@@ -207,55 +202,33 @@ Machine::WriteBeat Machine::placement_round(const TmaPortRequest& request, bool 
     return beat;
 }
 
-// The bank rounds of one TMA shmem transaction, from its run: each round,
-// every bank serves one word. A piece is one element: its bytes lie in one
-// shared word and (a sector run) one sector word, because both addresses are
-// multiples of the element size (the descriptor's base is; the strides count
-// elements; the buffer is 64-byte aligned) and the shuffle moves whole words.
-//
-// A load's placement from the sector register has one more rule: in a
-// round a bank takes its bytes from ONE 4-byte word of the
-// sector register, rotated by one byte amount, and writes them with byte
-// enables. That is all the wiring the path has per bank: a word select, a
-// four-way byte rotate, four byte enables. A shared word whose bytes come
-// from two sector words (a row that starts off a 4-byte boundary) is
-// therefore two partial writes in two rounds; a word that straddles two
-// sectors gets its halves from the two sectors' placements. Crooked data is
-// slower, never refused. Reads (the descriptor, a store's source) and zero
-// fills take whole words and have no such rule. In each bank the sources
-// take rounds in (shared word, sector word, rotation) order.
-//
-// Worst case per sector (tma_max_rounds, tma_max_pieces; checked here):
-//   pieces  one per element: at most sector bytes / element bytes (32 at the
-//           canonical profile, a run of 1-byte elements; the descriptor
-//           read: 16);
-//   rounds  with 16 or more banks, a power of two (the canonical 16): a
-//           row's run covers at most sector bytes / 4 + 1 consecutive
-//           unshuffled words (9), shuffled by one row number, so at most
-//           ceil(9 / 16) = 1 per bank, each with at most two sources: 2
-//           rounds; a transposed run's elements sit in consecutive stored
-//           rows, any 16 of which put the same word on 16 banks: 1 round;
-//           the descriptor's 16 aligned words: 1 round. So 2 x ceil((sector
-//           bytes / 4 + 1) / 16) = 2 rounds at the canonical profile. Any
-//           other bank count: at most one round per piece.
+// The most pieces one TMA transaction has: a sector of 1-byte elements, or the descriptor's
+// words.
 uint32_t Machine::tma_max_pieces() const {
     return std::max<uint32_t>(config_.gmem_sector_bytes, tma_descriptor_bytes / 4);
 }
 
+// The most bank rounds one TMA transaction takes. With 16 or more banks, a power of two: twice
+// the shared words of a run that can fall on one bank (each comes from at most two sector
+// words). Any other bank count: at most a round per piece.
 uint32_t Machine::tma_max_rounds() const {
     const uint32_t banks = config_.shmem_banks;
     if (banks >= 16 && (banks & (banks - 1)) == 0) return 2 * ((config_.gmem_sector_bytes / 4 + 1 + 15) / 16);
     return tma_max_pieces();
 }
 
-// Where a piece (element) starts in shared memory: the run's unshuffled
-// address plus the element's step (a shift), through the layout's shuffle.
+// Where a piece (element) starts in shared memory: the run's unshuffled address plus the
+// element's step, through the layout's shuffle.
 uint32_t Machine::tma_piece_address(const TmaRun& run, const TmaPortRequest::Piece& piece) const {
     const uint32_t step = run.transposed ? run.spacing : run.element_bytes;
     const uint32_t natural = run.shared_address + uint32_t{piece} * step;
     return run.layout == TileLayout::swizzle64 ? swizzle64_shuffle(natural, run.spacing) : natural;
 }
 
+// The bank rounds of one TMA transaction, each the pieces it serves: in a round a bank serves
+// at most one shared word. A placement from the sector register has one more rule: in a round
+// a bank takes its bytes from one 4-byte word of the sector, rotated by one byte amount, so a
+// shared word fed by two sector words takes two rounds. Crooked data is slower, never refused.
 Machine::TmaRoundPlan Machine::tma_round_plan(const TmaPortRequest& request) const {
     using Piece = TmaPortRequest::Piece;
     const auto& run = request.run;
@@ -265,7 +238,8 @@ Machine::TmaRoundPlan Machine::tma_round_plan(const TmaPortRequest& request) con
         throw SimError("internal: a tma run of " + std::to_string(run.elements) + " elements of " +
             std::to_string(bytes) + " bytes");
     }
-    // Per bank: (shared word, sector word, byte rotation) -> its pieces.
+    // Per bank: (shared word, sector word, byte rotation) -> its pieces. The map's order is the
+    // order the sources take rounds in.
     using Source = std::tuple<uint32_t, uint64_t, uint8_t>;
     std::vector<std::map<Source, std::vector<Piece>>> banks(config_.shmem_banks);
     for (uint32_t element = 0; element < run.elements; ++element) {
@@ -313,9 +287,8 @@ void Machine::drive_tma_transactions(const Wires& w) {
     if (w.shmem.tma_write_changed) tma_write_txn_.set_next(w.shmem.tma_write_after, "shmem: TMA placement");
 }
 
-// The TMA sector register: freed by its placement's last round, refilled by
-// the ingress FIFO (the pluck's copy already starts from the freed register,
-// so a same-cycle refill is one calculation (d)).
+// The TMA sector register: freed by its placement's last round, refilled by the ingress FIFO.
+// A refill in the cycle it is freed is whole in the ingress decision's copy (decide_ingress).
 void Machine::drive_tma_sector(const Wires& w) {
     const bool placed = w.shmem.tma_sector_released;
     if (w.ingress.tma_sector_after.has_value()) {
@@ -329,11 +302,10 @@ void Machine::drive_tma_sector(const Wires& w) {
     }
 }
 
-// The TMA store sector registers, each register in one calculation: the
-// head register's words drain into the egress FIFO and its last word frees
-// it (the head moves on); a source read granted now reserves the register
-// after the held ones -- the one just freed, when all were held (d); a
-// source round's words land in the register the round names.
+// The TMA store sector registers' next values: the head register drains into the egress FIFO
+// and its last word frees it, a source read granted this cycle reserves the one after the
+// held ones (the one just freed, when all were held), a source round's words land in the
+// register the round names.
 void Machine::drive_tma_store_registers(const Wires& w) {
     const bool draining = w.egress.client == GmemClient::tma;
     const auto& reserved = w.shmem.tma_store_reserved;

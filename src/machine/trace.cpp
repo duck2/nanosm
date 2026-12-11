@@ -1,3 +1,5 @@
+// The trace recorder (trace.hpp): the counters, the run summary's text and the Perfetto JSON.
+
 #include "machine/trace.hpp"
 
 #include <nlohmann/json.hpp>
@@ -327,8 +329,8 @@ void TraceRecorder::mbar_rmw_end(uint64_t end_cycle, bool phase_changed) {
     mbar_rmw_slice_.reset();
 }
 
-// The engine runs one operation at a time, so an atomic's slice shares the
-// mbar RMW's track and open-slice slot.
+// The engine runs one operation at a time, so an atomic's slice shares the mbar RMW's track and
+// open-slice slot.
 void TraceRecorder::atomic_rmw_begin(uint64_t cycle, std::string detail) {
     mbar_rmw_slice_ = OpenSlice{cycle, mbar_rmw_track, TraceCategory::sync, "atomic RMW", std::move(detail)};
 }
@@ -578,8 +580,8 @@ std::string TraceRecorder::summary_text() const {
     out << "  no eligible warp             " << summary_.scheduler_idle_cycles << '\n';
     out << "  draining                     " << summary_.scheduler_draining_cycles << '\n';
     out << "warp cycles (total " << warp_total << "):\n";
-    // At least one space after a state's name, however long ("not examined
-    // (another warp issued)" is wider than the column).
+    // At least one space after a state's name, however long ("not examined (another warp
+    // issued)" is wider than the column).
     for (std::size_t i = 0; i < static_cast<std::size_t>(WarpState::count); ++i) {
         const auto state = static_cast<WarpState>(i);
         out << "  " << std::left << std::setw(26) << warp_state_name(state) << ' ' << std::right
@@ -620,8 +622,7 @@ std::string TraceRecorder::summary_text() const {
         << " beats=" << summary_.gmem_bus_beats
         << " bytes=" << summary_.gmem_bytes
         << " max_queue=" << summary_.gmem_max_queue_depth << '\n';
-    // The achieved-vs-roofline number: beats are DRAM bus ticks, so occupancy is
-    // beats over the run's total DRAM ticks.
+    // Beats are DRAM bus ticks, not core cycles: occupancy is beats over the run's DRAM ticks.
     if (summary_.cycles != 0 && core_clock_hz_ != 0 && dram_clock_hz_ != 0) {
         const auto dram_ticks = summary_.cycles * dram_clock_hz_ / core_clock_hz_;
         if (dram_ticks != 0) {
@@ -653,14 +654,13 @@ std::string TraceRecorder::summary_text() const {
     out << "gmem bus: turns=" << summary_.gmem_bus_turns
         << " turnaround_wait_ticks=" << summary_.gmem_turnaround_ticks << '\n';
     if (summary_.test_preload_bytes != 0) {
-        // A test put bytes into shared memory before the first cycle, for
-        // free. Printed only then, so a harness can refuse a run that has it.
+        // A test put bytes into shared memory before the first cycle, untimed. Printed only then,
+        // so a harness can refuse a run that has it.
         out << "test_preload: shmem_bytes=" << summary_.test_preload_bytes << " (untimed, a test's access)" << '\n';
     }
     if (summary_.launch_block_bytes != 0) {
-        // The launch copy's own part of the tma and gmem numbers below: one
-        // command, its bytes. Each flag: its depbar, the block bytes it
-        // covers, the cycle from which an instruction waiting on it can issue.
+        // The launch copy's own part of the tma and gmem numbers. Each flag: its depbar, the block
+        // bytes it covers, the cycle from which an instruction waiting on it can issue.
         out << "launch: block_bytes=" << summary_.launch_block_bytes
             << " global=" << summary_.launch_global_address
             << " shared=" << summary_.launch_shared_address << " flags=";
@@ -777,8 +777,8 @@ std::string TraceRecorder::perfetto_json() const {
             break;
         case TraceEventKind::counter:
             item["ph"] = "C";
-            // Counter args are the plotted series, one per key — anything extra
-            // becomes a second curve on the track, not metadata.
+            // Counter args are the plotted series, one per key: anything extra becomes a second
+            // curve on the track, not metadata.
             item["args"] = {{"value", event.value}};
             break;
         }

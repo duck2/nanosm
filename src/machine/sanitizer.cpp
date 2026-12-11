@@ -1,5 +1,5 @@
-// The Sanitizer: shadow state that only decides whether to PANIC. Read the
-// rule at the top of sanitizer.hpp before adding anything here.
+// The Sanitizer: shadow state that only decides whether to PANIC. Nothing here may flow back
+// into the machine: read the top of sanitizer.hpp before adding anything.
 
 #include "machine/sanitizer.hpp"
 
@@ -38,7 +38,7 @@ namespace nanosm {
 
 namespace {
 
-// Sanitizer diagnostics: a half-open range "[begin, end)".
+// A half-open range as PANIC text: "[begin, end)".
 std::string half_open(uint64_t begin, uint64_t end) {
     return "[" + std::to_string(begin) + ", " + std::to_string(end) + ")";
 }
@@ -124,9 +124,8 @@ void Sanitizer::check_rf_raw(
     }
 }
 
-// The younger write lands at earliest_visible - 1 or later; the older write
-// landed (or lands) at ready_cycle - 1; the older samples end before
-// read_until.
+// The younger write lands at earliest_visible - 1 or later and the older at ready_cycle - 1.
+// The older samples end before read_until.
 void Sanitizer::check_rf_waw_war(
     const IssueSite& site, uint8_t dst, unsigned width, uint64_t earliest_visible) const {
     const auto& warp = warps_.at(site.warp);
@@ -153,8 +152,6 @@ void Sanitizer::check_uniform_raw(
     }
 }
 
-// The younger write lands at visible_cycle - 1, the older at its ready
-// cycle - 1: the younger must be later.
 void Sanitizer::check_uniform_waw(const IssueSite& site, uint8_t dst, uint64_t visible_cycle) const {
     if (warps_.at(site.warp).uniform_ready_cycle.at(dst) >= visible_cycle) {
         throw_issue_panic(site, "URF WAW hazard: missing stall for ur" + std::to_string(dst));
@@ -162,9 +159,7 @@ void Sanitizer::check_uniform_waw(const IssueSite& site, uint8_t dst, uint64_t v
 }
 
 // ---------------------------------------------------------------------------
-// Declared uniformity: hardware never compares lanes; it reads
-// a declared-uniform operand from lane 0. One that differs across lanes is
-// UB, diagnosed here.
+// Declared uniformity
 // ---------------------------------------------------------------------------
 
 void Sanitizer::check_warp_uniform(
@@ -216,8 +211,7 @@ void Sanitizer::check_swizzle64_operand(const IssueSite& site, const std::string
 }
 
 // ---------------------------------------------------------------------------
-// Same-word stores: which lane's word lands is not part of the
-// contract, so two lanes of one store naming one word is UB, diagnosed here.
+// Same-word stores
 // ---------------------------------------------------------------------------
 
 void Sanitizer::check_store_word_collision(
@@ -233,10 +227,7 @@ void Sanitizer::check_store_word_collision(
 }
 
 // ---------------------------------------------------------------------------
-// Shmem ownership. An outstanding engine command is modeled as owning shmem
-// byte ranges from its accepted issue until an existing completion event; a
-// conflicting access PANICS naming the owner and the wait that would have
-// ordered it.
+// Shmem ownership
 // ---------------------------------------------------------------------------
 
 const Sanitizer::ShmemOwner* Sanitizer::shmem_owner_overlapping(
@@ -314,9 +305,8 @@ std::string Sanitizer::shmem_race(
 
 void Sanitizer::check_simt_shmem_access(
     const IssueSite& site, const std::vector<uint32_t>& word_addresses, bool load) const {
-    // Issue-time check over every word of every round. An sts still conflicts
-    // with read-owners (it would change bytes an engine has yet to read); an
-    // lds only with write-owners.
+    // Over every word of every round. A write conflicts with read-owners too (it would change
+    // bytes an engine has yet to read), a load only with write-owners.
     for (const auto& owner : shmem_owners_) {
         if (load && !owner.write) continue;
         uint64_t first = std::numeric_limits<uint64_t>::max();
@@ -337,7 +327,7 @@ void Sanitizer::check_simt_shmem_access(
 }
 
 void Sanitizer::check_simt_mbar_rmw(const IssueSite& site, uint32_t address) const {
-    // The RMW writes both mbar words; checked at admission like sts.
+    // The RMW writes both mbar words.
     if (const auto* owner = shmem_owner_overlapping(address, address + 8ull, false)) {
         throw_issue_panic(site, shmem_race(
             opcode_name(site.inst.opcode) + " writes mbar", address, address + 8ull, *owner));
@@ -352,7 +342,6 @@ void Sanitizer::check_simt_mbar_probe(const IssueSite& site, uint32_t address) c
 }
 
 void Sanitizer::check_engine_mbar_rmw(uint64_t cycle, uint32_t address, bool complete_tx) const {
-    // An engine's RMW is admitted when it takes the free engine (SIMT ones at issue).
     if (const auto* owner = shmem_owner_overlapping(address, address + 8ull, false)) {
         throw_mbar_rmw_panic(cycle, address, shmem_race(
             std::string(complete_tx ? "engine complete_tx" : "engine mma.commit arrive") +
@@ -362,9 +351,7 @@ void Sanitizer::check_engine_mbar_rmw(uint64_t cycle, uint32_t address, bool com
 }
 
 // ---------------------------------------------------------------------------
-// Missing fence.sh / race. The shadow of
-// the SIMT shmem accesses that may still be travelling to the RAM, and the
-// check an engine command's footprint makes against it at accept.
+// Missing fence.sh / race
 // ---------------------------------------------------------------------------
 
 void Sanitizer::record_simt_shmem_issue(const IssueSite& site, SimtShmemHolder holder, uint32_t index,
@@ -385,7 +372,7 @@ void Sanitizer::record_simt_shmem_issue(const IssueSite& site, SimtShmemHolder h
     access.access_bytes = access_bytes;
     for (const auto& addresses : rounds) access.rounds.push_back({addresses, std::nullopt});
     simt_shmem_.push_back(std::move(access));
-    // A write that states no row spacing (record_mma_row_spacing).
+    // A write that states no row spacing forgets its words'.
     if (write) {
         for (const auto& addresses : rounds) {
             for (const auto address : addresses) forget_row_spacing(address, uint64_t{address} + access_bytes);
@@ -437,13 +424,9 @@ std::string Sanitizer::describe_simt_access(const SimtShmemAccess& access) {
 
 void Sanitizer::check_engine_footprint(const IssueSite& site, uint64_t issue_cycle, const std::string& label,
     uint64_t begin, uint64_t end, bool write, const ShmemOwner& claim) const {
-    // The issuing warp's own accesses first, then the other warps' ("shmem
-    // race"); the first conflicting access is reported. The warp issues in
-    // program order, so its access recorded (at its issue + 1) after the
-    // command's issue + 1 comes after the command: it touches bytes the
-    // command owns from now on, the race an access issued after the accept
-    // meets (check_simt_shmem_access, with its text); fence.sh would not
-    // order it. One issued before the command wants fence.sh between them.
+    // The issuing warp's own accesses first, then the other warps'. An access is recorded at its
+    // issue + 1, so one of this warp's recorded after the command's issue + 1 was issued after the
+    // command: it gets check_simt_shmem_access's text, because fence.sh would not order it.
     for (const bool own : {true, false}) {
         for (const auto& access : simt_shmem_) {
             if ((access.warp == site.warp) != own) continue;
@@ -473,12 +456,9 @@ void Sanitizer::check_engine_footprint(const IssueSite& site, uint64_t issue_cyc
 
 void Sanitizer::check_engine_barrier(
     const IssueSite& site, uint64_t issue_cycle, const std::string& label, uint32_t mbar) const {
-    // What the engine's complete_tx or arrive will find is whatever the RAM
-    // holds when it comes, and the accept-time peek of a TMA's barrier
-    // (pending_tma_completion_mbar) sees only the writes already granted. A
-    // write that makes the barrier must be at the RAM by the accept; an
-    // arrival need not (it is one of the phase's own events). A write the
-    // warp issues after the command is not this check's.
+    // A write that makes the barrier (an mbar.init, an sts, an atomic) must be at the RAM by the
+    // accept. An arrival need not: it is one of the phase's own events. A write the warp issues
+    // after the command is not this check's.
     const auto bytes = half_open(mbar, mbar + 8ull);
     for (const bool own : {true, false}) {
         for (const auto& access : simt_shmem_) {
@@ -573,8 +553,7 @@ void Sanitizer::check_complete_tx_phase(uint64_t cycle, uint32_t address, std::o
     std::optional<bool> meant = stated_parity != 0;
     std::string who = "the host completes phase " + std::to_string(stated_parity);
     if (tma_command.has_value()) {
-        // A TMA's: the phase its accept-time peek recorded (none: the
-        // descriptor was invalid at accept, and its own read panicked).
+        // A TMA's: the phase its accept-time peek recorded, if it recorded one.
         meant.reset();
         const auto record = std::find_if(tma_completion_phases_.begin(), tma_completion_phases_.end(),
             [&](const auto& entry) { return entry.first == *tma_command; });
@@ -618,9 +597,7 @@ void Sanitizer::record_tma_accept(
     descriptor_owner.issue_cycle = site.cycle;
     descriptor_owner.completion_mbar = completion_mbar;
 
-    // Nothing the engine will read may still be travelling
-    // to the RAM -- first the descriptor itself (an sts that wrote it needs a
-    // fence.sh), so the bytes decoded below are the ones the engine reads.
+    // The descriptor first, so that the bytes decoded below are the ones the engine will read.
     check_engine_footprint(site, issue_cycle, "tma #" + std::to_string(command) + " descriptor",
         descriptor_owner.begin, descriptor_owner.end, false, descriptor_owner);
 
@@ -634,8 +611,8 @@ void Sanitizer::record_tma_accept(
         descriptor.reset();
     }
 
-    // A swizzle64 tile's buffer is a multiple of its row spacing and of 64
-    // (src/layout.hpp). The machine shuffles by address whatever the buffer.
+    // A swizzle64 tile's buffer is a multiple of swizzle64_base_alignment (src/layout.hpp). The
+    // machine shuffles by address whatever the buffer.
     if (descriptor.has_value() && descriptor->layout == TileLayout::swizzle64) {
         const auto alignment = swizzle64_base_alignment(tma_swizzle64_row_bytes(*descriptor));
         if (shmem_address % alignment != 0) {
@@ -655,24 +632,13 @@ void Sanitizer::record_tma_accept(
         box.write = load;
         box.begin = static_cast<uint32_t>(std::min<uint64_t>(begin, std::numeric_limits<uint32_t>::max()));
         box.end = static_cast<uint32_t>(std::min<uint64_t>(end, std::numeric_limits<uint32_t>::max()));
-        // The box against SIMT accesses still travelling to the RAM: a load's
-        // placements write it, a store's source reads read it.
+        // The box against SIMT accesses still travelling to the RAM: a load's placements write
+        // it, a store's source reads read it.
         check_engine_footprint(site, issue_cycle, label, begin, end, load, box);
-        // A store reads its box: only a pending writer conflicts. A load
-        // writes it: every owner conflicts but an earlier TMA store's
-        // source, unless that store still checks its words' row spacing.
-        // The TMA walks one command at a time, oldest first (an earlier load's
-        // placements may still be on their way: a zero fill of this load
-        // could land before them, so an earlier load conflicts), and a
-        // store's walk ends at the grant of its last source read on A-read.
-        // This load's descriptor read is granted on A-read after that, and
-        // the load places nothing before its descriptor's words are back.
-        // Every shared-memory service reaches the RAM D cycles after its
-        // grant, so the store has sampled each source word before the
-        // load's first placement lands. A swizzle64 store checks the row
-        // spacing of the words it reads as it reads them
-        // (check_tma_store_source) against the shadow this accept rewrites:
-        // it keeps the conflict.
+        // A store reads its box: only a pending writer conflicts. A load writes it: every owner
+        // conflicts but an earlier TMA store's source, which the TMA (one command at a time,
+        // oldest first) has read before this load places anything. A swizzle64 store keeps the
+        // conflict: check_tma_store_source reads the shadow this accept rewrites.
         for (const auto& owner : shmem_owners_) {
             if (!(begin < owner.end && owner.begin < end) || (!load && !owner.write)) continue;
             if (load && owner.kind == ShmemOwnerKind::tma_store &&
@@ -693,12 +659,9 @@ void Sanitizer::record_tma_accept(
     check_engine_barrier(site, issue_cycle, name + " barrier", completion_mbar);
     shmem_owners_.push_back(descriptor_owner);
     if (data_owner.has_value()) shmem_owners_.push_back(*data_owner);
-    // Row spacing (record_mma_row_spacing). A swizzle64 tile is its span's
-    // words, each row's bytes shuffled inside the row: a load writes all of
-    // them with the stored row's bytes (its out-of-range elements are zero
-    // fills, written too). A store reads only its in-range elements' words:
-    // its spacing is recorded here and its source rounds are checked as they
-    // are granted (check_tma_store_source). A dense load states no spacing.
+    // Row spacing. A swizzle64 load writes every word of its span (zero fills included). A store
+    // reads only its in-range elements' words: its spacing is recorded here and its source
+    // rounds are checked as they are granted (check_tma_store_source). A dense load states none.
     if (data_owner.has_value()) {
         const auto [begin, end] = tma_shmem_span(*descriptor, shmem_address);
         if (descriptor->layout == TileLayout::swizzle64) {
@@ -721,10 +684,8 @@ void Sanitizer::record_tma_accept(
 
 void Sanitizer::record_tma_descriptor_read(
     uint64_t command, const TmaDescriptor& decoded, uint32_t shmem_address, bool load) {
-    // Nothing was travelling to the descriptor at accept (else the missing-
-    // fence / race check panicked) and it was read-owned since, so the engine
-    // must decode exactly what the sanitizer peeked. A mismatch is a
-    // sanitizer bug.
+    // Nothing was travelling to the descriptor at accept and it was read-owned since, so the
+    // engine decodes exactly what the sanitizer peeked. A mismatch is a sanitizer bug.
     std::erase_if(shmem_owners_, [&](const ShmemOwner& owner) {
         return owner.kind == ShmemOwnerKind::tma_descriptor && owner.command == command;
     });
@@ -773,7 +734,7 @@ void Sanitizer::check_tma_store_source(
     uint64_t cycle, uint64_t command, const std::vector<uint32_t>& word_addresses) const {
     const auto store = std::find_if(tma_store_spacings_.begin(), tma_store_spacings_.end(),
         [&](const TmaStoreSpacing& candidate) { return candidate.command == command; });
-    if (store == tma_store_spacings_.end()) return; // a dense source, or an invalid descriptor (the machine PANICs)
+    if (store == tma_store_spacings_.end()) return; // a dense source, or an invalid descriptor
     std::vector<uint32_t> words;
     words.reserve(word_addresses.size());
     for (const auto address : word_addresses) words.push_back(address / 4);
@@ -798,8 +759,7 @@ void Sanitizer::record_mma_accept(
         owner.warp = site.warp;
         owner.pc = site.pc;
         owner.issue_cycle = site.cycle;
-        // The port-B reads against SIMT writes still
-        // travelling to the RAM (an sts into the tile needs a fence.sh).
+        // The port-B reads against SIMT writes still travelling to the RAM.
         check_engine_footprint(site, issue_cycle, label, span->first, span->second, false, owner);
         if (const auto* other = shmem_owner_overlapping(span->first, span->second, true))
             throw_issue_panic(site, shmem_race(label, span->first, span->second, *other));
@@ -813,9 +773,7 @@ void Sanitizer::record_mma_accept(
     mma.warp = site.warp;
     mma.pc = site.pc;
     mma.issue_cycle = site.cycle;
-    // MMA after MMA is ordered by the engine queue (a later command's step
-    // waits for an earlier one's result on the same words); only SIMT
-    // transfers race it.
+    // MMA after MMA is ordered by the engine queue: only the accumulator transfers race it.
     for (const auto& owner : tmem_owners_) {
         if (owner.kind == TmemOwnerKind::mma || !tmem_overlap(owner.region, mma.region)) continue;
         throw_issue_panic(site, "tmem race: mma.async #" + std::to_string(command) + " on " +
@@ -891,9 +849,9 @@ void Sanitizer::record_mma_retired(uint64_t command) {
 // Tmem ownership
 // ---------------------------------------------------------------------------
 
-// Two regions overlap when they share a physical tmem word: pointers are
-// runtime values and may alias (a 64-row view over two 32-row results), so
-// nothing but the words decides. Both word lists are sorted.
+// Two regions overlap when they share a physical tmem word. Pointers are runtime values and may
+// alias (a 64-row view over two 32-row results), so nothing but the words decides. Both word
+// lists are sorted.
 bool Sanitizer::tmem_overlap(const TmemRegion& a, const TmemRegion& b) {
     auto i = a.words.begin();
     auto j = b.words.begin();
@@ -905,8 +863,8 @@ bool Sanitizer::tmem_overlap(const TmemRegion& a, const TmemRegion& b) {
     return false;
 }
 
-// "tmem 2048 (64 words per row) rows [0, 16) cols [8, 16)": the region as the
-// instruction named it, relative to its pointer.
+// "tmem 2048 (64 words per row) rows [0, 16) cols [0, 8)": the region as the instruction named
+// it, relative to its pointer.
 std::string Sanitizer::describe_tmem_region(const TmemRegion& region) {
     return "tmem " + std::to_string(region.pointer) + " (" + std::to_string(region.row_words) +
         " words per row) rows " + half_open(0, region.rows) + " cols " + half_open(0, region.columns);
@@ -954,10 +912,8 @@ void Sanitizer::release_tmem_owner(TmemOwnerKind kind, uint64_t id) {
 }
 
 void Sanitizer::check_acc_transfer_vs_mma(const IssueSite& site, const TmemRegion& region) const {
-    // Racing accepted MMA work is UB (cases 01/02): no ownership hardware
-    // exists, but the simulator has global knowledge and diagnoses it. An
-    // accepted MMA (queued or not) write-owns every word of its result until
-    // its last result retires; a transfer touching none of them is no race.
+    // An accepted MMA, queued or running, write-owns every word of its result until its last
+    // result retires.
     for (const auto& owner : tmem_owners_) {
         if (owner.kind == TmemOwnerKind::mma && tmem_overlap(owner.region, region)) {
             throw_issue_panic(site,
@@ -968,10 +924,8 @@ void Sanitizer::check_acc_transfer_vs_mma(const IssueSite& site, const TmemRegio
 }
 
 void Sanitizer::check_acc_transfer_overlap(const IssueSite& site, const TmemRegion& region, bool load) const {
-    // Transfer vs transfer: an acc.ld and an acc.st run in their own engines
-    // at the same time, so a load over a store still in flight (or the other
-    // way round) is a race. Two stores never overlap in time (one acc.st
-    // engine); two loads only read.
+    // Transfer against transfer: the acc.ld and acc.st engines run side by side and nothing
+    // orders them. Two loads only read.
     for (const auto& owner : tmem_owners_) {
         if (owner.kind == TmemOwnerKind::mma) continue;
         if (load && owner.kind == TmemOwnerKind::acc_ld) continue; // two readers
@@ -995,7 +949,7 @@ void Sanitizer::record_acc_transfer_accept(const IssueSite& site, bool load, con
     owner.depbar = depbar;
     tmem_owners_.push_back(owner);
     acc_transfer_in_engine_[load ? 0 : 1].push_back(owner.id);
-    // Row spacing (record_mma_row_spacing): S words per row.
+    // Row spacing: the region's words per row.
     if (load) {
         check_row_spacing(site, opcode_name(site.inst.opcode), true, region.words, region.row_words);
     } else {
@@ -1013,11 +967,11 @@ void Sanitizer::record_acc_transfer_final_beat(bool load) {
 }
 
 // ---------------------------------------------------------------------------
-// Clocked registers: at most one write per register per tick (src/machine/reg.hpp).
-// Only the tags live here; whether D was written is the register's own
-// mechanism.
+// Clocked registers: at most one write per register per tick (src/machine/reg.hpp)
 // ---------------------------------------------------------------------------
 
+// Only the first writer's tag lives here. Whether a register was already written this tick is
+// the register's own state (Clocked::note_write, src/machine/reg.hpp).
 void Sanitizer::record_register_write(uint32_t id, const char* tag) {
     register_writes_.emplace_back(id, tag);
 }
@@ -1040,10 +994,7 @@ void Sanitizer::panic_memory_ports(const std::string& name, const std::string& w
 }
 
 // ---------------------------------------------------------------------------
-// Boundary tripwire: an ordered ID's beats belong to its oldest outstanding
-// request, contiguous and in order. The placeholder controller cannot
-// violate this; a reordering controller that does panics here instead of
-// corrupting a register.
+// Boundary tripwire: an ordered read stream's beats belong to its oldest outstanding request
 // ---------------------------------------------------------------------------
 
 std::string Sanitizer::stream_name(uint32_t stream) const {

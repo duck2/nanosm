@@ -1,8 +1,12 @@
-// Global memory as the machine sees it: the memory controller. One request channel (the TMA
-// and the load / store unit share it), the controller's queue, the bus (one beat per DRAM
-// tick, with its turnaround) and the write acknowledgements. This is part 1 of the memory
-// front end described at the top of src/machine/lsu.cpp.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// Global memory as the machine sees it: the request channel the TMA and the load / store unit
+// share, and the memory controller (its queue, the bus, the write acknowledgements).
+// The controller is a placeholder outside the SM, and its state is its own. It takes in at
+// most one sector request a core cycle. It gives out a read's beats into the ingress FIFO, in
+// request order within a stream, and one acknowledgement per write. A read is ready for the
+// bus gmem.latency_dram_ticks after its request, a write at once, and a write's
+// acknowledgement comes that many ticks after its last beat.
+// Its clock is the DRAM's: a core cycle holds zero, one or several DRAM ticks.
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -16,23 +20,18 @@
 namespace nanosm {
 
 // ---------------------------------------------------------------------------
-// 1. The placeholder controller and the request channel
+// The placeholder controller and the request channel
 // ---------------------------------------------------------------------------
 
+// The sectors the controller holds: its queue's and the one on the bus.
 std::size_t Machine::gmem_outstanding_sectors() const {
     return gmem_queue_.size() + (gmem_bus_.has_value() ? 1 : 0);
 }
 
-// The gmem request channel (its one select). One request per core cycle,
-// accepted only while the controller queue has room (request-ready; the
-// entry in bus service counts). The TMA asks first unless it was granted
-// last and the LSU has a request too: they alternate, and a client with
-// nothing to send never holds the other back. Within the TMA, a store sector
-// at the egress request pointer goes before the walker's next read (its data
-// is waiting and holds a credit). The LSU then sees the channel as the TMA
-// left it (the request pointer past a TMA write granted now, one entry less
-// of queue room). Request ids are assigned in the fixed order TMA write,
-// walker sector, LSU.
+// The request channel's decision: at most one request a core cycle, and only while the
+// controller has room (gmem.queue_sectors, the sector on the bus counted). The TMA and the LSU
+// alternate when both ask. Of the TMA's two, a store's write at the egress request pointer
+// goes before the walker's read.
 Machine::RequestChannel Machine::select_request_channel(const TmaRequests& tma, const LsuRequestWant& lsu) {
     using Sector = TmaWalkerPlan::Sector;
     RequestChannel channel;
@@ -47,14 +46,12 @@ Machine::RequestChannel Machine::select_request_channel(const TmaRequests& tma, 
         channel.granted = GmemClient::tma;
         channel.walker_proceeds = true;
     }
-    // (A zero fill needs no request channel: it goes when the placement
-    // tickets' write port is free, step_tma; a store sector goes on its
-    // A-read grant.)
+    // A zero fill and a store sector's source read do not use the channel (apply_tma_walker).
 
     const auto* lsu_command = lsu_request_candidate(channel.tma_write);
     const bool ready_after = outstanding + (channel.granted.has_value() ? 1 : 0) < config_.gmem_queue_sectors;
     if (lsu_command != nullptr) {
-        if (!ready_after) { // request-ready low
+        if (!ready_after) { // the controller has no room
             ++trace_->lsu_counters().lsu_request_wait_cycles;
             ++lsu_phases_[lsu_command->id].request_wait;
         } else if (!channel.granted.has_value()) {
@@ -67,10 +64,8 @@ Machine::RequestChannel Machine::select_request_channel(const TmaRequests& tma, 
     return channel;
 }
 
-// The requests the channel decision lets through this cycle, with their ids
-// assigned in the fixed order TMA write, walker sector, LSU (ids appear in
-// traces, so their order must not depend on anything else; a zero fill takes
-// its id after these, when it goes in step_tma).
+// Builds the request the channel accepted and gives it its id. A zero fill takes its id later
+// in the cycle (apply_tma_walker): ids appear in traces, so that order must not change.
 void Machine::assign_channel_requests(RequestChannel& channel, const TmaRequests& tma) {
     if (channel.tma_write) {
         const auto* slot = egress_request_slot(false);
@@ -86,17 +81,14 @@ void Machine::assign_channel_requests(RequestChannel& channel, const TmaRequests
     if (channel.granted == GmemClient::lsu) accept_lsu_request(channel);
 }
 
-// The request channel's arbitration register: the client whose request the
-// channel accepts now (at most one a cycle); held when it accepts none.
+// The request channel's arbitration register: the client whose request was accepted last.
 void Machine::drive_request_channel(const Wires& w) {
     if (!w.channel.accepted.has_value()) return;
     const auto client = *w.channel.granted;
     if (client != request_channel_last_.cur()) request_channel_last_.set_next(client, "drive_request_channel");
 }
 
-// The TMA walker's sector read. Its run is its read record, at the TMA
-// stream's tail; the data returns through the ingress FIFO and the TMA sector
-// register.
+// The TMA walker's sector read, as a request. Its run is its read record on the TMA stream.
 void Machine::accept_tma_read(RequestChannel& channel, const TmaWalkerPlan& plan) {
     GmemSectorRequest request;
     request.id = channel.walker_id;
@@ -112,9 +104,8 @@ void Machine::accept_tma_read(RequestChannel& channel, const TmaWalkerPlan& plan
     channel.accepted = std::move(request);
 }
 
-// The LSU command's next request: a store's write from the egress request
-// pointer (a scatter takes a free-ID tag), or a read on the ordered LSU
-// stream with its read record.
+// The LSU command's next request: a store's write from the egress request pointer (a scalar
+// store's takes a tag), or a read on the LSU stream with its read record.
 void Machine::accept_lsu_request(RequestChannel& channel) {
     const auto& command = *find_lsu_command(channel.lsu_command);
     channel.lsu_id = next_gmem_request_id_++;
@@ -128,9 +119,7 @@ void Machine::accept_lsu_request(RequestChannel& channel) {
         channel.accepted = write_request(*slot, GmemClient::lsu, channel.lsu_id, tag);
         channel.accepted->ack_record = command.ack_record;
     } else {
-        // Every LSU read rides the one ordered LSU read stream: its data
-        // returns in request order, which is command admission order, so the
-        // one load buffer passes from a command to the next.
+        // Every LSU read is on the one LSU stream: the load buffer takes data in request order.
         channel.accepted = lsu_read_request(command, channel.lsu_id);
         sanitizer_.record_ordered_request(lsu_stream, channel.lsu_id);
         const auto& sector = command.sectors.at(command.requests_emitted);
@@ -151,12 +140,10 @@ void Machine::accept_lsu_request(RequestChannel& channel) {
     }
 }
 
-// Which queue entry goes on the bus next. The placeholder serves the queue
-// front (global acceptance order), which honors the boundary contract: in
-// order and non-interleaved within a read ID, free across IDs. Selection is
-// by entry, and an entry's beats are contiguous, so beats of different IDs
-// never interleave within a sector. Writes are never reordered (their data
-// waits in egress FIFO order). The test orders exist to exercise the SM side.
+// Which queue entry goes on the bus next: the front, when its ready tick has come. That is
+// stricter than what the SM relies on (reads in request order within a stream, a sector's
+// beats together, writes never reordered: their data waits in egress FIFO order). The other
+// orders are test seams (ControllerTestOrder, machine.hpp).
 std::optional<std::size_t> Machine::select_controller_entry() const {
     if (gmem_queue_.empty()) return std::nullopt;
     const auto servable = [&](const GmemSectorRequest& entry) {
@@ -198,12 +185,10 @@ std::optional<std::size_t> Machine::select_controller_entry() const {
     return std::nullopt;
 }
 
-// The controller's core cycle (it is outside the SM; its queue, bus and B
-// channel are its own state). The request the channel accepted now enters
-// its queue and may go on an idle bus in this same cycle (bypass (g)). Then
-// its DRAM ticks: acks, bus start, one beat each. Its effects on the SM are
-// wires: beats into the ingress FIFO, slots out of the egress FIFO, write
-// acks (TMA credits, free-ID tags, LSU completions).
+// The controller's part of one core cycle: the accepted request enters its queue (and may go
+// on an idle bus this same cycle), then this cycle's DRAM ticks run. A core cycle holds
+// gmem.dram_clock_hz / core.clock_hz ticks, the remainder carried in dram_phase_: zero, one or
+// several.
 void Machine::step_gmem_controller(Wires& w) {
     if (w.channel.accepted.has_value()) {
         if (gmem_outstanding_sectors() >= config_.gmem_queue_sectors) {
@@ -231,16 +216,10 @@ void Machine::step_gmem_controller(Wires& w) {
     }
 }
 
-// One DRAM tick: deliver due write acks, start the next entry on an idle bus,
-// move one beat. A read beat needs return-ready: room in the ingress FIFO,
-// counting its start-of-cycle occupancy (Q) plus the beats the bus already
-// wrote this cycle, and not subtracting this cycle's pops. Room a pop frees
-// is reusable from the next cycle whatever lsu.ingress_latency_cycles is
-// (that field sets only when a written beat becomes readable): a fixed,
-// conservative capacity convention. Without return-ready the controller
-// holds the beat in its entry and the bus waits.
-// A write beat comes from the egress data FIFO's head slot, whose data has
-// been complete and readable since its request.
+// One DRAM tick: deliver the write acknowledgements due, start the next entry on an idle bus,
+// move one beat. A read beat needs room in the ingress FIFO, counted from its occupancy at the
+// cycle's start plus the beats already written this cycle: room a pop frees this cycle counts
+// from the next. Without room the beat is held and the bus waits.
 void Machine::tick_gmem_controller(Wires& w, bool& return_ready_low) {
     deliver_write_acks(w);
     const auto head = w.controller.egress_slots_freed; // the data FIFO's head, after this cycle's pops
@@ -254,10 +233,9 @@ void Machine::tick_gmem_controller(Wires& w, bool& return_ready_low) {
     };
     if (!gmem_bus_.has_value()) {
         auto selected = select_controller_entry();
-        // The data bus is one bidirectional bus: between the last data beat
-        // one way and the first beat the other way it stays idle for at least
-        // gmem.turnaround_dram_ticks ticks (ticks it was idle anyway count).
-        // The entry simply waits at the head of the controller's queue.
+        // One bus, one direction at a time: between the last beat one way and the first beat
+        // the other way it is idle for at least gmem.turnaround_dram_ticks (ticks it was idle
+        // anyway count).
         if (selected.has_value() && gmem_last_beat_tick_.has_value() &&
             gmem_queue_[*selected].load != gmem_last_beat_load_ &&
             dram_tick_ - *gmem_last_beat_tick_ <= config_.gmem_turnaround_dram_ticks) {
@@ -266,9 +244,8 @@ void Machine::tick_gmem_controller(Wires& w, bool& return_ready_low) {
         }
         if (selected.has_value()) {
             const auto entry = gmem_queue_.begin() + static_cast<std::ptrdiff_t>(*selected);
-            // A turn is counted when the entry of the other direction starts
-            // on the bus, whether it waited for the turnaround or the bus had
-            // been idle long enough anyway.
+            // A turn is counted when an entry of the other direction starts on the bus, whether
+            // or not it waited for the turnaround.
             if (gmem_last_beat_tick_.has_value() && entry->load != gmem_last_beat_load_) {
                 ++trace_->lsu_counters().gmem_bus_turns;
             }
@@ -304,10 +281,11 @@ void Machine::tick_gmem_controller(Wires& w, bool& return_ready_low) {
     if (request.load) {
         const uint64_t capacity =
             static_cast<uint64_t>(config_.lsu_ingress_sectors) * config_.gmem_sector_bytes;
+        // In bytes: the FIFO counts 4-byte words, a beat's size is bytes.
         uint64_t occupied = 4 * ingress_.count();
         for (const auto& beat : w.controller.ingress_beats) occupied += beat.bytes.size();
         if (occupied + size > capacity) {
-            if (!return_ready_low) { // return-ready low: hold the beat
+            if (!return_ready_low) { // counted once a core cycle
                 return_ready_low = true;
                 ++trace_->lsu_counters().lsu_ingress_full_cycles;
             }
@@ -354,10 +332,9 @@ uint32_t Machine::write_acks_in_flight_max(uint32_t extra_dram_ticks) const {
     return static_cast<uint32_t>((window + per_sector - 1) / per_sector + 1);
 }
 
-// One write contract for every client: the data went on the bus
-// beat by beat; the acknowledgement comes gmem.latency_dram_ticks after the
-// last beat, and only then is the TMA's credit returned or the LSU store's
-// record counted down.
+// A write's last beat has left the bus. Its acknowledgement comes gmem.latency_dram_ticks
+// later (DRAM ticks), the same for the TMA and the LSU, and only then is the TMA's credit
+// returned or the store's record counted down.
 void Machine::finish_gmem_write(GmemSectorRequest request) {
     WriteAck ack;
     ack.dram_tick = dram_tick_ + config_.gmem_latency_dram_ticks;
@@ -368,18 +345,16 @@ void Machine::finish_gmem_write(GmemSectorRequest request) {
     if (ack.client == GmemClient::lsu && request.stream >= config_.lsu_read_streams)
         ack.tag = request.stream - config_.lsu_read_streams;
     pending_write_acks_.push_back(ack);
-    // The B channel's size (machine.hpp, gmem_queue_): one ack per write
-    // sector whose last beat is less than the latency old.
+    // At most one acknowledgement per write sector whose last beat is less than the latency old.
     if (pending_write_acks_.size() > write_acks_in_flight_max(0)) {
         throw SimError("internal: more write acknowledgements pending than writes can be in flight");
     }
 }
 
-// Acks due now. A TMA ack returns its sector credit and counts one off its
-// store's record (tma_store_records_); an LSU ack returns its scatter tag and
-// counts one off its store's record (store_acks_). A store whose record
-// reaches none owed (a TMA store's: once walked) completes in the next cycle,
-// its depbar counting down then.
+// The acknowledgements due this tick. A TMA's returns its sector credit and counts one off its
+// store's record (tma_store_records_). An LSU's returns its tag, if it has one, and counts one
+// off its store's record (store_acks_). A store whose record owes none completes the next
+// cycle (complete_stores, complete_tma_stores).
 void Machine::deliver_write_acks(Wires& w) {
     while (!pending_write_acks_.empty() && pending_write_acks_.front().dram_tick <= dram_tick_) {
         const auto ack = pending_write_acks_.front();

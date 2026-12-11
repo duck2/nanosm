@@ -90,7 +90,7 @@ TEST(Urf, uniform_arithmetic_and_moves) {
 TEST(Urf, write_and_read_timing) {
     const auto& profile = canonical_profile();
     require(nanosm::issue_to_urf_port(profile) == 3 && nanosm::issue_to_urf_visible(profile) == 5,
-        "the canonical URF timing is L 3, visible from issue + 5");
+        "the canonical URF write port and visibility distances");
     const auto scheduled = qtx_program(R"(
         umov  ur1, 7
         uaddi ur2, ur1, 1
@@ -280,7 +280,7 @@ TEST(Urf, profile_fields) {
     require(canonical.urf_registers == 32 && canonical.urf_read_latency_cycles == 1 &&
             canonical.urf_write_depth_cycles == 1 && canonical.urf_alu_latency_cycles == 1 &&
             canonical.urf_issue_to_port_cycles == 3, "canonical URF fields");
-    require(nanosm::urf_longest_writer_path(canonical) == 3, "canonical writer path: 1 + max(1 + 1, 2)");
+    require(nanosm::urf_longest_writer_path(canonical) == 3, "the canonical longest uniform writer path");
     const auto rejected = [](const nanosm::DeviceProfile& profile, const std::string& needle, const std::string& what) {
         expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(profile); }, {needle}, what);
     };
@@ -301,14 +301,14 @@ TEST(Urf, profile_fields) {
     padded.urf_issue_to_port_cycles = 4;
     const auto source = std::string("umov ur1, 7\nuaddi ur2, ur1, 1\nhalt\n");
     require(qtx_program(source, padded).instructions[0].control.stall == 5,
-        "L 4: a dependent uniform reader is not 5 cycles later");
+        "L 4: qtxc's stall before a dependent uniform reader");
     nanosm::Machine machine(padded, compile(source, padded), launch_warps(1), {.timeline = true});
     machine.run(20000);
     require(machine.read_ureg(0, 2) == 8, "L 4: wrong value");
     const auto writes = ur_writes(machine);
     const auto umov = issues_named(machine, "umov");
     require(writes.size() == 2 && umov.size() == 1 && writes[0].cycle == umov[0].cycle + 4,
-        "L 4: the write was not presented at issue + 4");
+        "L 4: the write was not presented at issue + L");
 }
 
 // The trace: one "UR write" instant per uniform write, with the register and value, and the
@@ -396,7 +396,7 @@ TEST(Urf, uniform_compare_values) {
 TEST(Urf, uniform_compare_loop_and_timing) {
     const auto& profile = canonical_profile();
     require(nanosm::issue_to_uniform_predicate_visible(profile) == 4,
-        "the canonical usetp predicate is not in the file from issue + 4");
+        "the canonical distance from a usetp's issue to its predicate in the file");
     const std::string source = R"(
         umov  ur1, 0
         umov  ur2, 0
@@ -408,8 +408,8 @@ TEST(Urf, uniform_compare_loop_and_timing) {
         halt
     )";
     const auto scheduled = qtx_program(source, profile);
-    require(scheduled.instructions.at(3).control.stall == 4, "qtxc: uniform write -> usetp is not 4 cycles");
-    require(scheduled.instructions.at(4).control.stall == 3, "qtxc: usetp -> bra.uni is not 3 cycles");
+    require(scheduled.instructions.at(3).control.stall == 4, "qtxc: the stall from a uniform write to a usetp");
+    require(scheduled.instructions.at(4).control.stall == 3, "qtxc: the stall from a usetp to its bra.uni");
     const auto kernel = compile(source);
     require(kernel.register_count == 0, "the uniform loop allocated vector registers");
     nanosm::Machine machine(profile, kernel, launch_warps(1), {.timeline = true});
@@ -417,9 +417,9 @@ TEST(Urf, uniform_compare_loop_and_timing) {
     require(machine.read_ureg(0, 1) == 10 && machine.read_ureg(0, 2) == 30, "the uniform loop ran the wrong count");
     const auto compares = issues_named(machine, "usetp.lt.u32");
     const auto branches = issues_named(machine, "bra.uni");
-    require(compares.size() == 10 && branches.size() == 10, "ten iterations: ten compares and ten branches");
+    require(compares.size() == 10 && branches.size() == 10, "a compare and a branch for each iteration");
     for (std::size_t i = 0; i < compares.size(); ++i) {
-        require(branches[i].cycle == compares[i].cycle + 3, "a bra.uni did not issue 3 cycles after its usetp");
+        require(branches[i].cycle == compares[i].cycle + 3, "a bra.uni did not issue at qtxc's distance after its usetp");
     }
 }
 

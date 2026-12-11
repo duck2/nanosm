@@ -71,8 +71,8 @@ int32_t sign_extended(uint64_t word, unsigned bits) {
     return static_cast<int32_t>((field ^ sign) - sign);
 }
 
-// The registers of the operands in `file` the instruction reads (src0, src1,
-// src2), each register of a wide operand; a tma's coordinates after the rest.
+// The registers of the operands in `file` the instruction reads (src0, src1, src2), each
+// register of a wide operand. A tma's coordinates come after the rest.
 std::vector<uint8_t> sources_in(const Instruction& inst, RegisterFile file) {
     const auto& form = form_info(inst.opcode);
     const auto registers = registers_of(inst);
@@ -337,8 +337,8 @@ std::string format_instruction(
         case 'A': out << mma_operand(inst.src0, true); break;
         case 'B': out << mma_operand(inst.src1, false); break;
         case 'x':
-            // A small value as a number (addresses, counts); any other word as
-            // its 32 bits in hex (a float constant, a mask).
+            // A small value as a number (addresses, counts), any other word as its 32 bits in
+            // hex (a float constant, a mask).
             if (inst.imm >= encoding::immediate_min && inst.imm <= encoding::immediate_max) {
                 out << inst.imm;
             } else {

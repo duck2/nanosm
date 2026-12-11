@@ -1,22 +1,7 @@
-// Divergence lowering (src/qtxc/). An author writes divergent branches (`@p bra L`) and no
-// `ssy` / `sync`; this pass finds the four shapes such branches may make and writes the
-// stack operations (docs/qtx.md "Divergent branches"; kernels/diverge.qtx is one by hand):
-//
-//   if                   @p bra JOIN / arm / JOIN:
-//                        -> ssy JOIN / @p bra S / arm / S: sync / JOIN:
-//   if / else            @p bra T / arm / bra JOIN / T: arm / JOIN:
-//                        -> ssy JOIN / @p bra T / arm / sync / T: arm / sync / JOIN:
-//   loop, bottom test    HEAD: body / @p bra HEAD / DONE:
-//                        -> ssy DONE (on the way in) / HEAD: body / @p bra HEAD / sync / DONE:
-//   loop, top or middle  HEAD: .. / @p bra DONE / .. / bra HEAD / DONE:
-//                        -> ssy DONE (on the way in) / HEAD: .. / @!p bra B / sync / B: .. / bra HEAD / DONE:
-//
-// A loop may have several ways out, of both kinds, all to one place; it has one way in. The
-// shapes nest. Anything else is refused with the author's line.
-//
-// Three steps: recognise a tree of regions on the author's instructions, which are not
-// touched; check the divergence stack depth the tree needs; write the lowered instructions
-// once. Every inserted `sync` carries the exact places it can go (IrInst::sync_labels).
+// Divergence lowering. An author writes divergent branches (`@p bra L`) and no `ssy` / `sync`.
+// This pass recognises the four shapes such branches may make (docs/qtx.md "Divergent branches"),
+// checks the divergence stack depth they need and writes the stack operations. Every `sync` it
+// writes carries the exact places it can go (IrInst::sync_labels).
 
 #include "qtxc/internal.hpp"
 
@@ -81,14 +66,12 @@ enum class Kind : uint8_t { kernel, if_then, if_else, loop };
 
 // Where a region's ssy stands.
 enum class Ssy : uint8_t {
-    before,      // right before an instruction, after its labels, so whatever comes to that
-                 // instruction runs the ssy first: an if's branch, or the one jump into a loop
-    entry,       // at a loop's entry instruction, ahead of its labels: the line above (or the
-                 // kernel's start) runs into the ssy, and the loop's own jumps to the entry
-                 // pass it by (so does a branch to the entry in code that cannot be reached)
-    entry_named, // the same, for a loop entered any other way (by a conditional jump; from a
-                 // region that ends at the entry; by a branch of the region it sits in): what
-                 // refers to the entry instruction from outside the loop is pointed at the ssy
+    before,      // right before an instruction, after its labels: whatever comes to that
+                 // instruction runs the ssy first (an if's branch, or the one jump into a loop)
+    entry,       // at a loop's entry instruction, ahead of its labels: the line above runs into
+                 // the ssy and the loop's own jumps to the entry pass it by
+    entry_named, // the same, for a loop entered any other way: what refers to the entry
+                 // instruction from outside the loop is pointed at the ssy
 };
 
 struct LoopExit {
@@ -104,9 +87,9 @@ struct Region {
     Kind kind = Kind::kernel;
     uint32_t scope = 0;                // the scope it sits in
     uint32_t depth = 0;                // divergence stack entries in use where it starts
-    std::size_t br = 0;                // its per-lane branch (a loop's first way out); messages name it
+    std::size_t br = 0;                // its per-lane branch (a loop's first way out)
     std::size_t jump = 0;              // if / else: the `bra JOIN` that closes the first arm
-    std::size_t end = 0;               // where its lanes are together again: the join, or where a loop leaves to
+    std::size_t end = 0;               // where its lanes meet again: the join, or a loop's exit
     Ssy ssy = Ssy::before;
     std::size_t ssy_at = 0;            // the instruction the ssy goes in front of
     std::vector<LoopExit> exits = {};  // loop: its ways out
@@ -120,16 +103,17 @@ struct Recognizer {
     const BlockLoops& loops;
     std::vector<Region> regions{Region{}};
     std::vector<uint32_t> scope; // per instruction: the innermost scope recognised around it so far
-    std::vector<uint32_t> owner; // per instruction: the finished region it is inside, or the region it is a
-                                 // branch of (an if's branch, a loop's way out); 0 if neither
-    std::vector<bool> loop_exit; // per instruction: a way out of a recognised loop (in whose body scope it stays)
+    std::vector<uint32_t> owner; // per instruction: the finished region it is inside, or the region
+                                 // whose branch it is (an if's branch, a loop's way out), or 0
+    std::vector<bool> loop_exit; // per instruction: a way out of a recognised loop (it stays in the
+                                 // loop's body scope)
 
     Recognizer(const IrProgram& program, const Cfg& c, const BlockLoops& l)
         : ir(program), cfg(c), loops(l), scope(program.insts.size(), 0), owner(program.insts.size(), 0),
           loop_exit(program.insts.size(), false) {}
 
-    // An if holds two stack entries while its first arm runs and one while its second does;
-    // a loop holds one while its body runs.
+    // An if holds two stack entries while its first arm runs and one while its second does.
+    // A loop holds one while its body runs.
     uint32_t add(Region r) {
         const auto& outer = regions[r.scope / 2];
         r.depth = outer.depth + (outer.kind == Kind::kernel ? 0 : outer.kind == Kind::loop || r.scope % 2 == 1 ? 1 : 2);
@@ -160,7 +144,7 @@ struct Recognizer {
 
     // A loop is lowered when lanes can leave it one by one: some way out of it is a per-lane
     // branch. It is lowered from the scope that holds all of it. (That scope may be its own
-    // body, once it is recognised; its ways out are marked by then, and it is not taken again.)
+    // body, once it is recognised: its ways out are marked by then, and it is not taken again.)
     bool lowered_from(const BlockLoop& loop, uint32_t s) const {
         bool lanes_leave = false;
         for (const auto u : members(loop)) {
@@ -259,10 +243,9 @@ struct Recognizer {
         for (const auto u : body) owner[u] = id;
     }
 
-    // An arm is the instructions [first, stop) that one group of lanes runs alone; its lanes
-    // stop at `stop`. For the first arm of an if / else that is the `bra JOIN`, which belongs
-    // to the if and is reached only from the arm: [first, past) takes it in. For an arm
-    // that stops at the join, past == stop.
+    // The instructions [first, stop) that one group of lanes runs alone. The first arm of an if /
+    // else stops at its `bra JOIN`, which belongs to the if: [first, past) takes it in. An arm
+    // that stops at the join has past == stop.
     struct Arm {
         std::size_t first = 0;
         std::size_t stop = 0;
@@ -343,7 +326,7 @@ struct Recognizer {
         std::fill(owner.begin() + br, owner.begin() + regions[id].end, id);
     }
 
-    // Recognises the regions that sit directly in scope `s`, in the author's order; each
+    // Recognises the regions that sit directly in scope `s`, in the author's order. Each
     // recognises what sits inside it. `arm_end`: where the arm ends, if `s` is an if's arm.
     void recognize_scope(uint32_t s, std::optional<std::size_t> arm_end) {
         for (std::size_t i = 0; i < ir.insts.size(); ++i) {
@@ -359,7 +342,7 @@ struct Recognizer {
 
 // ---- Step 2: check the stack depth ----
 
-// Every region needs two entries at its deepest: an if's ssy and its branch; a loop's ssy
+// Every region needs two entries at its deepest: an if's ssy and its branch, or a loop's ssy
 // and, for a moment as lanes leave, a way out's branch.
 void check_depth(const IrProgram& ir, const DeviceProfile& profile, const std::vector<Region>& regions) {
     for (std::size_t id = 1; id < regions.size(); ++id) {
@@ -373,19 +356,6 @@ void check_depth(const IrProgram& ir, const DeviceProfile& profile, const std::v
 }
 
 // ---- Step 3: write the lowered instructions ----
-//
-// In front of an author's instruction i there may now stand, in this order:
-//     the closing sync of each if that ends at i, innermost first;
-//     the ssy of a loop whose entry i is (Ssy::entry, Ssy::entry_named);
-//     and, at i's labels, the ssy of an if whose branch i is, or of a loop that the jump i
-//     enters (Ssy::before).
-// A reference to i (an author's branch, an inserted ssy, a target of an inserted sync)
-// means one of them, by where it is made from:
-//     inside the last arm of an if that ends at i: that if's closing sync (the innermost);
-//     else, outside a loop whose Ssy::entry_named stands at i: that ssy;
-//     else i's labels.
-// Author labels stay on their instructions. An inserted instruction that is referred to
-// gets a label named after the author's label in the reference.
 
 // An ssy or sync written for the per-lane branch `br`.
 IrInst inserted(
@@ -401,6 +371,10 @@ IrInst inserted(
     return inst;
 }
 
+// Writes the lowered program over ir.insts. In front of an author's instruction it puts, in this
+// order: the closing sync of each if that ends there (innermost first), the ssy of a loop whose
+// entry it is, then, at the instruction's labels, an Ssy::before ssy. `landing` picks which of
+// them a reference to the instruction means, by the scope it is made from.
 void emit(IrProgram& ir, const std::vector<Region>& regions, const std::vector<uint32_t>& scope) {
     const std::size_t n = ir.insts.size();
     const auto label = [&](int32_t k) -> AssemblyLabel& { return ir.labels[static_cast<std::size_t>(k)]; };
@@ -426,12 +400,12 @@ void emit(IrProgram& ir, const std::vector<Region>& regions, const std::vector<u
         const LoopExit* way_out = nullptr; // set if this is a loop's way out
     };
     std::vector<Site> site(n);
-    std::vector<int32_t> first_label(n + 1, -1); // the first of the author's labels on each instruction
+    std::vector<int32_t> first_label(n + 1, -1); // the first author label on each instruction
     for (std::size_t k = ir.labels.size(); k-- > 0;) {
         first_label[ir.labels[k].instruction_index] = static_cast<int32_t>(k);
     }
     // A label on each region's end, for its ssy and syncs to name: the one its own branch
-    // names; for a loop left only by falling out of bottom tests, any label there, or a new one.
+    // names. For a loop left only by falling out of bottom tests, any label there, or a new one.
     std::vector<int32_t> end_label(regions.size(), -1);
     for (auto id = static_cast<uint32_t>(regions.size()); id-- > 1;) {
         const auto& r = regions[id];
@@ -453,9 +427,12 @@ void emit(IrProgram& ir, const std::vector<Region>& regions, const std::vector<u
     const std::size_t on_author_instructions = ir.labels.size();
 
     std::vector<IrInst> out;
-    std::vector<uint32_t> from;                         // the scope each output instruction refers from
-    std::vector<std::size_t> now(n + 1, 0);             // where each author instruction's labels are in `out`
-    std::vector<std::size_t> stands(regions.size(), 0); // where an if's closing sync / a loop's entry ssy is in `out`
+    // The scope each output instruction refers from.
+    std::vector<uint32_t> from;
+    // Where each author instruction's labels are in `out`.
+    std::vector<std::size_t> now(n + 1, 0);
+    // Where an if's closing sync or a loop's entry ssy is in `out`.
+    std::vector<std::size_t> stands(regions.size(), 0);
     const auto put = [&](IrInst inst, uint32_t s) {
         out.push_back(std::move(inst));
         from.push_back(s);
@@ -478,7 +455,8 @@ void emit(IrProgram& ir, const std::vector<Region>& regions, const std::vector<u
 
         IrInst inst = ir.insts[i];
         if (at.closes_first_arm != 0) {
-            // The first arm of an if / else is done: its sync goes on to the second arm, then the join.
+            // The first arm of an if / else is done: its sync goes on to the second arm, then the
+            // join.
             const auto& r = regions[at.closes_first_arm];
             put(inserted(ir, r.br, Opcode::sync, -1, {ir.insts[r.br].target_label, inst.target_label}), r.scope);
         } else if (at.way_out != nullptr) {
@@ -505,7 +483,8 @@ void emit(IrProgram& ir, const std::vector<Region>& regions, const std::vector<u
         while (s != outer && s / 2 != 0) s = regions[s / 2].scope;
         return s == outer;
     };
-    std::vector<int32_t> label_on(regions.size(), -1); // the label invented for the instruction at stands[id]
+    // The label invented for the instruction at stands[id].
+    std::vector<int32_t> label_on(regions.size(), -1);
     const auto landing = [&](uint32_t s, int32_t written) {
         if (written < 0 || static_cast<std::size_t>(written) >= on_author_instructions) return written;
         const auto& at = site[label(written).instruction_index];

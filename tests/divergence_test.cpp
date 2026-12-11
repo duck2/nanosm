@@ -150,7 +150,7 @@ K:      stg [r3 + 0], r2
         halt
     )");
     require_lanes(gmem_lanes(*run.machine, 0), 13, "lane result");
-    require_eq(run.peak_depth, 1, "peak depth (1: the ssys' only)");
+    require_eq(run.peak_depth, 1, "peak depth (the ssys' entries only)");
     require(run.masks == std::vector<uint64_t>{0xffff}, "the mask changed:" + describe_masks(run.masks));
     for (const uint32_t pc : {48u, 56u, 112u, 120u}) {
         require(issued_at(*run.machine, pc).empty(), "an arm no lane takes ran (pc " + std::to_string(pc) + ")");
@@ -235,7 +235,7 @@ TEST(Divergence, write_masks_are_lane_write_enables) {
             require(machine.read_shmem_u32(512 + 4 * lane) == (odd ? 0xbeefu : 0x55u), what + ": @!p0 sts");
             require(machine.read_reg(0, lane, 21) == (odd && lane < 8 ? 1u : 0u), what + ": mask 0xff AND @p0");
         }
-        require_eq(machine.trace().summary().lsu_sectors, 16, "gmem requests (8 + 8)");
+        require_eq(machine.trace().summary().lsu_sectors, 16, "gmem requests (the odd lanes of the load and of the store)");
     }
     {
         // Register and predicate writers under a partial mask. Branches bring the predicates out.
@@ -313,7 +313,7 @@ B:          halt
             require(machine.read_shmem_u32(512 + 4 * lane) == (active ? 0x55u : 0xbeefu), what + ": sts");
         }
         const auto& summary = machine.trace().summary();
-        require_eq(summary.lsu_sectors, 8, "gmem requests (4 for the load and 4 for the store)");
+        require_eq(summary.lsu_sectors, 8, "gmem requests (the active lanes of the load and of the store)");
         require_eq(summary.lsu_useful_bytes, 32, "useful bytes");
     }
 }
@@ -361,7 +361,7 @@ TEST(Divergence, timing_ignores_the_write_mask) {
         }
         const auto ldg = issues_named(machine, "ldg");
         const auto addi = issues_named(machine, "addi");
-        require(ldg.size() == 1 && addi.size() == 3, "the ldg and the three addis did not issue once each");
+        require(ldg.size() == 1 && addi.size() == 3, "the ldg and the addis did not issue once each");
         require(addi[1] == ldg[0] + 2 + nanosm::depbar_zero_to_issue,
             "the ldg's consumer issued " + std::to_string(addi[1] - ldg[0]) + " cycles after it");
     }
@@ -406,7 +406,7 @@ TEST(Divergence, timing_ignores_the_write_mask) {
         require(ex2.size() == 2 && addi.size() == 2, "the region's instructions did not issue once each");
         distances.push_back({ex2[1] - ex2[0], addi[0] - ex2[1], addi[1] - addi[0]});
     }
-    require_eq(distances[0], distances[1], "issue distances under one lane, against sixteen");
+    require_eq(distances[0], distances[1], "issue distances under one active lane, against every lane");
 }
 
 // What refuses to be masked, at qtxc, the assembler and kernel load. A masked mov of a register
@@ -492,10 +492,10 @@ TEST(Divergence, early_write_mask_panics) {
     };
     const auto at = machine(4);
     at->run(20000);
-    require(at->read_reg(0, 3, 1) == 5, "at 4 cycles the write mask did not see the compare's predicate");
+    require(at->read_reg(0, 3, 1) == 5, "at the scheduled distance the write mask did not see the compare's predicate");
 #if NANOSM_SANITIZER
     const auto early = machine(3);
-    expect_panic(*early, {"predicate RAW hazard: missing stall for p0"}, "a masked instruction three cycles after its setp");
+    expect_panic(*early, {"predicate RAW hazard: missing stall for p0"}, "a masked instruction one cycle early");
 #endif
 }
 
@@ -1188,7 +1188,7 @@ TEST(Divergence, sixteen_lanes_leave_shape4_one_per_trip) {
     )");
     require_eq(run.machine->divergence_depth(0), 0u, "stack depth at halt");
     require_eq(run.machine->active_mask(0), uint64_t{0xffff}, "active mask at halt");
-    require_eq(run.peak_depth, 2u, "peak stack depth for 16 lanes leaving one per trip");
+    require_eq(run.peak_depth, 2u, "peak stack depth for lanes leaving one per trip");
     require_lanes(gmem_lanes(*run.machine, 0), [](uint32_t lane) { return lane; }, "each lane's exit trip");
 }
 
@@ -1366,7 +1366,7 @@ TEST(Divergence, requires_uniform_mask_and_compile_errors) {
                 "J3: mov %x, 4\n"
                 "J2: mov %x, 5\n"
                 "J1: halt\n", profile);
-        }, "5 nested shape 1 under canonical depth 8");
+        }, "5 nested shape 1 under the canonical stack depth");
         require_mentions(msg10, {"line 7:", "@p0 bra J5", "depth 10", "core.divergence_stack_entries"}, "depth 10");
     }
 }
@@ -1705,7 +1705,7 @@ TEST(Divergence, manual_ssy_sync_untouched_and_exact_sync_edges) {
     require(tight.register_count <= 18, "exact sync edges did not allow register reuse across sequential if/else: got " +
         std::to_string(tight.register_count));
     expect_error<nanosm::SimError>([&] { (void)nanosm::compile_qtx(reuse_manual, small_rf); },
-        {".warps 1 leaves each warp"}, "manual over-approximate sync edges exceed 18 registers");
+        {".warps 1 leaves each warp"}, "manual over-approximate sync edges exceed the small register file");
 }
 
 // Per-lane if / else with a global load issued before the branch and read after
@@ -2131,7 +2131,7 @@ JOIN:
         halt
 )";
     const auto program = nanosm::compile_qtx(source, small);
-    require(program.register_count <= 6, "small profile did not constrain register count to 6");
+    require(program.register_count <= 6, "small profile did not constrain the register count");
     const auto tmp_reg = number_of(program.register_names, "tmp");
     const auto fresh_reg = number_of(program.register_names, "fresh");
     require_eq(fresh_reg, tmp_reg, "expected Arm 2's %fresh to share Arm 1's %tmp physical register");

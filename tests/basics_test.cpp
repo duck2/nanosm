@@ -471,7 +471,7 @@ TEST(Basics, wait_on_a_load) {
             load_wait.control.wait_mask == ((1u << load.control.set_depbar) | (1u << load.control.read_depbar)),
         "wait does not wait for the load's depbar and its read depbar");
     require(loads.instructions.at(4).control.wait_mask == 0, "the use after wait waited again");
-    require(load_wait.control.stall == 0, "wait drained the fadd like a branch");
+    require(load_wait.control.stall == 0, "wait's nop carries a stall for the fadd");
     auto load_launch = launch_warps(1);
     write_u32(image_bytes(load_launch.gmem_image, 64), 0, 21);
     nanosm::Machine load_machine(profile, compile(load_source, profile), std::move(load_launch));
@@ -587,7 +587,7 @@ TEST(Basics, mbar_try_wait_sleeps_and_engine_completion_wakes) {
     const auto services = events_named(machine, "mbar RMW");
     require(services.size() == 3, "trace did not contain every mbar RMW service interval");
     for (const auto& event : services) {
-        require(event.duration_cycles == rmw_busy_cycles(), "mbar RMW did not hold A for D + Lb + C + 1 cycles");
+        require(event.duration_cycles == rmw_busy_cycles(), "an mbar RMW's service did not last the engine's busy cycles");
     }
 }
 
@@ -735,7 +735,7 @@ TEST(Basics, launch_arguments_reach_the_kernel) {
     require(summary.launch_flags[0].cycle > latency, "the first launch flag cleared before global memory could answer");
     require(summary.launch_flags[0].cycle == summary.launch_flags[2].cycle &&
             summary.launch_flags[3].cycle > summary.launch_flags[0].cycle,
-        "the flags did not clear with their sectors: three in the first, the last with the fifth");
+        "the flags did not clear with their sectors");
     require(machine.cycle() > summary.launch_flags[3].cycle, "the kernel ended before its launch block landed");
 
     // A profile must reserve at least one launch flag.

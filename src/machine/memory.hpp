@@ -1,49 +1,12 @@
 #pragma once
 
-// A memory: words in banks, read and written only through its ports, clocked
-// with the registers (reg.hpp). The register file's banks, the uniform file,
-// shared memory, tensor memory, the instruction memory and the divergence
-// stack are memories; flip-flops are registers, groups and pipelines.
+// A memory: words in banks, read and written only through its ports, clocked with the
+// registers (reg.hpp). The register files, shared memory, tensor memory, the instruction
+// memory and the divergence stack are memories.
 //
-// Its shape is fixed when the machine is built (build()), from the profile:
-//   banks         independent RAMs of one shape (the RF's three, shared
-//                 memory's sixteen); a bank is one memory with its own ports.
-//   rows          words per bank.
-//   elements      the parts of a word a write may enable one by one (a lane
-//                 of a register row, a byte of a shared-memory word); a word
-//                 is `elements` values of T.
-//   word bits     the word's declared width in hardware (what C++ stores
-//                 does not count).
-//   read ports    per bank: each reads one word per cycle (a second read of
-//                 the same word through it is the same read, broadcast).
-//   write ports   per bank: each writes one word per cycle, its elements
-//                 enabled one by one (several pieces of the same word through
-//                 one named port merge into one write). None: the memory is
-//                 read only, and a write into it is an internal error.
-//   read delay    from a read's address to its word at the output. The memory
-//                 does not move the word: the pipeline or register around it
-//                 does (an RF read's stages, an A-read pipeline, an address
-//                 register), so the delay is declared here and modelled there.
-//   same cycle    what a read and a write of one word in one cycle see.
-//
-// A read returns the word as it is at the start of the cycle (Q). A write is
-// held until the clock edge and lands there, after every read of the cycle:
-// a read and a write of one word in one cycle see the old word (read first).
-//
-// A port is named by its number (shared memory's port A is 0, port B 1), or
-// left to the memory, which takes the lowest one free in that bank. A read or
-// write past the bank's ports in one cycle -- a port asked for a second word,
-// or no port left -- is the sanitizer's PANIC, as a second write of a Reg:
-// one port, one word per cycle. With NANOSM_SANITIZER=0 the access simply
-// happens; correct code never does it, so both builds compute the same.
-//
-// peek() and contents() are the observers' view (the host, a test, the
-// sanitizer's look at a value, the trace): they take no port. poke() is the
-// host's seam between ticks (a launch image), and takes effect at once.
-//
-// Storage order is row, then bank, then element: word w = row x banks + bank,
-// so a memory banked by word address (shared memory by 4-byte word, tmem by
-// word) keeps its elements in address order.
+// A read returns the word as it is at the start of the cycle. A write lands at the clock
+// edge, after every read of the cycle. One port takes one word a cycle: an access past the
+// bank's ports is the sanitizer's PANIC (with the sanitizer compiled out it simply happens).
 
 #include "machine/reg.hpp"
 
@@ -58,7 +21,7 @@ namespace nanosm {
 
 // A read and a write of one word in one cycle.
 enum class SameCycle : uint8_t {
-    read_first, // the read sees the old word; the write lands at the clock edge
+    read_first, // the read sees the old word, the write lands at the clock edge
     read_only,  // nothing writes it while the machine runs
 };
 
@@ -66,6 +29,10 @@ inline const char* same_cycle_text(SameCycle rule) {
     return rule == SameCycle::read_first ? "read first" : "read only";
 }
 
+// A memory's shape, fixed when the machine is built. A bank is one RAM with its own ports.
+// `elements` are the parts of a word a write may enable one by one (a lane of a register row,
+// a byte of a shared-memory word). `word_bits` is the word's width in hardware. `read_delay`
+// is only declared here: the pipeline or register around the memory models it.
 struct MemoryShape {
     std::size_t banks = 1;
     std::size_t rows = 0;
@@ -80,6 +47,7 @@ struct MemoryShape {
 template <typename T>
 class Memory final : public Clocked {
 public:
+    // A `port` argument is the port's number in its bank, or any_port: the lowest one free.
     static constexpr uint32_t any_port = ~uint32_t{0};
 
     Memory(AllClocked& all, Unit unit, std::string name) : Clocked(all,unit, std::move(name)) {
@@ -90,8 +58,8 @@ public:
     // The memory's shape, once, when the machine is built.
     void build(const MemoryShape& shape) {
         if (built_) throw SimError("internal: memory '" + name() + "' built twice");
-        // (A write enables at most 64 elements one by one; a memory with no
-        // write port is read only, and a read-only one has none.)
+        // (A write enables at most 64 elements one by one. A memory with no write port is read
+        // only, and a read-only one has none.)
         if (shape.banks == 0 || shape.elements == 0 || shape.elements > 64 ||
             (shape.write_ports == 0) != (shape.same_cycle == SameCycle::read_only)) {
             throw SimError("internal: memory '" + name() + "' built with an impossible shape");
@@ -114,8 +82,8 @@ public:
         return word(bank, row);
     }
 
-    // A write through a port of `bank`: element e of `values` enters the
-    // word in `row` at the clock edge when bit e of `enables` is set.
+    // A write through a port of `bank`: element e of `values` enters the word in `row` at the
+    // clock edge when bit e of `enables` is set.
     void write(std::size_t bank, std::size_t row, std::span<const T> values, uint64_t enables, const char* tag,
         uint32_t port = any_port) {
         check(bank, row);
@@ -137,9 +105,11 @@ public:
         check(bank, row);
         return word(bank, row);
     }
+    // Every element in storage order: row, then bank, then element. So a memory banked by word
+    // address (shared memory, tmem) keeps its elements in address order.
     [[nodiscard]] const std::vector<T>& contents() const { return storage_; }
-    // The host's seam, only between ticks: element `element` of the word in
-    // `row` of `bank` changes at once.
+    // The host's seam, only between ticks: element `element` of the word in `row` of `bank`
+    // changes at once.
     void poke(std::size_t bank, std::size_t row, std::size_t element, T value) {
         check(bank, row);
         if (element >= shape_.elements) {
@@ -184,9 +154,9 @@ private:
         return std::span<const T>(storage_.data() + (row * shape_.banks + bank) * shape_.elements, shape_.elements);
     }
 
-    // One port of `bank` takes `row` this cycle. `same_row_shares`: a second
-    // access of the same row through that port is the same access (a read's
-    // broadcast; pieces of one word through a named write port).
+    // One port of `bank` takes `row` this cycle. `same_row_shares`: a second access of the same
+    // row through that port is the same access (a read's broadcast, or pieces of one word
+    // through a named write port).
     void take(std::vector<std::size_t>& rows, uint32_t ports, std::size_t bank, std::size_t row, uint32_t port,
         bool same_row_shares, const char* what, const char* tag) {
         auto& used = &rows == &read_rows_ ? used_reads_ : used_writes_;

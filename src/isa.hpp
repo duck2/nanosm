@@ -12,38 +12,29 @@
 
 namespace nanosm {
 
-// The instruction set's revision: the opcodes, each form's fields in the
-// instruction word (encoding below) and what they mean. It is folded into the
-// stamp a kernel carries (src/profile.hpp device_profile_fingerprint), so a
-// reader built for another revision refuses the kernel. It changes with any
-// change to what a word means, a reserved bit given a meaning included.
+// The instruction set's revision. It is part of the stamp a kernel carries (src/profile.hpp
+// device_profile_fingerprint), so a reader of another revision refuses the kernel. It changes
+// with any change to what a word means, a reserved bit given a meaning included.
 inline constexpr uint32_t isa_revision = 5;
 
-// ===========================================================================
-// The instruction set is two tables: the forms and the opcodes. Every fact
-// about an opcode below (its encoding, its text, its registers, the unit that
-// takes it) is read from them.
+// The instruction set is two tables, the forms and the opcodes. Every fact about an opcode
+// (its encoding, its text, its registers, the unit that takes it) is read from them.
 //
-// A FORM is how a word's payload holds an instruction's operands. For each
-// register field of Instruction -- dst, src0, src1, src2 -- one token says
-// which register file it names and where in the word it sits:
+// A form is how a word's payload holds an instruction's operands. A row gives, for each of
+// dst, src0, src1 and src2 of Instruction, its register file and its place in the word:
 //   no       the form has no such operand
 //   V0 .. V3 a vector register in register field 0 .. 3 (encoding below)
 //   U0 .. U2 a uniform register in register field 0 .. 2
-//   P0       a predicate (p0..p6) in register field 0
+//   P0       a predicate in register field 0
 //   X2       a vector register, or a uniform one when the U bit is set, in field 2
 //   V0w V1w  a vector register and the ones after it, register_span of them
-//            (eight for a v8 form, one otherwise)
 //   U1n      a tma's coordinates: tma_coordinate_count uniform registers from field 1
-//   U6       a uniform register in umov's 6-bit field (bits 37..32)
-// dst is written and the sources are read, in every form. Then the
-// immediate's kind (ImmediateKind below); whether the vector sources are read at
-// issue or after it (by the shared-memory collect stage, the load / store
-// unit's command slot and data beats, an acc.st's beats); and the operands as
-// written: d a b c are dst src0 src1 src2 in their files, i the immediate, m
-// the address [src0 + i], j a branch displacement, s a special register's
-// name, x umov's 32-bit word, A and B an mma.async operand with its row spacing.
-// ===========================================================================
+//   U6       a uniform register in umov's 6-bit field
+// dst is written and the sources are read. Then the immediate's kind (ImmediateKind), whether
+// the vector sources are read at issue or after it, and the operands as the assembly writes
+// them: d a b c are dst src0 src1 src2, i the immediate, m the address [src0 + i], j a branch
+// displacement, s a special register's name, x umov's 32-bit word, A and B an mma.async
+// operand with its row spacing.
 #define NANOSM_FORMS(X) \
     /* form                 dst  src0 src1 src2 immediate   vector reads  operands */ \
     X(no_operands,          no,  no,  no,  no,  none,       at_issue,    "") \
@@ -80,12 +71,10 @@ inline constexpr uint32_t isa_revision = 5;
     X(mma,                  no,  U1,  U2,  U0,  spacings,   at_issue,    "[c], A, B") \
     X(branch,               no,  no,  no,  no,  s22,        at_issue,    "j")
 
-// One row per OPCODE: its value, its mnemonic, its form, the unit that takes
-// it at issue (IssueUnit below), its register span (8: a v8 form), whether it sets
-// a depbar (set: it must name one, sb0..sb5; no: the field must say none) and,
-// for setp and usetp, its comparison. The enum Opcode is made from these
-// rows, so every opcode has exactly one. The mma.async block (mma_block_first
-// below) is sixteen more opcodes of one row, named by the profile.
+// One row per opcode: its value, its mnemonic, its form, the unit that takes it at issue
+// (IssueUnit), its register span (8 for a v8 form), whether it sets a depbar and, for setp and
+// usetp, its comparison. The enum Opcode is made from these rows. The mma.async block
+// (mma_block_first) is not among them: its opcodes share one row and the profile names them.
 #define NANOSM_OPCODES(X) \
     /* opcode                    value  mnemonic                 form                 unit          span depbar compare */ \
     X(sread,                     0x01, "sread",                  special,             alu,          1, no,  none) \
@@ -113,8 +102,8 @@ inline constexpr uint32_t isa_revision = 5;
     X(cvt_pack,                  0x16, "cvt.pack.f16x2",         vector_binary,       fpu,          1, no,  none) \
     X(ex2,                       0x17, "ex2",                    vector_unary,        sfu,          1, no,  none) \
     X(rcp,                       0x18, "rcp",                    vector_unary,        sfu,          1, no,  none) \
-    /* (the trailing underscores dodge the C++ operator tokens; a register */ \
-    /* shift uses the low 5 bits: a 5-bit shifter; shr and shri are logical) */ \
+    /* The trailing underscores dodge the C++ operator tokens. A shift by a register uses the */ \
+    /* register's low 5 bits. shr and shri are logical. */ \
     X(and_,                      0x19, "and",                    vector_binary,       alu,          1, no,  none) \
     X(or_,                       0x1a, "or",                     vector_binary,       alu,          1, no,  none) \
     X(xor_,                      0x1b, "xor",                    vector_binary,       alu,          1, no,  none) \
@@ -125,17 +114,14 @@ inline constexpr uint32_t isa_revision = 5;
     X(bra,                       0x20, "bra",                    branch,              control,      1, no,  none) \
     X(bra_uni,                   0x21, "bra.uni",                branch,              control,      1, no,  none) \
     X(shri,                      0x22, "shri",                   vector_binary_imm,   alu,          1, no,  none) \
-    /* Per lane: each active lane's rA is its own sector-aligned address; */ \
-    /* the sector's eight words are registers rD .. rD+7 at that lane. */ \
+    /* Per lane: each active lane's rA is its own sector-aligned address. The sector's eight */ \
+    /* words are registers rD .. rD+7 at that lane. */ \
     X(ldg_v8,                    0x23, "ldg.v8",                 load,                lsu,          8, set, none) \
     X(stg_v8,                    0x24, "stg.v8",                 store,               lsu,          8, set, none) \
-    /* The base in a uniform register: one sector request (one shmem bank */ \
-    /* access), the word fans out to every lane. */ \
+    /* The address in a uniform register: one word, into every lane. */ \
     X(ldg_uni,                   0x25, "ldg.uni",                uniform_load,        lsu,          1, set, none) \
     X(lds_uni,                   0x26, "lds.uni",                uniform_load,        shared_read,  1, set, none) \
-    /* Admitted only once every earlier shmem access of the warp has reached */ \
-    /* the RAM (stores written, loads sampled), so nothing after it issues */ \
-    /* before that. Never auto-inserted. */ \
+    /* Issues only once every earlier shared-memory access of the warp has reached the RAM. */ \
     X(fence_sh,                  0x27, "fence.sh",               no_operands,         fence,        1, no,  none) \
     X(setpi_eq,                  0x28, "setp.eq.u32",            vector_compare_imm,  alu,          1, no,  eq) \
     X(setpi_ne,                  0x29, "setp.ne.u32",            vector_compare_imm,  alu,          1, no,  ne) \
@@ -143,18 +129,12 @@ inline constexpr uint32_t isa_revision = 5;
     X(setpi_le,                  0x2b, "setp.le.u32",            vector_compare_imm,  alu,          1, no,  le) \
     X(setpi_gt,                  0x2c, "setp.gt.u32",            vector_compare_imm,  alu,          1, no,  gt) \
     X(setpi_ge,                  0x2d, "setp.ge.u32",            vector_compare_imm,  alu,          1, no,  ge) \
-    /* Divergence, written by the kernel author, never inferred. Every */ \
-    /* divergence stack entry is a (mask, pc) pair. ssy LABEL (any */ \
-    /* instruction) pushes (the warp's active mask, LABEL). A predicated bra */ \
-    /* is the divergent branch: taken = active AND p, fall = active AND NOT */ \
-    /* p; one side empty moves the whole mask, both non-empty push (taken, */ \
-    /* target) and run the fall-through arm under fall. sync pops the top */ \
-    /* entry and switches to it, whoever pushed it: the mask becomes the */ \
-    /* entry's, the warp goes to the entry's pc. */ \
+    /* The divergence stack's two: ssy LABEL pushes (the warp's active mask, LABEL), sync pops */ \
+    /* the top entry and switches to its mask and pc. */ \
     X(ssy,                       0x2e, "ssy",                    branch,              control,      1, no,  none) \
     X(sync,                      0x2f, "sync",                   no_operands,         control,      1, no,  none) \
-    /* The barriers: the address in a uniform register; an immediate and a */ \
-    /* register operand are distinct opcodes. */ \
+    /* The barriers: the address in a uniform register. An immediate and a register operand */ \
+    /* are distinct opcodes (_i, _r). */ \
     X(mbar_init_i,               0x30, "mbar.init",              barrier_imm,         shared_write, 1, no,  none) \
     X(mbar_init_r,               0x31, "mbar.init",              barrier_reg,         shared_write, 1, no,  none) \
     X(mbar_arrive,               0x32, "mbar.arrive",            barrier,             shared_write, 1, no,  none) \
@@ -164,23 +144,16 @@ inline constexpr uint32_t isa_revision = 5;
     X(mbar_test_wait_r,          0x36, "mbar.test_wait",         probe_reg,           shared_read,  1, no,  none) \
     X(mbar_try_wait_i,           0x37, "mbar.try_wait",          probe_imm,           shared_read,  1, no,  none) \
     X(mbar_try_wait_r,           0x38, "mbar.try_wait",          probe_reg,           shared_read,  1, no,  none) \
-    /* Uniform shared-memory atomics on signed int32: atom.op.uni rD, */ \
-    /* [urA + imm], urB. ONE 32-bit word per warp instruction: the address */ \
-    /* and the operand are uniform registers, the update is applied once, */ \
-    /* and every active lane's rD receives the word's old value. add wraps */ \
-    /* (32-bit two's complement); exch writes the operand. An mbar-engine */ \
-    /* operation: the global store pause covers its one read, the ALU's C */ \
-    /* stages and its one write (D + Lb + C + 1 cycles canonical: 7). */ \
+    /* The uniform shared-memory atomics, atom.op.uni rD, [urA + imm], urB: one 32-bit word, */ \
+    /* updated once with urB. Every active lane's rD receives the word's old value. */ \
     X(atom_add_uni,              0x39, "atom.add.uni",           atomic,              shared_write, 1, set, none) \
     X(atom_and_uni,              0x3a, "atom.and.uni",           atomic,              shared_write, 1, set, none) \
     X(atom_xor_uni,              0x3b, "atom.xor.uni",           atomic,              shared_write, 1, set, none) \
     X(atom_exch_uni,             0x3c, "atom.exch.uni",          atomic,              shared_write, 1, set, none) \
-    /* tma.load.Nd [urS], [DESC, urC], [urM] and tma.store.Nd [DESC, urC], */ \
-    /* [urS], [urM], N = 1..4 (src/tma_descriptor.hpp): urS the buffer's */ \
-    /* shared address, urC .. urC + N - 1 the tile's coordinates, urM the */ \
-    /* barrier's address, DESC the descriptor's shared address (a constant). */ \
-    /* A store's depbar comes down when memory has acknowledged its last */ \
-    /* write; its barrier, when its tile has left shared memory. */ \
+    /* tma.load.Nd [urS], [DESC, urC], [urM] and tma.store.Nd [DESC, urC], [urS], [urM]: urS */ \
+    /* the buffer's shared address, urC .. urC + N - 1 the tile's coordinates, urM the */ \
+    /* barrier's address, DESC the descriptor's shared address, a constant */ \
+    /* (src/tma_descriptor.hpp). */ \
     X(tma_load_1d,               0x40, "tma.load.1d",            tma_load,            tma,          1, no,  none) \
     X(tma_load_2d,               0x41, "tma.load.2d",            tma_load,            tma,          1, no,  none) \
     X(tma_load_3d,               0x42, "tma.load.3d",            tma_load,            tma,          1, no,  none) \
@@ -189,8 +162,8 @@ inline constexpr uint32_t isa_revision = 5;
     X(tma_store_2d,              0x45, "tma.store.2d",           tma_store,           tma,          1, set, none) \
     X(tma_store_3d,              0x46, "tma.store.3d",           tma_store,           tma,          1, set, none) \
     X(tma_store_4d,              0x47, "tma.store.4d",           tma_store,           tma,          1, set, none) \
-    /* The signed vector compare: lt, le, gt, ge as signed 32-bit; eq and ne */ \
-    /* need no signed form. An immediate is sign-extended either way. */ \
+    /* The signed vector compare: lt, le, gt, ge as signed 32-bit (eq and ne need no signed */ \
+    /* form). An immediate is sign-extended either way. */ \
     X(setp_lt_s32,               0x48, "setp.lt.s32",            vector_compare,      alu,          1, no,  lt_s) \
     X(setp_le_s32,               0x49, "setp.le.s32",            vector_compare,      alu,          1, no,  le_s) \
     X(setp_gt_s32,               0x4a, "setp.gt.s32",            vector_compare,      alu,          1, no,  gt_s) \
@@ -199,41 +172,34 @@ inline constexpr uint32_t isa_revision = 5;
     X(setpi_le_s32,              0x4d, "setp.le.s32",            vector_compare_imm,  alu,          1, no,  le_s) \
     X(setpi_gt_s32,              0x4e, "setp.gt.s32",            vector_compare_imm,  alu,          1, no,  gt_s) \
     X(setpi_ge_s32,              0x4f, "setp.ge.s32",            vector_compare_imm,  alu,          1, no,  ge_s) \
-    /* acc.ld rD, [urT, S] / acc.st [urT, S], rS: S the region's words per */ \
-    /* row (src/layout.hpp: a power of two, 4 or more, at most tmem's words). */ \
+    /* acc.ld rD, [urT, S] and acc.st [urT, S], rS: urT a tensor-memory word address, S the */ \
+    /* region's words per row (src/layout.hpp). */ \
     X(acc_ld,                    0x50, "acc.ld",                 acc_load,            acc_load,     1, set, none) \
     X(acc_ld_v8,                 0x51, "acc.ld.v8",              acc_load,            acc_load,     8, set, none) \
     X(acc_st,                    0x52, "acc.st",                 acc_store,           acc_store,    1, set, none) \
     X(acc_st_v8,                 0x53, "acc.st.v8",              acc_store,           acc_store,    8, set, none) \
-    /* The float compare: setp's comparisons on single-precision values, on */ \
-    /* the FPU. It compares the operands themselves (sign, magnitude, NaN and */ \
-    /* zero classes), not the rounded result of a subtract: two values one */ \
-    /* step apart order although their difference flushes to zero. A NaN makes */ \
-    /* eq, lt, le, gt, ge false and ne true; -0 equals +0; a subnormal input */ \
-    /* is zero. */ \
+    /* The float compare: setp's comparisons on single-precision values, on the FPU. It */ \
+    /* compares the operands themselves, not the rounded result of a subtract. A NaN makes */ \
+    /* every comparison false but ne. -0 equals +0. A subnormal input is zero. */ \
     X(setp_eq_f32,               0x56, "setp.eq.f32",            vector_compare,      fpu,          1, no,  eq_f) \
     X(setp_ne_f32,               0x57, "setp.ne.f32",            vector_compare,      fpu,          1, no,  ne_f) \
     X(setp_lt_f32,               0x58, "setp.lt.f32",            vector_compare,      fpu,          1, no,  lt_f) \
     X(setp_le_f32,               0x59, "setp.le.f32",            vector_compare,      fpu,          1, no,  le_f) \
     X(setp_gt_f32,               0x5a, "setp.gt.f32",            vector_compare,      fpu,          1, no,  gt_f) \
     X(setp_ge_f32,               0x5b, "setp.ge.f32",            vector_compare,      fpu,          1, no,  ge_f) \
-    /* IEEE minNum: one NaN yields the other operand; -0 is preferred over +0. */ \
+    /* IEEE minNum: one NaN yields the other operand, and -0 is preferred over +0. */ \
     X(fmin,                      0x5c, "fmin",                   vector_binary,       fpu,          1, no,  none) \
     /* rd = the low 32 bits of (ra mod 2^24) x (rb mod 2^24), unsigned: the */ \
     /* float multiplier's 24-bit significand array. */ \
     X(mul24,                     0x5d, "mul24.u32",              vector_binary,       fpu,          1, no,  none) \
     X(sub,                       0x5e, "sub",                    vector_binary,       alu,          1, no,  none) \
-    /* The special-function unit's other two (ex2 and rcp are 0x17, 0x18): */ \
-    /* log2(ra) and 1 / sqrt(ra), src/machine/sfu.cpp. */ \
+    /* log2(ra) and 1 / sqrt(ra), on the special-function unit (src/machine/sfu.cpp). */ \
     X(lg2,                       0x5f, "lg2",                    vector_unary,        sfu,          1, no,  none) \
     X(rsqrt,                     0x60, "rsqrt",                  vector_unary,        sfu,          1, no,  none) \
     X(mma_commit,                0x62, "mma.commit",             barrier,             mma,          1, no,  none) \
     /* 0x70..0x7f: the mma.async block. */ \
-    /* The uniform register file: urf.registers 32-bit registers per warp */ \
-    /* (canonical 32). Uniform arithmetic runs on the SM's one integer */ \
-    /* uniform ALU, one value per warp instruction. umov urD, imm (umovi) */ \
-    /* takes any 32-bit word: a uniform register number needs at most 6 */ \
-    /* bits, which leaves the whole word, a float's bits included. */ \
+    /* Uniform arithmetic: one value per warp instruction, on the one uniform ALU. umovi */ \
+    /* (umov urD, imm) takes any 32-bit word, a float's bits included. */ \
     X(umov,                      0x80, "umov",                   uniform_unary,       uniform,      1, no,  none) \
     X(umovi,                     0x81, "umov",                   uniform_word,        uniform,      1, no,  none) \
     X(uadd,                      0x82, "uadd",                   uniform_binary,      uniform,      1, no,  none) \
@@ -251,14 +217,12 @@ inline constexpr uint32_t isa_revision = 5;
     X(uxori,                     0x8e, "uxori",                  uniform_binary_imm,  uniform,      1, no,  none) \
     /* usread urD, WARP_ID / N_WARPS: a warp-uniform special register */ \
     X(usread,                    0x8f, "usread",                 uniform_special,     uniform,      1, no,  none) \
-    /* Moves between the files: r2ur takes lane 0 of a vector register; ur2r */ \
-    /* writes a uniform register into every lane (a fixed-latency vector */ \
-    /* result, like mov). */ \
+    /* Moves between the files: r2ur takes lane 0 of a vector register, ur2r writes a uniform */ \
+    /* register into every lane (a fixed-latency vector result, like mov). */ \
     X(r2ur,                      0x90, "r2ur",                   vector_to_uniform,   uniform,      1, no,  none) \
     X(ur2r,                      0x91, "ur2r",                   uniform_to_vector,   alu,          1, no,  none) \
-    /* The uniform compare: setp's comparisons on uniform registers, on the */ \
-    /* uniform ALU (a compare is a subtract); it writes pD with the same */ \
-    /* value in every lane (src/timing.hpp issue_to_uniform_predicate_visible). */ \
+    /* The uniform compare: setp's comparisons on uniform registers, on the uniform ALU. It */ \
+    /* writes pD with the same value in every active lane. */ \
     X(usetp_eq,                  0x92, "usetp.eq.u32",           uniform_compare,     uniform,      1, no,  eq) \
     X(usetp_ne,                  0x93, "usetp.ne.u32",           uniform_compare,     uniform,      1, no,  ne) \
     X(usetp_lt,                  0x94, "usetp.lt.u32",           uniform_compare,     uniform,      1, no,  lt) \
@@ -279,10 +243,8 @@ inline constexpr uint32_t isa_revision = 5;
     X(usetpi_le_s32,             0xa3, "usetp.le.s32",           uniform_compare_imm, uniform,      1, no,  le_s) \
     X(usetpi_gt_s32,             0xa4, "usetp.gt.s32",           uniform_compare_imm, uniform,      1, no,  gt_s) \
     X(usetpi_ge_s32,             0xa5, "usetp.ge.s32",           uniform_compare_imm, uniform,      1, no,  ge_s) \
-    /* No operands, no result, no unit: only its control fields act (a wait */ \
-    /* mask holds it, a stall delays the next issue). qtx's `wait` is a nop */ \
-    /* that waits for every live depbar. Not 0x00: a fetch past the */ \
-    /* kernel's end fills its packet with zero words. */ \
+    /* Only its control fields act (a wait mask holds it, a stall delays the next issue). Not */ \
+    /* 0x00: a fetch past the kernel's end fills its packet with zero words. */ \
     X(nop,                       0xfe, "nop",                    no_operands,         nop,          1, no,  none) \
     X(halt,                      0xff, "halt",                   no_operands,         halt,         1, no,  none)
 
@@ -292,18 +254,14 @@ enum class Opcode : uint8_t {
 #undef NANOSM_OPCODE_ENUMERATOR
 };
 
-// The mma.async block (shapes are not hardcoded).
-// One opcode per shape and per init variant -- the shape is never an
-// instruction field -- but which shape an opcode means is the profile's:
-// shape i of its mma.shapes list is mma_block_first + 2i (accumulate:
-// C += A x B) and mma_block_first + 2i + 1 (init: C = A x B). The block holds
-// mma_block_shapes shapes.
+// The mma.async block: two opcodes per shape. Shape i of the profile's mma.shapes list is
+// mma_block_first + 2i (accumulate: C += A x B) and mma_block_first + 2i + 1 (init: C = A x B).
+// The block holds mma_block_shapes shapes.
 inline constexpr uint8_t mma_block_first = 0x70;
 inline constexpr uint32_t mma_block_shapes = 8;
 
-// The unit that takes an instruction at issue: the machine's path through
-// issue (src/machine/machine.hpp IssuePlan; the ALU, the FPU and the
-// special-function unit share the arithmetic pipeline's).
+// The unit that takes an instruction at issue (src/machine/machine.hpp IssuePlan). The ALU,
+// the FPU and the special-function unit share the arithmetic pipeline.
 enum class IssueUnit : uint8_t {
     none,                     // no instruction: an opcode the set does not have
     alu, fpu, sfu,             // the fixed-latency arithmetic pipeline (timing.alu, .fadd, .sfu)
@@ -317,34 +275,33 @@ enum class IssueUnit : uint8_t {
     lsu,                       // the load / store unit's queue
 };
 
-// setp's and usetp's comparisons: unsigned 32-bit, the _s ones signed, the
-// _f ones single precision (setp.f32's, on the FPU).
+// setp's and usetp's comparisons: unsigned 32-bit, the _s ones signed, the _f ones single
+// precision (setp.f32's, on the FPU).
 enum class Comparison : uint8_t { none, eq, ne, lt, le, gt, ge, lt_s, le_s, gt_s, ge_s, eq_f, ne_f, lt_f, le_f, gt_f, ge_f };
 
-// An operand's register file (either: vector, or uniform when the U bit is
-// set) and how many registers it names from its field's (span:
-// register_span; coordinates: tma_coordinate_count).
+// An operand's register file (either: vector, or uniform when the U bit is set) and how many
+// registers it names from its field's (span: register_span, coordinates: tma_coordinate_count).
 enum class RegisterFile : uint8_t { none, vector, uniform, predicate, either };
 enum class OperandWidth : uint8_t { one, span, coordinates };
 
 // Where the immediate sits in the payload and what it holds.
 enum class ImmediateKind : uint8_t {
     none,
-    s22,        // simm[22], bits 21..0
-    memory,     // the per-lane memory forms: read depbar[3] (bits 21..19,
-                // Control::read_depbar), simm[19] (bits 18..0)
-    s14,        // simm[14], bits 13..0 (the third register field takes the high bits)
-    descriptor, // a tma descriptor's shared address in 64-byte units, unsigned
-                // 14 bits (1 MiB of reach); Instruction::imm holds the byte address
-    spacings,   // mma.async's two row spacings, 7 bits each (mma_row_spacing below)
-    word,       // umov's 32-bit word, bits 31..0, held as written (its sign is not meaning)
+    s22,        // signed, 22 bits
+    memory,     // the per-lane memory forms: the read depbar (Control::read_depbar) over a
+                // signed 19-bit offset
+    s14,        // signed, 14 bits (the third register field takes the bits above it)
+    descriptor, // a tma descriptor's shared address in 64-byte units, unsigned.
+                // Instruction::imm holds the byte address
+    spacings,   // mma.async's two row spacings (mma_row_spacing)
+    word,       // umov's 32-bit word, held as written (its sign has no meaning)
 };
 
 enum class VectorReads : uint8_t { at_issue, after_issue };
 
 struct Operand {
     RegisterFile file = RegisterFile::none;
-    uint8_t field = 0;  // register field 0..3; 4 is umov's 6-bit field
+    uint8_t field = 0;  // register field 0..3, or 4: umov's 6-bit field
     OperandWidth width = OperandWidth::one;
 };
 
@@ -394,8 +351,8 @@ inline constexpr std::array<FormInfo, form_count> forms = [] {
     return table;
 }();
 
-// Indexed by the opcode's value. Two rows with one value do not compile
-// (the throw is reached while the table is built at compile time).
+// Indexed by the opcode's value. Two rows with one value do not compile (the throw is reached
+// while the table is built at compile time).
 inline constexpr std::array<OpcodeInfo, 256> opcodes = [] {
     std::array<OpcodeInfo, 256> table{};
     const auto row = [&table](Opcode opcode, const OpcodeInfo& info) {
@@ -438,9 +395,8 @@ enum class SpecialReg : uint8_t {
 struct Timing {
     uint8_t alu = 0;
     uint8_t fadd = 0;
-    // Effective SFU result latency from execution start: the unit serves
-    // sfu.lanes lanes per cycle, so this is (occupancy - 1) + sfu latency.
-    // Derived from the profile's sfu section at parse time.
+    // The SFU's result latency from execution start, in core cycles. It counts the cycles the
+    // unit takes to go through the lanes as well as sfu.latency_cycles (parse_device_profile).
     uint8_t sfu = 0;
 };
 
@@ -450,10 +406,8 @@ struct Control {
     bool predicate_invert = false;
     uint8_t stall = 0;
     uint8_t set_depbar = 7; // 0..5 are real depbars, 7 means none
-    // The read depbar (has_read_depbar_field: the six vector memory forms
-    // only): raised at issue with set_depbar, lowered when the instruction's
-    // last vector source register has been read. Same encoding; never the
-    // counter set_depbar names.
+    // The read depbar (has_read_depbar_field): lowered when the instruction's last vector
+    // source register has been read. Encoded like set_depbar, and never the same counter.
     uint8_t read_depbar = 7;
     uint8_t wait_mask = 0;   // bits 0..5
     bool operator==(const Control&) const = default;
@@ -466,8 +420,8 @@ struct Instruction {
     uint8_t src0 = 0;
     uint8_t src1 = 0;
     uint8_t src2 = 0; // third source: fma's addend, a tma's barrier, an mma.async's result pointer
-    // src1 names a uniform register, not a vector register: the one uniform
-    // source of a per-lane ALU or FPU instruction (takes_uniform_source).
+    // src1 names a uniform register, not a vector register: the one uniform source of a
+    // per-lane ALU or FPU instruction (takes_uniform_source).
     bool src1_uniform = false;
     int32_t imm = 0;
     uint32_t line = 0;
@@ -475,10 +429,10 @@ struct Instruction {
     std::string source; // qtx: the line as its author wrote it (no mask), which messages quote
 };
 
-// An instruction as the machine holds it: the fields of the decoded word, a
-// fixed bundle of bits. (Instruction above is the toolchain's: it adds the
-// source line and texts, which no register carries.) It converts to and from
-// an Instruction, so the helpers that take one take this too.
+// An instruction as the machine holds it: the fields of the decoded word, a fixed bundle of
+// bits. (Instruction above is the toolchain's: it adds the source line and texts, which no
+// register carries.) It converts to and from an Instruction, so the helpers that take one take
+// this too.
 struct DecodedInstruction {
     Opcode opcode{};
     Control control{};
@@ -508,13 +462,9 @@ struct DecodedInstruction {
     bool operator==(const DecodedInstruction&) const = default;
 };
 
-// A kernel's signature (docs/qtx.md "Launch"): the `.param` lines of its qtx, in
-// order. The launch passes one argument per parameter; nothing else crosses
-// between the host and the kernel.
-//   ptr   8 bytes: a 64-bit global byte address
-//   u32   4 bytes
-//   f32   4 bytes
-//   desc  64 bytes: a TMA descriptor (src/tma_descriptor.hpp), built by the host
+// The type of a kernel's parameter, a `.param` line of its qtx (docs/qtx.md "Launch"). A ptr
+// is a 64-bit global byte address, a desc a TMA descriptor (src/tma_descriptor.hpp) that the
+// host builds.
 enum class ParamType : uint8_t { ptr, u32, f32, desc };
 
 inline uint32_t param_bytes(ParamType type) {
@@ -537,18 +487,9 @@ inline const char* param_type_name(ParamType type) {
     return "?";
 }
 
-// One named piece of what a kernel declares in shared memory beside its code
-// (docs/qtx.md "Launch"), in the order the qtx declares it:
-//   .param TYPE NAME           an argument of the launch (the signature)
-//   .mbar  NAME, expect N      a barrier's initial state: phase 0, N arrivals
-//                              expected, none seen (8 bytes)
-//   .mbar  NAME[C], expect N   C such barriers side by side, ONE section:
-//                              element i is at NAME + 8 i, and the whole
-//                              array arrives (and is waited for) together
-//   .data  NAME, f32|u32 ...   initialized words
-// Together, in that order, they are the LAUNCH BLOCK (launch_block below):
-// the bytes the launch copies from global memory into shared memory, the
-// first declared arriving first.
+// The kind of a section: one named piece of what a kernel declares in shared memory beside its
+// code, a `.param`, `.mbar` or `.data` line (docs/qtx.md "Launch"). A `.mbar NAME[C]` array is
+// one section. The sections, in the order declared, are the launch block (launch_block).
 enum class SectionKind : uint8_t { param, mbar, data };
 
 // The most barriers one `.mbar NAME[C]` array may hold.
@@ -559,7 +500,7 @@ struct KernelSection {
     SectionKind kind = SectionKind::param;
     ParamType type = ParamType::ptr;  // param: its type
     uint16_t expected = 0;            // mbar: arrivals expected
-    uint32_t count = 1;               // mbar: how many barriers (NAME[C]); 1 otherwise
+    uint32_t count = 1;               // mbar: how many barriers (NAME[C]), 1 otherwise
     std::vector<uint8_t> bytes;       // data: its words, little-endian
     uint32_t address = 0;             // where it sits in shared memory (launch_block)
 };
@@ -573,7 +514,7 @@ inline uint32_t section_bytes(const KernelSection& section) {
     return 0;
 }
 
-// ptr 8, u32 / f32 4, desc 64, an mbar 8, data 4.
+// A section's alignment inside the launch block, in bytes.
 inline uint32_t section_alignment(const KernelSection& section) {
     switch (section.kind) {
         case SectionKind::param: return param_bytes(section.type);
@@ -583,12 +524,9 @@ inline uint32_t section_alignment(const KernelSection& section) {
     return 4;
 }
 
-// The launch block's place, one fixed rule from the sections and the size of
-// shared memory: the sections sit in declaration order, each aligned to its
-// own alignment; the block starts at the top of shared memory minus its
-// bytes, rounded down to a multiple of 64. `addresses` has one per section;
-// `bytes` is the block's size (a multiple of 4; 0 with no sections). nullopt
-// when it does not fit.
+// The launch block's place in shared memory: one fixed rule from the sections and shared
+// memory's size (launch_block, which gives nullopt when the block does not fit). `addresses`
+// has one per section, `bytes` is the block's size.
 struct LaunchBlock {
     uint32_t start = 0;
     uint32_t bytes = 0;
@@ -613,20 +551,17 @@ inline std::optional<LaunchBlock> launch_block(
     return block;
 }
 
-// A launch flag (docs/qtx.md "Launch"): depbar `bar` starts counted once in every
-// warp and is decremented in every warp when the first `bytes` bytes of the
-// launch block have landed in shared memory. A kernel's flags are written by
-// qtxc (the policy: default_launch_flags) and travel to the launch record;
-// the machine only applies them.
+// A launch flag (docs/qtx.md "Launch"): depbar `bar` starts counted once in every warp and
+// comes down when the first `bytes` bytes of the launch block have landed in shared memory.
+// qtxc writes a kernel's flags (default_launch_flags) and the machine only applies them.
 struct LaunchFlag {
     uint8_t bar = 0;
     uint32_t bytes = 0;
 };
 
-// The first policy for the cuts: with `count` flags (the profile's
-// core.launch_flags), one flag for each of the first count - 1 sections and
-// the last flag for all the rest; fewer sections than flags leaves flags
-// unused. Flags take depbars from sb5 downward. `block` is launch_block's.
+// qtxc's flags for a kernel: with `count` flags (the profile's core.launch_flags), one for each
+// of the first count - 1 sections and the last for all the rest. Flags take depbars from sb5
+// downward. `block` is launch_block's.
 inline std::vector<LaunchFlag> default_launch_flags(
     const std::vector<KernelSection>& sections, const LaunchBlock& block, uint32_t count) {
     std::vector<LaunchFlag> flags;
@@ -641,8 +576,8 @@ inline std::vector<LaunchFlag> default_launch_flags(
     return flags;
 }
 
-// The flag a byte range of the block ending at offset `end` (from the block's
-// start) waits for: the first one, in cut order, whose cut covers it.
+// The flag a byte range of the block ending at offset `end` (from the block's start) waits
+// for: the one with the fewest bytes that covers it.
 inline std::optional<uint8_t> launch_flag_covering(const std::vector<LaunchFlag>& flags, uint32_t end) {
     std::optional<LaunchFlag> best;
     for (const auto& flag : flags) {
@@ -652,34 +587,17 @@ inline std::optional<uint8_t> launch_flag_covering(const std::vector<LaunchFlag>
     return best->bar;
 }
 
-// A kernel is its words, the profile they were built for, and what its qtx
-// declares beside the code: how many warps it is written for (0: it does not
-// say), its sections (the signature and its initialized shared memory: the
-// launch block) and the launch flags over them. An accumulator is a tmem
-// pointer in a uniform register (src/layout.hpp), not part of this.
-// `symbols` are the qtx's names (.equ constants and section addresses) for
-// a debugger or a test that looks inside; a hex kernel and a saved launch
-// image do not carry them.
-// `register_names`: the qtx's register names (written %name there) and the
-// number qtxc gave each, for a reader, a debugger or a test; `warnings`: what
-// qtxc said while compiling (a copy it inserted, say). Assembly and hex carry
-// the names (`.name %x, r5` lines); a saved launch image does not, and
-// nothing but the compile itself carries the warnings.
+// One of the qtx's register names (written %name there) and the number qtxc gave it.
 struct RegisterName {
     std::string name;       // without the %
     bool uniform = false;   // a uniform register (urN) or a vector register (rN)
     uint8_t number = 0;
-    bool predicate = false; // a predicate with a name (pN); then not a register
+    bool predicate = false; // a predicate with a name (pN), and then not a register
 };
 
-// A named piece of the kernel's own memory (docs/qtx.md "Memory"; qtx `.shmem` /
-// `.tmem`, placed by qtxc: src/qtxc/objects.cpp). It is the author's
-// bookkeeping and nothing else: no hardware reads it, the machine never sees
-// an object, only the addresses the instructions carry. Shared memory is in
-// bytes, tmem in words (`tmem`). An array NAME[N] has `count` elements,
-// `stride` apart; `size` is one element's. A tile has rows x cols (elements
-// of `elem` bytes in shared memory, words in tmem); a plain buffer has rows
-// 0. `over`: the objects it was declared to lie on, as written.
+// A named piece of the kernel's own memory: a qtx `.shmem` or `.tmem` line, placed by qtxc
+// (src/qtxc/objects.cpp, docs/qtx.md "Memory"). The machine never sees one, only the addresses
+// the instructions carry. A shared-memory object is in bytes, a tmem one in words.
 struct MemoryObject {
     std::string name;
     bool tmem = false;
@@ -688,10 +606,10 @@ struct MemoryObject {
     uint32_t size = 0;      // one element
     uint32_t stride = 0;    // element i is at address + i x stride
     uint32_t alignment = 0;
-    uint32_t rows = 0;
+    uint32_t rows = 0;      // a tile has rows x cols elements, a plain buffer rows 0
     uint32_t cols = 0;
-    uint32_t elem = 0;
-    std::vector<std::string> over;
+    uint32_t elem = 0;      // a shared-memory tile's element, in bytes (a tmem tile's is a word)
+    std::vector<std::string> over; // the objects it was declared to lie on, as written
     bool placed = false;    // its address is known (false only while a source is being read)
     uint32_t line = 0;
 };
@@ -701,43 +619,35 @@ inline uint32_t object_row(const MemoryObject& object) {
     return object.tmem ? object.cols : object.cols * object.elem;
 }
 
-// From its first unit to its last, all elements. Wider than an address: a
-// large array's extent is found here before anyone has checked that it fits.
+// From its first unit to its last, all elements. Wider than an address: a large array's extent
+// is found here before anyone has checked that it fits.
 inline uint64_t object_extent(const MemoryObject& object) {
     return uint64_t{object.count - 1} * object.stride + object.size;
 }
 
+// A kernel: its words, the profile they were built for, and what its qtx declares beside the
+// code. The last four fields are for a reader, a debugger or a test, and not every text of a
+// kernel carries them: hex has the register names only, a saved launch image none of the four.
 struct Kernel {
     std::string profile_name;
     uint64_t profile_fingerprint = 0;
     uint16_t register_count = 0;
     std::vector<uint64_t> words;
-    uint32_t warps = 0;
+    uint32_t warps = 0; // the warps it is written for (0: it does not say)
     std::vector<KernelSection> sections;
     std::vector<LaunchFlag> flags;
-    std::vector<std::pair<std::string, int32_t>> symbols;
+    std::vector<std::pair<std::string, int32_t>> symbols; // the qtx's named constants and addresses
     std::vector<RegisterName> register_names;
-    std::vector<std::string> warnings;
-    // The qtx's `.shmem` / `.tmem` objects, for a debugger or a test (a hex
-    // kernel and a saved launch image do not carry them).
-    std::vector<MemoryObject> objects;
+    std::vector<std::string> warnings; // what qtxc said while compiling
+    std::vector<MemoryObject> objects; // the qtx's `.shmem` / `.tmem` objects
 };
 
 namespace encoding {
 
-// 63                            38 37                                      0
-// +-------------------------------+-----------------------------------------+
-// | opcode/predicate/stall/depbars | the form's 38-bit payload               |
-// +-------------------------------+-----------------------------------------+
-// The payload (the forms above say what each holds): register fields 0..3
-// at bits 37..30, 29..22, 21..14 and 13..6, 8 bits each (a vector, uniform or
-// predicate register number: the form says which file); the U bit, bit 0
-// (an X2 operand: src1 is a uniform register); the immediate in the low bits
-// (ImmediateKind above). A payload bit its form does not name is reserved and
-// must be zero (reserved_bit below; kernel load refuses one that is set).
-// Branch immediates (bra, bra.uni, and ssy's label) are signed byte
-// displacements relative to the following PC.
-// stall is 5 bits so a slow FPGA-priced SFU (20+ cycles) can still be a stall count.
+// The instruction word (docs/isa.md "The word"): the opcode and the control fields over the
+// form's payload, which holds the register fields, the U bit and the immediate. A payload bit
+// its form does not name is reserved and must be zero (reserved_bit). A branch's immediate is a
+// signed byte displacement from the following pc.
 inline constexpr unsigned opcode_shift = 56;
 inline constexpr unsigned predicate_shift = 52;
 inline constexpr unsigned stall_shift = 47;
@@ -771,20 +681,14 @@ inline constexpr uint64_t umovi_dst_mask = 0x3f;
 inline constexpr unsigned reg0_shift = 30;
 inline constexpr unsigned reg1_shift = 22;
 inline constexpr unsigned reg2_shift = 14;
-inline constexpr unsigned reg3_shift = 6; // fma's rc, in RRR reserved bits
+inline constexpr unsigned reg3_shift = 6; // fma's addend
 inline constexpr unsigned uniform_source_shift = 0; // U: src1 is a uniform register
 
 } // namespace encoding
 
-// The per-lane ALU and FPU instructions that may take ONE source from a
-// uniform register: always the second, src1 (the instruction's U bit), the
-// one slot the uniform value enters the datapath by. add, sub (x minus the
-// uniform value), and, or, xor, shl, shr (a uniform shift count), the
-// register setp forms (setp.f32 included), fadd, fsub (x minus the uniform
-// value), fmul, fmax, fmin, mul24, cvt.pack (the high half) and fma (a
-// multiplicand: a x U + c). The uniform register is read in the instruction's
-// one round beside its vector registers (src/timing.hpp); the vector sources
-// are the others, and only they count for the RF banks.
+// Whether the opcode may take one source from a uniform register: always the second, src1
+// (the instruction's U bit). The per-lane ALU and FPU forms with an X2 operand. The uniform
+// source takes no RF bank.
 inline bool takes_uniform_source(Opcode opcode) {
     return form_info(opcode).operands[2].file == RegisterFile::either;
 }
@@ -832,14 +736,10 @@ inline Opcode mma_opcode(uint32_t shape_index, bool init) {
     return static_cast<Opcode>(mma_block_first + 2 * shape_index + (init ? 1 : 0));
 }
 
-// An mma.async operand is a uniform register holding the shared address of
-// the 16-byte piece it starts at in its row 0 (any row of a taller tile),
-// and a row spacing, an instruction constant (src/layout.hpp).
-// The spacings sit in the 14 bits beside the three register fields: A's in
-// bits 7..13, B's in bits 0..6, each in 16-byte units, so 16 .. 2032 bytes
-// (swizzle64 takes the powers of two among them: 16 .. 1024).
-// The assembly operand is [urA] (spacing 16: one 16-byte piece per row, a
-// K = 8 tile) or [urA, spacing].
+// An mma.async operand: a uniform register holding the shared address of the 16-byte piece it
+// starts at in its row 0, and a row spacing in bytes, an instruction constant (src/layout.hpp).
+// The two spacings are in the immediate, A's field above B's, each in mma_spacing_unit bytes.
+// The assembly's [urA] alone is mma_default_spacing.
 inline constexpr uint32_t mma_spacing_unit = 16;
 inline constexpr uint32_t mma_spacing_field_bits = 7;
 inline constexpr uint32_t mma_spacing_field_mask = (1u << mma_spacing_field_bits) - 1;
@@ -851,37 +751,35 @@ inline uint32_t mma_row_spacing(const Instruction& instruction, bool a_operand) 
     return ((fields >> (a_operand ? mma_spacing_field_bits : 0)) & mma_spacing_field_mask) * mma_spacing_unit;
 }
 
-// The immediate holding spacings `a` and `b` (bytes, multiples of 16 up to
-// mma_max_spacing; the caller checks).
+// The immediate holding spacings `a` and `b`, in bytes: multiples of mma_spacing_unit up to
+// mma_max_spacing, which the caller checks.
 inline int32_t mma_spacing_immediate(uint32_t a, uint32_t b) {
     return static_cast<int32_t>((a / mma_spacing_unit) << mma_spacing_field_bits | (b / mma_spacing_unit));
 }
 
 // "m64n64k8": the mnemonic suffix, also the profile's spelling of a shape.
 std::string mma_shape_name(const MmaShape& shape);
-// The inverse: "m32n64k8" -> {32, 64, 8}; nullopt unless the text is exactly
+// The inverse: "m32n64k8" -> {32, 64, 8}. nullopt unless the text is exactly
 // m<digits>n<digits>k<digits> with nonzero values.
 std::optional<MmaShape> parse_mma_shape_name(const std::string& name);
 
-// A bra with a predicate (anything but plain PT) is the divergent branch;
-// plain bra moves every active lane and bra.uni is a promise about the whole
-// warp.
+// A bra with a predicate (anything but plain PT) is the divergent branch. A plain bra moves
+// every active lane and bra.uni is a promise about the whole warp.
 inline bool is_divergent_branch(const Instruction& instruction) {
     return instruction.opcode == Opcode::bra &&
         (instruction.control.predicate != 7 || instruction.control.predicate_invert);
 }
 
-// The instruction word's predicate field names something (anything but plain
-// PT). On bra it makes the divergent branch, on bra.uni it is the branch's
-// condition; on every other instruction it is the instruction's write mask,
-// which makes it a masked instruction.
+// The instruction word's predicate field names something (anything but plain PT). On bra it
+// makes the divergent branch and on bra.uni it is the branch's condition. On every other
+// instruction it is the write mask, which makes it a masked instruction.
 inline bool has_write_mask(const Instruction& instruction) {
     return instruction.control.predicate != 7 || instruction.control.predicate_invert;
 }
 
-// The opcodes each fixed-latency unit executes: the ALU (timing.alu), the FPU
-// (timing.fadd), the special-function unit (timing.sfu); is_arithmetic, any
-// of the three: the fixed-latency arithmetic pipeline's instructions.
+// The opcodes each fixed-latency unit executes: the ALU (timing.alu), the FPU (timing.fadd),
+// the special-function unit (timing.sfu). is_arithmetic: any of the three, the fixed-latency
+// arithmetic pipeline's instructions.
 inline bool is_alu_operation(Opcode opcode) { return opcode_info(opcode).unit == IssueUnit::alu; }
 inline bool is_fpu_operation(Opcode opcode) { return opcode_info(opcode).unit == IssueUnit::fpu; }
 inline bool is_sfu_operation(Opcode opcode) { return opcode_info(opcode).unit == IssueUnit::sfu; }
@@ -889,37 +787,27 @@ inline bool is_arithmetic(Opcode opcode) {
     return is_alu_operation(opcode) || is_fpu_operation(opcode) || is_sfu_operation(opcode);
 }
 
-// The forms whose word has the read depbar field and the 19-bit immediate:
-// the per-lane memory instructions lds, sts, ldg, stg, ldg.v8, stg.v8.
+// The forms whose word has the read depbar field and the 19-bit immediate: the per-lane memory
+// instructions lds, sts, ldg, stg, ldg.v8, stg.v8.
 inline bool has_read_depbar_field(Opcode opcode) {
     return form_info(opcode).immediate == ImmediateKind::memory;
 }
 
-// The instructions that can be masked (@p / @!p): the per-lane ones, which
-// already write only the divergence stack's active lanes -- every instruction
-// of the fixed arithmetic pipeline (ALU, FPU, SFU, cvt.pack, mov, sread, ur2r,
-// setp) and the per-lane memory instructions lds, sts, ldg, stg, ldg.v8, stg.v8. The
-// operation runs as usual and its result is written with a mask: the lanes
-// the instruction writes (or, for sts / stg, sends) are the active mask AND
-// its write mask, the predicate's lanes (inverted for @!p), sampled with the
-// operands at issue + 1. @!PT turns every lane off. Fixed timing ignores the
-// write mask. Everything else (uniform arithmetic, usetp, r2ur, the
-// warp-wide memory and engine operations, mbar, atomics, fence, nop, halt,
-// ssy, sync) refuses to be masked at qtxc, the assembler and kernel load; bra
-// and bra.uni keep their own meaning of the predicate.
+// The instructions that can be masked (@p / @!p): the arithmetic pipeline's and the per-lane
+// memory instructions. Any other is refused with a mask at qtxc, the assembler and kernel load.
+// bra and bra.uni keep their own meaning of the predicate.
 inline bool can_be_masked(Opcode opcode) {
     return is_arithmetic(opcode) || has_read_depbar_field(opcode);
 }
 
-// The instructions that set a depbar: the shared and global memory
-// accesses, the atomics, the accumulator transfers and tma.store.
+// The instructions that set a depbar: the shared and global memory accesses, the atomics, the
+// accumulator transfers and tma.store.
 inline bool sets_depbar(Opcode opcode) {
     return opcode_info(opcode).sets_depbar;
 }
 
-// The instructions that use the divergence stack: refused by qtxc, the
-// assembler and kernel load when the profile has none
-// (core.divergence_stack_entries = 0).
+// The instructions that use the divergence stack: refused by qtxc, the assembler and kernel
+// load when the profile has none (core.divergence_stack_entries = 0).
 inline bool uses_divergence_stack(const Instruction& instruction) {
     return instruction.opcode == Opcode::ssy || instruction.opcode == Opcode::sync ||
         is_divergent_branch(instruction);
@@ -930,9 +818,9 @@ inline bool is_atomic(Opcode opcode) {
     return form_info(opcode).immediate == ImmediateKind::s14;
 }
 
-// The barrier instructions by what they do: a test_wait or try_wait probes a
-// barrier and writes a predicate; init, arrive and arrive.expect_tx change
-// the barrier through the read-modify-write engine.
+// The barrier instructions by what they do: a test_wait or try_wait probes a barrier and
+// writes a predicate. init, arrive and arrive.expect_tx change the barrier through the
+// read-modify-write engine.
 inline bool is_mbar_test_wait(Opcode opcode) {
     return opcode == Opcode::mbar_test_wait_i || opcode == Opcode::mbar_test_wait_r;
 }
@@ -949,8 +837,8 @@ inline bool is_mbar_rmw(Opcode opcode) {
     return opcode >= Opcode::mbar_init_i && opcode <= Opcode::mbar_arrive_expect_tx_r;
 }
 
-// The loads that write a vector register from shared memory (lds, lds.uni)
-// and from tensor memory (acc.ld, acc.ld.v8).
+// The loads that write a vector register from shared memory (lds, lds.uni) and from tensor
+// memory (acc.ld, acc.ld.v8).
 inline bool is_shared_load(Opcode opcode) {
     return opcode == Opcode::lds || opcode == Opcode::lds_uni;
 }
@@ -964,9 +852,8 @@ inline bool is_uniform_arithmetic(Opcode opcode) {
     return opcode >= Opcode::umov && opcode <= Opcode::usread;
 }
 
-// The writers of the uniform register file: uniform arithmetic and r2ur, and
-// nothing else (no loads into it). Every one presents its result at the URF
-// write port urf.issue_to_port_cycles after its issue (src/timing.hpp).
+// The writers of the uniform register file: uniform arithmetic and r2ur, and nothing else (no
+// load writes it).
 inline bool writes_uniform_register(Opcode opcode) {
     return form_info(opcode).operands[0].file == RegisterFile::uniform;
 }
@@ -991,69 +878,54 @@ inline bool is_usetp_immediate(Opcode opcode) {
     return opcode_info(opcode).form == Form::uniform_compare_imm;
 }
 
-// What the URF write pipeline carries (src/timing.hpp): the uniform-register
-// writers, and usetp, whose uniform-ALU result leaves it at the write port's
-// stage for the predicate file instead of the URF.
+// What the URF write pipeline carries: the uniform-register writers, and usetp, whose result
+// goes to the predicate file instead of the URF.
 inline bool uses_urf_pipeline(Opcode opcode) {
     return opcode_info(opcode).unit == IssueUnit::uniform;
 }
 
-// How many registers a register operand of this opcode names from the one
-// its field holds: eight for the v8 forms' data registers (ldg.v8's and
-// acc.ld.v8's destination, stg.v8's and acc.st.v8's data), one otherwise.
+// How many registers a data operand of this opcode names from the one its field holds: eight
+// for the v8 forms (a load's destination, a store's data), one otherwise.
 inline uint32_t register_span(Opcode opcode) {
     return opcode_info(opcode).span;
 }
 
-// The uniform registers an instruction reads, in operand order (a register
-// named twice is listed twice). Most read at most two, all in one read round
-// at issue + 1 (src/timing.hpp; the round reads a repeated register once): the
-// URF has two read ports. acc.ld / acc.st read their tmem pointer, an ALU or
-// FPU instruction with its U bit its src1 (takes_uniform_source). Two read
-// more over several rounds, two per round, listed in read order and read by
-// operand position (a register named twice is read twice;
-// uniform_read_rounds in src/timing.hpp): a tma, N + 2 registers (urS, urM, then
-// urC .. urC + N - 1), and an mma.async, three (urA, urB, then urC).
+// The uniform registers an instruction reads, a register named twice listed twice. The order
+// is the one they are read in (src/timing.hpp uniform_read_rounds): a tma's buffer and barrier
+// registers before its coordinates, an mma.async's A and B before its accumulator pointer.
 std::vector<uint8_t> uniform_sources(const Instruction& instruction);
 // The uniform register an instruction writes, if any.
 std::optional<uint8_t> uniform_destination(const Instruction& instruction);
-// The vector registers an instruction reads, in operand order, a v8 form's
-// data registers each (its uniform registers: uniform_sources). A uniform
-// second source (the U bit) is not one of them.
+// The vector registers an instruction reads, in operand order, a v8 form's data registers
+// each. A uniform second source (the U bit) is not one of them.
 std::vector<uint8_t> vector_sources(const Instruction& instruction);
-// Those its issue round reads: all of them but the ones read after issue --
-// the shared and global memory forms' (lds, sts, ldg, stg, ldg.v8, stg.v8:
-// their collect stage or the load / store unit's command slot and data beats)
-// and acc.st's data (beat by beat).
+// Those its issue round reads: none for a form whose vector sources are read after issue
+// (VectorReads::after_issue: the per-lane memory instructions and acc.st).
 std::vector<uint8_t> issue_sources(const Instruction& instruction);
-// The vector register an instruction writes, if any (the first of a v8
-// form's eight: register_span).
+// The vector register an instruction writes, if any (the first of a v8 form's eight).
 std::optional<uint8_t> vector_destination(const Instruction& instruction);
 // The predicate an instruction writes, if any: setp, usetp, the mbar probes.
 std::optional<uint8_t> predicate_destination(const Instruction& instruction);
 
 uint64_t encode(const Instruction& instruction);
 Instruction decode(uint64_t word);
-// The lowest bit of `word` that its form does not define, if any: a bit that
-// encoding what decode reads from the word does not write back (so a form
-// defines exactly what encode writes for it; an opcode the set does not have
-// defines only the opcode and control fields). A reserved bit must be zero:
-// kernel load refuses a word with one set (src/qtxc/checks.cpp), so a word
-// that gives one a meaning is never read as if it were not there.
+// The lowest bit of `word` that its form does not define, if any: a bit that encoding what
+// decode reads from the word does not write back. Kernel load refuses a word with one set
+// (src/qtxc/checks.cpp).
 std::optional<unsigned> reserved_bit(uint64_t word);
-// Names. An mma.async opcode's shape is the profile's: given its shape list
-// (`mma_shapes`), it is named "mma.async[.init].m64n64k8"; without one, or
-// past the list's end, by its place in the block ("mma.async.slot0").
+// Names. An mma.async opcode's shape is the profile's: given its shape list (`mma_shapes`) it
+// is named "mma.async[.init].m64n64k8". Without one, or past the list's end, it is named by
+// its place in the block ("mma.async.slot0").
 std::string format_instruction(const Instruction& instruction, bool include_control = true,
     const std::vector<MmaShape>* mma_shapes = nullptr);
 std::string format_control(const Control& control);
 std::string opcode_name(Opcode opcode, const std::vector<MmaShape>* mma_shapes = nullptr);
-// The first opcode (by value) whose mnemonic this is; one that shares it has
-// another form (setp's register and immediate forms, say). Not the mma.async
-// block's, which the profile names.
+// The first opcode (by value) whose mnemonic this is. One that shares it has another form
+// (setp's register and immediate forms, say). Not the mma.async block's, which the profile
+// names.
 std::optional<Opcode> opcode_for_mnemonic(std::string_view mnemonic);
-// The fixed latency of an instruction of the arithmetic pipeline (its unit's)
-// and of mbar.test_wait (one cycle: the probe's predicate); 0 for the rest.
+// The fixed latency, in core cycles, of an instruction of the arithmetic pipeline (its unit's)
+// and of mbar.test_wait (one cycle: the probe's predicate). 0 for the rest.
 uint8_t fixed_latency(const Instruction& instruction, const Timing& timing);
 
 } // namespace nanosm

@@ -480,7 +480,7 @@ TEST(Stepping, black_boxes_are_the_listed_ten) {
     std::sort(names.begin(), names.end());
     const std::vector<std::string> expected{"ALU", "FPU", "MMA core", "divergence stack", "instruction memory",
         "shared memory", "special-function unit", "tensor memory", "uniform register file", "vector register file"};
-    require(names == expected, "the machine's black boxes are not the listed ten");
+    require(names == expected, "the machine's black boxes are not the listed ones");
 }
 
 // The command that takes the one LSU command slot after a load's final RF write finds the load

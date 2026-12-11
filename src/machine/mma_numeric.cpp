@@ -10,19 +10,9 @@
 // Copyright (c) 2026 San Francisco Tensor Company; MIT license, reproduced
 // in third_party/tcgen05-LICENSE. No host floating-point arithmetic is used.
 //
-// The model, mma.numeric_model "fp16_raw_window25_rz_v1" (in the profile's
-// fingerprint). One step of the core fuses its core_k fp16 products with the
-// fp32 accumulator word C: the largest raw exponent among the nonzero terms
-// (a product's is its operands' exponent sum) chooses the window; every term
-// is aligned to a quantum of 2^(that exponent - 25), its magnitude truncated;
-// the signed integer units are summed, and the sum is normalized and
-// truncated once to fp32. Subnormal operands are kept; an exact or an
-// underflowed zero is +0; a generated NaN is 0x7fffffff; an overflow is an
-// infinity of its sign. Only fp32 survives between steps (the canonical
-// 4x4x8 core fuses eight products and C in a step, not a whole mma.async).
-// It takes tcgen05's measured arithmetic rules, not B200's fusion extent,
-// and claims no whole-instruction B200 equivalence. There are no numerical
-// tuning knobs.
+// The tensor core's arithmetic model, mma.numeric_model "fp16_raw_window25_rz_v1": one step
+// of the core fuses its fp16 products with the fp32 accumulator word (docs/tensor-core.md,
+// "The arithmetic"). It claims no bit-equivalence with a whole B200 instruction.
 namespace nanosm {
 namespace {
 
@@ -68,8 +58,8 @@ Term product(uint16_t a_bits, uint16_t b_bits) {
 int64_t align(const Term& term, int quantum) {
     if (term.magnitude == 0) return 0;
     const int shift = term.value_exponent - quantum;
-    // The window is chosen from the maximum raw exponent. A product shifts
-    // left by at most 5 bits; C by at most 2. Very distant terms vanish.
+    // The window is chosen from the maximum raw exponent. A product shifts left by at most
+    // 5 bits, C by at most 2. Very distant terms vanish.
     const uint64_t units = shift >= 0 ? term.magnitude << shift
         : shift <= -64 ? 0 : term.magnitude >> -shift;
     return term.negative ? -static_cast<int64_t>(units) : static_cast<int64_t>(units);
@@ -121,8 +111,8 @@ uint32_t mma_dot_f16(std::span<const uint16_t> a, std::span<const uint16_t> b, u
     if (window == std::numeric_limits<int>::min()) return 0;
     const int quantum = window - 25;
     int64_t sum = align(accumulator, quantum);
-    // Each aligned product is < 2^27 units and C is < 2^26 units. Even
-    // UINT32_MAX products fit in int64_t; no bigint or per-dot allocation.
+    // Each aligned product is < 2^27 units and C is < 2^26 units. Even UINT32_MAX products
+    // fit in int64_t: no bigint or per-dot allocation.
     for (std::size_t k = 0; k < a.size(); ++k) sum += align(product(a[k], b[k]), quantum);
     return pack(sum, quantum);
 }

@@ -1,5 +1,6 @@
-// The uniform register file: its read rounds and its write pipeline.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// The uniform register file: its read rounds and its write pipeline. Its cycle numbers and
+// its edge convention are src/timing.hpp's.
+// (Machine is one class, src/machine/machine.hpp. The list of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -10,9 +11,8 @@
 
 namespace nanosm {
 
-// The round counter's instruction has rounds still to start after the one it
-// samples now: an instruction accepted now would sample a uniform register
-// in one of them.
+// Whether the round counter's instruction has rounds still to start after the one it samples
+// now. An instruction accepted now would sample its uniform registers in one of them.
 bool Machine::urf_read_ports_held() const {
     const auto& rounds = urf_read_rounds_.cur();
     return rounds.has_value() && rounds->later_rounds != 0;
@@ -33,15 +33,11 @@ uint32_t Machine::read_urf(uint32_t warp, uint8_t reg, const char* tag) {
 }
 
 // ===========================================================================
-// The URF in the RF read stage (src/timing.hpp): the issue register's round
-// samples its uniform registers now (READ_FIRST: a write landing at this
-// cycle's edge is not seen), through the URF's two read ports; so do the URF
-// write pipeline's stage 0 and the round counter's round. Issue refused every
-// uniform reader that would sample with one of the counter's later rounds.
+// The URF in the RF read stage
 // ===========================================================================
 
-// A round's uniform registers, in order, through the URF's read ports now:
-// counted for check_urf_round_reads.
+// A round's uniform registers, in order, through the URF's read ports now. Counted for
+// check_urf_round_reads.
 std::vector<uint32_t> Machine::read_urf_round(Wires& w, uint32_t warp, const std::vector<uint8_t>& regs, const char* tag) {
     w.round_reads.urf += static_cast<uint32_t>(regs.size());
     std::vector<uint32_t> values;
@@ -49,11 +45,9 @@ std::vector<uint32_t> Machine::read_urf_round(Wires& w, uint32_t warp, const std
     return values;
 }
 
-// The URF write pipeline's stage 0 (the issue register's instruction):
-// uniform arithmetic samples its uniform sources (in operand order; a
-// register named twice is one read), r2ur its vector source through the RF
-// round's read port (lane 0 is what it keeps). The operands latch in
-// step_urf.
+// The URF write pipeline's stage 0 samples its operands: uniform arithmetic its uniform
+// sources in operand order (a register named twice is one read), an r2ur lane 0 of its vector
+// source through the RF round's read port. They latch in step_urf.
 void Machine::sample_urf_pipe(Wires& w) {
     const auto& write = urf_pipe_.cur().front();
     if (!write.has_value()) return;
@@ -69,11 +63,9 @@ void Machine::sample_urf_pipe(Wires& w) {
     w.urf_sample = std::move(values);
 }
 
-// The round counter's round now (src/timing.hpp uniform_read_rounds): its
-// registers by operand position, in the counter's warp. A tma's pair and its
-// tag enter the TMA operand read's URF read stages; an mma.async's later
-// round (round 0 is its dispatch entry's own sample) joins its dispatch
-// entry, the one issued at the counter's issue cycle, k stages on at round k.
+// The round counter's round now (src/timing.hpp uniform_read_rounds). A tma's words go to the
+// TMA operand read (w.tma_sampled). An mma.async's later round joins its dispatch entry
+// (w.dispatch_samples): its round 0 is the dispatch entry's own sample, not taken here.
 void Machine::sample_urf_rounds(Wires& w) {
     const auto& rounds = urf_read_rounds_.cur();
     if (!rounds.has_value()) return;
@@ -96,9 +88,8 @@ void Machine::sample_urf_rounds(Wires& w) {
     }
 }
 
-// After the read stage: the URF's samples this cycle -- these and the one
-// memory-queue sample of the cycle (sample_newest) -- never exceed its read
-// ports.
+// After the read stage: the URF's samples this cycle, the memory queues' sample
+// (sample_newest) included, fit its read ports.
 void Machine::check_urf_round_reads(const Wires& w) const {
     auto reads = w.round_reads.urf;
     if (w.queue_sample.has_value()) reads += static_cast<uint32_t>(w.queue_sample->uniform_operands.size());
@@ -112,13 +103,9 @@ void Machine::check_urf_round_reads(const Wires& w) const {
 // The URF write pipeline (src/timing.hpp, UrfWrite in src/machine/machine.hpp)
 // ===========================================================================
 
-// From Q: the write in stage L - 1 is presented at the URF write port now
-// (the trace's "UR write"); the one in the last stage is at the RAM now and
-// lands at this cycle's clock edge, after every read of the cycle
-// (land_urf_write). Each stage holds at most one write, so the one write
-// port is never contended. A usetp in stage L - 1 presents its predicate at
-// the predicate file instead -- the same bit in every lane, taken by the
-// flip-flops at this cycle's edge (drive_predicates) -- and leaves (step_urf).
+// The write in stage urf.issue_to_port_cycles - 1 is presented at the URF write port now. A
+// usetp there presents its predicate to the predicate file instead, the same bit to each
+// active lane. The write in the last stage is at the RAM now (land_urf_write).
 void Machine::urf_ram_stage(Wires& w) {
     const auto& pipe = urf_pipe_.cur();
     if (const auto& presented = pipe.at(config_.urf_issue_to_port_cycles - 1); presented.has_value()) {
@@ -135,17 +122,10 @@ void Machine::urf_ram_stage(Wires& w) {
     if (pipe.back().has_value()) w.urf_landing = pipe.back();
 }
 
-// The pipeline's work this cycle, by stage. The write leaving
-// stage 0 latches the operands it sampled now (sample_urf_pipe). A uniform-
-// arithmetic write whose operands are at the URF output now (stage Lu)
-// executes on the uniform ALU, and its result rides the remaining stages as
-// the write's value (the ALU's Eu stages and the padding to L). r2ur's lane 0
-// is at the RF output at stage Lr, which may be the write port's own stage
-// (canonical: Lr 2 = L - 1, the RF output wired to the URF write port); the
-// RF's read stages carry it until then, so the write carries it as its value
-// from the sample on. Issue's accepted writer enters stage 0; the write in
-// the last stage leaves (it lands now), and so does a usetp at the write
-// port's stage (its predicate is presented now: urf_ram_stage).
+// The pipeline's work this cycle, by stage. Stage 0's write latches the operands sampled now.
+// Uniform arithmetic executes at stage urf.read_latency_cycles and carries its result as the
+// write's value from there. An r2ur carries lane 0 as its value from the sample on, standing
+// in for the RF's read stages. A usetp leaves at the write port's stage.
 void Machine::step_urf(Wires& w) {
     const auto& pipe = urf_pipe_.cur();
     for (std::size_t stage = 0; stage + 1 < pipe.size(); ++stage) {
@@ -168,10 +148,8 @@ void Machine::step_urf(Wires& w) {
     }
 }
 
-// The uniform ALU: one 32-bit result from the write's latched operands (its
-// uniform sources in operand order) and its immediate. Register shifts use
-// the low 5 bits, as the vector ALU's. A usetp's result is its predicate, 0
-// or 1 (setp's comparisons: unsigned, the .s32 ones signed).
+// The uniform ALU: one 32-bit result from the write's latched operands and its immediate.
+// Register shifts use the low 5 bits of the count. A usetp's result is its predicate, 0 or 1.
 uint32_t Machine::execute_uniform(const UrfWrite& write) const {
     const auto& inst = write.instruction;
     const auto fail = [&](const std::string& reason) {
@@ -212,8 +190,7 @@ uint32_t Machine::execute_uniform(const UrfWrite& write) const {
     throw_issue_panic(IssueSite{cycle_, write.warp, write.pc, inst, &config_.mma_shapes}, "not uniform arithmetic");
 }
 
-// The URF write at its RAM now, through the write port: it lands at the clock
-// edge.
+// The URF write at its RAM now goes through the write port. It lands at the clock edge.
 void Machine::land_urf_write(const Wires& w) {
     if (!w.urf_landing.has_value()) return;
     const auto& landing = *w.urf_landing;
@@ -223,8 +200,8 @@ void Machine::land_urf_write(const Wires& w) {
         Memory<uint32_t>::every_element, "URF write port");
 }
 
-// The URF write pipeline: each stage's work (step_urf) goes on with its
-// write; issue's accepted writer enters stage 0.
+// The URF write pipeline: each stage's work (step_urf) replaces its write, and issue's
+// accepted writer enters stage 0.
 void Machine::drive_urf_pipe(const Wires& w) {
     for (const auto& [stage, write] : w.urf_stage_work) urf_pipe_.replace(stage, write, "drive_urf_pipe: stage work");
     if (w.issue.urf_write.has_value()) urf_pipe_.push(*w.issue.urf_write, "drive_urf_pipe");

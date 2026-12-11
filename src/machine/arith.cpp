@@ -1,7 +1,7 @@
 // The arithmetic pipeline: its operand read in the RF read stage, the ALU, the FPU and the
 // special-function unit (black boxes), and their results at the RF write port (the writes
 // booked for this cycle) and the predicate file (a setp's).
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -19,18 +19,15 @@ namespace nanosm {
 
 namespace {
 
-// A NaN single-precision result is 0x7fc00000 (fsub, fmul, fma, fmax, fmin,
-// and the special-function unit's four, src/machine/sfu.cpp), so the host's
-// NaN-payload propagation does not leak into the machine; fadd's is the
-// exception: its NaN is the host's single-precision sum as it comes (the
-// payload is the host's choice). cvt.pack's halves keep their own rule
-// (float_to_half_bits).
+// A float's bits, a NaN as the machine's one NaN (0x7fc00000), so that the host's NaN
+// payloads do not leak into the machine. fadd does not go through this: its NaN is the
+// host's sum as it comes.
 uint32_t canonical_float(float value) {
     if (std::isnan(value)) return 0x7fc00000u;
     return float_bits(value);
 }
 
-// IEEE maxNum: one NaN yields the other operand; +0 is preferred over -0.
+// IEEE maxNum: one NaN yields the other operand. +0 is preferred over -0.
 uint32_t float_max_bits(uint32_t a_bits, uint32_t b_bits) {
     const float a = bits_float(a_bits);
     const float b = bits_float(b_bits);
@@ -43,7 +40,7 @@ uint32_t float_max_bits(uint32_t a_bits, uint32_t b_bits) {
     return a > b ? a_bits : b_bits;
 }
 
-// IEEE minNum: one NaN yields the other operand; -0 is preferred over +0.
+// IEEE minNum: one NaN yields the other operand. -0 is preferred over +0.
 uint32_t float_min_bits(uint32_t a_bits, uint32_t b_bits) {
     const float a = bits_float(a_bits);
     const float b = bits_float(b_bits);
@@ -56,23 +53,14 @@ uint32_t float_min_bits(uint32_t a_bits, uint32_t b_bits) {
     return a < b ? a_bits : b_bits;
 }
 
-// The vector floating point -- the FPU's fadd, fsub, fmul, fma, fmax, fmin,
-// setp.f32 and cvt.pack, the special-function unit's ex2, rcp, lg2 and rsqrt
-// -- is this implementation's: the instruction set does not specify its
-// rounding, its denormals or whether fma is fused, so a kernel's check
-// carries a tolerance (docs/qtx.md). The FPU rounds to nearest even and fuses
-// fma; the special-function unit's results are its table's
-// (src/machine/sfu.cpp: within one or two floats of the correctly rounded
-// result, lg2 near 1 within an absolute error). Neither has subnormals. A subnormal word is zero of its sign;
-// every single-precision operation of the two units takes its inputs and
-// gives its result through this (denormals are zero in, flush to zero out;
-// setp.f32 has only inputs). NaNs and infinities pass. (mul24, on the FPU, is
-// integer arithmetic.)
+// A subnormal word as zero of its sign. The FPU and the special-function unit have no
+// subnormals: every single-precision operation of the two takes its inputs and gives its
+// result through this. NaNs and infinities pass.
 uint32_t no_subnormal(uint32_t bits) { return (bits & 0x7f800000u) == 0 ? bits & 0x80000000u : bits; }
 
-// setp.f32's comparisons, IEEE's: eq, lt, le, gt and ge are ordered (a NaN
-// makes them false), ne is not (a NaN makes it true), and -0 equals +0. A
-// subnormal input is zero of its sign, so it equals either zero.
+// setp.f32's comparisons, IEEE's: eq, lt, le, gt and ge are ordered (a NaN makes them false),
+// ne is not (a NaN makes it true), and -0 equals +0. A subnormal input is zero of its sign,
+// so it equals either zero.
 bool float_compare(Comparison comparison, uint32_t a_bits, uint32_t b_bits) {
     const float a = bits_float(no_subnormal(a_bits));
     const float b = bits_float(no_subnormal(b_bits));
@@ -90,17 +78,10 @@ bool float_compare(Comparison comparison, uint32_t a_bits, uint32_t b_bits) {
 
 __extension__ typedef unsigned __int128 Wide; // GCC's: 128 bits hold any exactly aligned sum below
 
-// fma's a x b + c, exact, rounded once to single precision, nearest even --
-// the simulator's own integer arithmetic, not the host's fmaf. The product of
-// the two 24-bit significands is exact in 48 bits; it and c's significand
-// go 64 bits up (guard bits), and the one with the smaller exponent is
-// shifted down to the other's: exactly while the distance is at most 64;
-// further, what falls off the bottom is kept as one sticky bit, which then
-// sits more than 60 bits below where the sum is rounded, so the rounding
-// sees the exact sum's. The sum is rounded at its 24th bit, or at 2^-149
-// below the normal range (the IEEE result, subnormal included; the caller
-// flushes that). NaN in, inf x 0, inf - inf: NaN. An exact zero sum of
-// nonzero terms is +0; of two zeros, -0 only when both are.
+// fma's a x b + c: exact, then rounded once to single precision, to nearest even. The
+// simulator's own integer arithmetic, not the host's fmaf. It gives IEEE's result, a
+// subnormal included (the caller flushes that). The smaller term is shifted down with one
+// sticky bit, which sits far below the rounding point, so the rounding is the exact sum's.
 uint32_t fused_multiply_add(uint32_t a, uint32_t b, uint32_t c) {
     constexpr uint32_t sign_bit = 0x80000000u;
     constexpr uint32_t infinity = 0x7f800000u;
@@ -161,8 +142,7 @@ uint32_t fused_multiply_add(uint32_t a, uint32_t b, uint32_t c) {
     const auto high = static_cast<uint64_t>(magnitude >> 64);
     const int32_t top = high != 0 ? 127 - std::countl_zero(high)
                                   : 63 - std::countl_zero(static_cast<uint64_t>(magnitude));
-    // The exponent of the result's last bit: 24 bits from its top, at most
-    // down to 2^-149.
+    // The exponent of the result's last bit: 24 bits from its top, at most down to 2^-149.
     int32_t last = std::max(top + e - 23, -149);
     const int32_t below = last - e;
     Wide kept = 0;
@@ -190,9 +170,9 @@ uint32_t single_precision(Operation operation, Words... words) {
     return no_subnormal(operation(no_subnormal(words)...));
 }
 
-// The operations src/isa.hpp's table gives `unit`, by name, each once (a
-// register and an immediate form share one), in opcode order; with
-// `uniform`, only those whose second source may be a uniform register.
+// The operations src/isa.hpp's table gives `unit`, by name, each once (a register and an
+// immediate form share one), in opcode order. With `uniform`, only those whose second source
+// may be a uniform register.
 std::string operations_of(IssueUnit unit, bool uniform) {
     std::vector<std::string> names;
     for (uint32_t value = 0; value < isa_tables::opcodes.size(); ++value) {
@@ -206,8 +186,8 @@ std::string operations_of(IssueUnit unit, bool uniform) {
     return list;
 }
 
-// A unit that takes a setp: its results carry a tag that sends a predicate
-// to the predicate file instead of the RF write port.
+// Whether `unit` takes a setp: its results then carry a tag that sends a predicate to the
+// predicate file instead of the RF write port.
 bool takes_setp(IssueUnit unit) {
     for (uint32_t value = 0; value < isa_tables::opcodes.size(); ++value) {
         const auto opcode = static_cast<Opcode>(value);
@@ -222,12 +202,10 @@ bool takes_setp(IssueUnit unit) {
 // Arithmetic pipeline
 // ===========================================================================
 
-// The arithmetic pipeline in the RF read stage: the instruction in its last
-// stage has its operands at the RF output and executes; the one in stage 0
-// (accepted last cycle: the issue register's) samples its round -- its vector
-// registers through the read ports the round owns, its uniform ones through
-// the URF's -- and its write mask joins the round: its lanes AND the issue
-// cycle's active mask are the result's lane enables.
+// The arithmetic pipeline in the RF read stage: the instruction in its last stage has its
+// operands at the RF output and executes. The one in stage 0 (accepted last cycle) samples
+// its round, and its write mask with it: those lanes AND the issue cycle's active mask are
+// the result's lane enables.
 void Machine::step_arithmetic_reads(Wires& w) {
     if (const auto& ready = arithmetic_reads_.last(); ready.has_value()) execute_arithmetic(*ready);
     const auto& first = arithmetic_reads_.stage(0);
@@ -242,9 +220,8 @@ void Machine::step_arithmetic_reads(Wires& w) {
     w.arithmetic_sampled = std::move(sampled);
 }
 
-// The arithmetic pipeline's operand latches: the instruction in stage 0 goes
-// on with the round it sampled now; the one in the last stage executed now
-// and leaves; issue's accepted instruction enters stage 0.
+// The arithmetic pipeline's operand latches after this cycle: the instruction in stage 0
+// goes on with the round it sampled now, and issue's accepted instruction enters stage 0.
 void Machine::drive_arithmetic_reads(const Wires& w) {
     if (w.arithmetic_sampled.has_value()) {
         arithmetic_reads_.replace(0, w.arithmetic_sampled, "drive_arithmetic_reads: the sample");
@@ -260,23 +237,21 @@ void Machine::execute_arithmetic(const ArithmeticRead& pending) {
         throw_issue_panic(IssueSite{cycle_, pending.warp, pending.pc, inst, &config_.mma_shapes}, reason);
     };
     LaneWords result(config_.lanes, 0);
-    // The round holds each source register once; duplicated operand slots
-    // broadcast from the same captured latch.
+    // The round holds each source register once: an operand named twice reads one latch.
     const auto operand = [&](uint8_t reg, uint32_t lane) {
         for (std::size_t i = 0; i < pending.reads.size(); ++i) {
             if (pending.reads[i] == reg) return pending.operands[i][lane];
         }
         throw SimError("internal arithmetic operand was not in its read round");
     };
-    // The second source: a vector register's lane, or -- the U bit -- the
-    // uniform register latched with the round (the round's one uniform read),
-    // the same word in every lane.
+    // The second source: a vector register's lane or, with the U bit, the round's one
+    // uniform register, the same word in every lane.
     const auto source_b = [&](uint32_t lane) {
         return inst.src1_uniform ? pending.uniform_operands.at(0) : operand(inst.src1, lane);
     };
     switch (inst.opcode) {
     case Opcode::sread:
-        // The per-lane special registers; WARP_ID / N_WARPS are usread's.
+        // The per-lane special registers. WARP_ID / N_WARPS are usread's.
         for (uint32_t lane = 0; lane < config_.lanes; ++lane) {
             switch (static_cast<SpecialReg>(inst.imm)) {
             case SpecialReg::lane_id: result[lane] = lane; break;
@@ -349,9 +324,8 @@ void Machine::execute_arithmetic(const ArithmeticRead& pending) {
             result[lane] = operand(inst.src0, lane) ^ source_b(lane);
         }
         break;
-    // Register shifts use the low 5 bits of the per-lane amount: the datapath
-    // is a physical 5-bit shifter, so the masking IS the hardware, not a
-    // silently repaired error.
+    // Register shifts use the low 5 bits of the per-lane amount: the datapath is a 5-bit
+    // shifter, so the masking is the hardware, not a silently repaired error.
     case Opcode::shl:
         for (uint32_t lane = 0; lane < config_.lanes; ++lane) {
             result[lane] = operand(inst.src0, lane) << (source_b(lane) & 31);
@@ -394,8 +368,7 @@ void Machine::execute_arithmetic(const ArithmeticRead& pending) {
         }
         break;
     case Opcode::mul24:
-        // The low 24 bits of each source, unsigned; the low 32 bits of the
-        // 48-bit product.
+        // The low 24 bits of each source, unsigned: the low 32 bits of their 48-bit product.
         for (uint32_t lane = 0; lane < config_.lanes; ++lane) {
             const uint64_t a = operand(inst.src0, lane) & 0xffffffu;
             const uint64_t b = source_b(lane) & 0xffffffu;
@@ -421,8 +394,7 @@ void Machine::execute_arithmetic(const ArithmeticRead& pending) {
         }
         break;
     case Opcode::cvt_pack:
-        // Its inputs are single precision (a subnormal is zero: it would
-        // round to a half's zero of its sign anyway); its results are halves,
+        // Its inputs are single precision, so a subnormal is zero. Its results are halves,
         // whose subnormals are kept.
         for (uint32_t lane = 0; lane < config_.lanes; ++lane) {
             result[lane] = static_cast<uint32_t>(float_to_half_bits(no_subnormal(operand(inst.src0, lane)))) |
@@ -478,20 +450,17 @@ void Machine::execute_arithmetic(const ArithmeticRead& pending) {
         break;
     default: fail("non-arithmetic instruction in RF read pipeline");
     }
-    // Into its unit's black box: in its output register E cycles from now,
-    // at the write port it booked. Every lane computes; the issue cycle's
-    // active mask AND the instruction's write mask (sampled with the
-    // operands) is the write's lane enables (the port, its cycle and the
-    // booking are the same whatever the lanes, none included).
+    // Into its unit's black box: at its output register the unit's latency from now, at
+    // the write port it booked. Every lane computes whatever the lane enables: the port,
+    // its cycle and the booking do not depend on the mask.
     arithmetic_black_boxes_[static_cast<std::size_t>(arithmetic_unit(inst))].deliver(
         ArithmeticResult{warp.id, inst.dst, is_setp(inst.opcode), result, pending.active_mask}, cycle_,
         "execute_arithmetic");
 }
 
-// The units' results at their output registers now, each the write it booked
-// at the RF write port for this cycle, the slowest unit's first: every lane's
-// word, its lane enables, no depbar (a fixed result's visibility is known at
-// its issue). A setp's result goes to the predicate file instead.
+// The units' results at their output registers now, each the write it booked at the RF write
+// port for this cycle, the slowest unit's first. No depbar: a fixed result's visibility is
+// known at its issue. A setp's result goes to the predicate file instead.
 Machine::FixedRfWrites Machine::arithmetic_rf_writes() const {
     FixedRfWrites writes;
     for (const auto unit : units_slowest_first_) {
@@ -502,11 +471,9 @@ Machine::FixedRfWrites Machine::arithmetic_rf_writes() const {
     return writes;
 }
 
-// A setp's result at its unit's output now (the ALU's integer compares, the
-// FPU's setp.f32): its predicate, a bit per lane (the lane's word nonzero),
-// into the predicate file in its enabled lanes. Two units' setps may present
-// in one cycle; one write per predicate is ever in flight (src/timing.hpp),
-// so they are different predicates or different warps.
+// A setp's result at its unit's output now goes to the predicate file: a bit per lane, in its
+// enabled lanes. Two units' setps may present in one cycle. They are then different
+// predicates or different warps: one write per predicate is ever in flight.
 void Machine::present_setp_predicate(Wires& w) const {
     for (const auto& black_box : arithmetic_black_boxes_) {
         const auto& result = black_box.output();
@@ -519,8 +486,7 @@ void Machine::present_setp_predicate(Wires& w) const {
     }
 }
 
-// Which unit executes a fixed-latency instruction: the one src/isa.hpp's
-// opcode table names.
+// Which unit executes a fixed-latency instruction: the one src/isa.hpp's opcode table names.
 Machine::ArithmeticUnit Machine::arithmetic_unit(const Instruction& inst) {
     if (is_alu_operation(inst.opcode)) return ArithmeticUnit::alu;
     if (is_fpu_operation(inst.opcode)) return ArithmeticUnit::fpu;
@@ -532,13 +498,10 @@ Machine::ArithmeticUnit Machine::arithmetic_unit(const Instruction& inst) {
 // The three units as black boxes (src/machine/blackbox.hpp)
 // ===========================================================================
 //
-// A unit takes an instruction when it executes (the arithmetic pipeline's
-// last stage): its operands from the vector RF's read registers, the one
-// uniform word it read (ur2r's, or a uniform second source's; the ALU and the
-// FPU), the instruction, its warp and its lane enables from that stage. It computes the
-// whole result then (execute_arithmetic, above: the inside of all three) and
-// holds it E cycles, to its output register. What a real unit holds in its
-// stages is not simulated.
+// A unit takes an instruction when it executes (the arithmetic pipeline's last stage): its
+// vector operands, the one uniform word it read, the instruction, its warp and its lane
+// enables. It computes the whole result then (execute_arithmetic) and holds it for its
+// latency, to its output register. What a real unit holds in its stages is not simulated.
 void Machine::declare_arithmetic_black_boxes() {
     const auto& c = config_;
     const uint64_t lanes = c.lanes;
@@ -549,23 +512,18 @@ void Machine::declare_arithmetic_black_boxes() {
     };
     const BlackBoxPort control{"instruction, warp, lane enables", 64 + bits_for(c.core_warps) + lanes,
         "the arithmetic pipeline's last stage (in the open)"};
-    // A uniform word an instruction read in its round (ur2r's source, or the
-    // second source of an instruction with its U bit): in the operand latches
-    // when the URF's read delay is shorter than the RF's (it waits there),
-    // else straight from the URF's read registers. One word, the same for
-    // every lane.
+    // The uniform word an instruction read in its round (ur2r's source, or a second source
+    // with the U bit). It waits in the operand latches when the URF's read delay is shorter
+    // than the RF's, else it comes straight from the URF's read registers.
     const auto uniform_operand = [&](const std::string& name) {
         return BlackBoxPort{name, 32,
             c.urf_read_latency_cycles < c.rf_read_latency_cycles
                 ? "the arithmetic pipeline's operand latches (in the open)"
                 : "the uniform register file's read registers (the memory's)"};
     };
-    // Each unit's operations are the opcodes the table gives it. A result is
-    // its warp, destination, lanes' words and lane enables, a valid bit, and
-    // in a unit that takes a setp the tag that sends it to the predicate
-    // file. The warp and destination travel with a result because the write
-    // port needs them: the write was booked ahead, but a booking does not say
-    // where the result goes.
+    // Each unit's operations are the opcodes the table gives it. The warp and destination
+    // travel with a result because the write port needs them: the write was booked ahead,
+    // but a booking does not say where the result goes.
     const auto declare = [&](ArithmeticUnit unit, IssueUnit issue_unit, BlackBoxDeclaration black_box) {
         auto& at = arithmetic_black_boxes_[static_cast<std::size_t>(unit)];
         const bool setp = takes_setp(issue_unit);
@@ -589,8 +547,8 @@ void Machine::declare_arithmetic_black_boxes() {
         declare(ArithmeticUnit::alu, IssueUnit::alu, std::move(alu));
     }
 
-    // The FPU: the float ops, setp.f32 and mul24, every lane each cycle. With
-    // a uniform source an instruction's vector operands are one fewer.
+    // The FPU: the float ops, setp.f32 and mul24, every lane each cycle. With a uniform
+    // source an instruction's vector operands are one fewer.
     {
         BlackBoxDeclaration fpu("FPU");
         fpu.latency = c.timing.fadd;
@@ -602,14 +560,10 @@ void Machine::declare_arithmetic_black_boxes() {
         declare(ArithmeticUnit::fpu, IssueUnit::fpu, std::move(fpu));
     }
 
-    // The special-function unit (ex2, rcp, lg2, rsqrt: one table and one
-    // evaluator, so one timing for the four). It serves sfu.lanes lanes a
-    // cycle, so an instruction's G = ceil(lanes / sfu.lanes) lane groups start
-    // one a cycle (issue keeps two instructions G apart: the interval) and
-    // the last leaves the function pipeline sfu.latency_cycles (Ls) after it
-    // starts: E = G - 1 + Ls. What it computes is not opaque: the table and
-    // the integer sum of src/machine/sfu.cpp. Its stages and its timing are
-    // the box.
+    // The special-function unit (ex2, rcp, lg2, rsqrt). It serves sfu.lanes lanes a cycle,
+    // so an instruction's lane groups start one a cycle: its latency counts them, and issue
+    // keeps two of its instructions that many cycles apart (the interval). What it computes
+    // is not opaque (src/machine/sfu.cpp). Its stages and its timing are the box.
     {
         const uint64_t groups = (lanes + c.sfu_lanes - 1) / c.sfu_lanes;
         BlackBoxDeclaration sfu("special-function unit");

@@ -79,7 +79,7 @@ TEST(FrontEnd, several_warps_issue_and_fetch) {
                     at + ": the warp that issued last was left with an instruction in its FIFO" + log);
             }
             if (warps == 2) {
-                require(warp == i / 9 && pc == 8 * (i % 9), at + ": not warp 0's nine words, then warp 1's" + log);
+                require(warp == i / 9 && pc == 8 * (i % 9), at + ": not warp 0's words, then warp 1's" + log);
             } else if (i < 16) {
                 require(warp == 2 * (i / 2) && pc == 8 * (i % 2),
                     at + ": not the even warps' first packets, each the highest landed" + log);
@@ -147,8 +147,8 @@ TEST(FrontEnd, conditional_branch) {
             require(issued_at(*machine, target_pc) == std::vector<uint64_t>{t + nanosm::branch_taken_interval} &&
                     fetches_of(target_packet) ==
                         std::vector<uint64_t>{t, t + nanosm::branch_taken_interval - nanosm::fetch_to_issue},
-                what + "the target's packet was not dropped at t + 1 and read again at t + 2, its second half "
-                       "issuing at t + 4:" + issue_log(*machine));
+                what + "the target's packet was not dropped at the resolve and read again right after, its second half "
+                       "issuing the taken interval after the branch:" + issue_log(*machine));
             require(issued_at(*machine, bra_pc + 8).empty() && issued_at(*machine, bra_pc + 16).empty() &&
                     machine->read_reg(0, 0, 6) == 0 && machine->read_reg(0, 0, 7) == 0,
                 what + "an old-path word, or the first half of the target's packet, had an effect");
@@ -180,7 +180,7 @@ TEST(FrontEnd, conditional_branch) {
         } else {
             require(issued_at(*machine, bra_pc + 8) == std::vector<uint64_t>{t + nanosm::branch_not_taken_interval} &&
                     issued_at(*machine, bra_pc + 16) == std::vector<uint64_t>{t + nanosm::branch_not_taken_interval + 1},
-                what + "the fall-through did not issue at t + 2:" + issue_log(*machine));
+                what + "the fall-through did not issue the not-taken interval after the branch:" + issue_log(*machine));
             require(fetches_of(bra_pc).size() == 1 && fetches_of(target_packet).size() == 1,
                 what + "a kept fall-through packet was fetched again");
             require(machine->read_reg(0, 0, 6) == 6 && machine->read_reg(0, 0, 7) == 7, what + "fall-through data");
@@ -201,7 +201,7 @@ TEST(FrontEnd, conditional_branch) {
         )");
         machine->run();
         const uint64_t t = nanosm::fetch_to_issue + 3;
-        require(issued_at(*machine, 3 * 8) == std::vector<uint64_t>{t}, form + ": the branch did not issue at c5");
+        require(issued_at(*machine, 3 * 8) == std::vector<uint64_t>{t}, form + ": the branch did not issue at t");
         const uint32_t next_pc = taken ? 5 * 8 : 4 * 8;
         const auto interval = taken ? nanosm::branch_taken_interval : nanosm::branch_not_taken_interval;
         require_eq(issued_at(*machine, next_pc), std::vector<uint64_t>{t + interval},
@@ -283,7 +283,7 @@ TEST(FrontEnd, setp_to_branch_distance) {
     const auto& profile = canonical_profile();
     const auto setp = nanosm::decode(nanosm::assemble_asm(hand_asm(profile, "setp.eq.u32 p0, r0, r0\nhalt"), profile).words[0]);
     const auto distance = nanosm::issue_to_predicate_visible(setp, profile) - nanosm::issue_to_predicate_sample;
-    require(distance == 4, "the canonical setp -> bra.uni distance is not 4");
+    require(distance == 4, "the canonical setp -> bra.uni distance");
     const auto qtx = qtx_program("setp.eq.u32 p0, r0, r0\n@p0 bra.uni target\nmov r5, 1\ntarget: halt\n", profile);
     require(qtx.instructions[0].control.stall == distance, "qtxc did not place the bra.uni at the distance");
     const auto program = [&](uint32_t stall) {
@@ -314,13 +314,13 @@ TEST(FrontEnd, setp_to_branch_distance) {
 // alone would let launch with more warps is refused past it.
 TEST(FrontEnd, warp_slots_and_profile_fields) {
     const auto& profile = canonical_profile();
-    require(profile.core_warps == 16, "the canonical profile does not declare 16 warps");
+    require(profile.core_warps == 16, "this test is written for another core.warps");
     const auto kernel = compile("mov r0, 1\nhalt", profile);
     nanosm::Machine(profile, kernel, launch_warps(16)).run();
     for (const uint32_t warps : {17u, 32u}) {
         expect_error([&] { nanosm::Machine machine(profile, kernel, launch_warps(warps)); },
             {"launch of " + std::to_string(warps) + " warps exceeds the SM's 16 warp slots (core.warps)"},
-            std::to_string(warps) + " warps on 16 warp slots");
+            std::to_string(warps) + " warps, more than the SM's warp slots");
     }
 }
 
@@ -339,13 +339,13 @@ TEST(FrontEnd, redirect_behind_many_fetchers) {
     const auto fetches = fetch_records(*machine);
     for (uint32_t warp = 0; warp < 16; ++warp) {
         const auto [cycle, w, pc] = fetches.at(warp);
-        require(cycle == warp && w == warp && pc == 0, "packet 0 fetches were not c0..c15, warps 0..15");
+        require(cycle == warp && w == warp && pc == 0, "packet 0 fetches were not one a cycle, in warp order");
     }
     const auto [cycle16, warp16, pc16] = fetches.at(16);
     require(cycle16 == 16 && warp16 == 0 && pc16 == 16,
-        "warp 0's target packet was not read when the round-robin came back to it at c16");
+        "warp 0's target packet was not read when the round-robin came back to it");
     require(warp_issue_cycles(*machine, 0, 16) == std::vector<uint64_t>{16 + nanosm::fetch_to_issue},
-        "warp 0's target did not issue at c18:" + issue_log(*machine));
+        "warp 0's target did not issue fetch_to_issue after its read:" + issue_log(*machine));
     for (uint32_t warp = 0; warp < 16; ++warp) {
         require(machine->read_reg(warp, 0, 1) == 0 && machine->read_reg(warp, 0, 2) == 2,
             "warp " + std::to_string(warp) + ": data");

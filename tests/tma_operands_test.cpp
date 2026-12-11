@@ -149,7 +149,7 @@ TEST(TmaOperands, tile_from_a_four_dimensional_tensor) {
     require_tile(machine, 512, {-2, 3, 4, 1}, 4, 2, "tile at head 3 (outside)");
     const auto& summary = machine.trace().summary();
     require(summary.tma_logical_bytes == 256 && summary.tma_useful_bytes == 6 * 2 * 4,
-        "logical / useful bytes: two 128-byte tiles, 12 elements in the tensor");
+        "logical / useful bytes: both whole tiles, only the elements in the tensor");
 }
 
 // The cycles of the operand read: when a command is pushed into the queue, which instructions
@@ -161,7 +161,7 @@ TEST(TmaOperands, uniform_reader_refused_during_the_rounds) {
             nanosm::tma_operand_rounds(3) == 3 && nanosm::tma_operand_rounds(4) == 3,
         "rounds for N = 1 .. 4");
     require(nanosm::issue_to_tma_command(2, profile) == 3 && nanosm::issue_to_tma_command(4, profile) == 4,
-        "a .2d is pushed at issue + 3, a .4d at issue + 4");
+        "the cycles from issue to push of a .2d and of a .4d");
     const std::string setup = R"(
         umov ur0, 0
         umov ur4, 256
@@ -184,10 +184,10 @@ TEST(TmaOperands, uniform_reader_refused_during_the_rounds) {
     const auto readers = issues_named(refused, "uaddi");
     const auto pushes = command_pushes(refused);
     require(four.size() == 1 && two.size() == 1 && readers.size() == 2 && pushes.size() == 2, "the run's issues");
-    require_eq(readers[0], four[0] + 3, "the issue of the reader behind the .4d (T + 3)");
-    require_eq(readers[1], two[0] + 2, "the issue of the reader behind the .2d (T + 2)");
+    require_eq(readers[0], four[0] + 3, "the issue of the reader behind the .4d");
+    require_eq(readers[1], two[0] + 2, "the issue of the reader behind the .2d");
     require(pushes[0] == four[0] + 4 && pushes[1] == two[0] + 3, "the commands were pushed at the wrong cycles");
-    require(refused.trace().summary().urf_read_ports_held == 3, "three refused warp-cycles");
+    require(refused.trace().summary().urf_read_ports_held == 3, "the count of refused warp-cycles");
     require(refused.trace().summary_text().find("urf: writes=10 read_ports_held=3\n") != std::string::npos,
         "the summary's urf line");
     require(refused.read_ureg(0, 3) == 6 && refused.read_ureg(0, 5) == 7, "the readers' results");
@@ -213,8 +213,8 @@ TEST(TmaOperands, uniform_reader_refused_during_the_rounds) {
     per_lane.run(20000);
     const auto behind = issues_named(per_lane, "tma.load.4d");
     require(issues_named(per_lane, "add") == std::vector<uint64_t>{behind.at(0) + 3},
-        "the add with a uniform source behind the .4d did not issue at T + 3");
-    require(per_lane.trace().summary().urf_read_ports_held == 2, "two refused warp-cycles for the add");
+        "the issue of the add with a uniform source behind the .4d");
+    require(per_lane.trace().summary().urf_read_ports_held == 2, "the count of refused warp-cycles for the add");
     require_lanes(per_lane, 3, 7, "the add's result");
 
     nanosm::Machine two_warps(profile, compile(R"(

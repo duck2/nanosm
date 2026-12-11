@@ -186,16 +186,16 @@ TEST(Rmw, store_pause_sequence) {
         const uint64_t w = g + 16 + d + lb + c;
         const auto rmws = rmw_slices(*machine);
         require(rmws.size() == 1 && rmws[0].start == g + 4 && rmws[0].read == g + 16 && rmws[0].write == w,
-            what + "the RMW did not start at g + 4, read at g + 16 (X's last round + 1), write at g + 16 + D + Lb + C:" +
+            what + "the RMW did not start at the event, read the cycle after X's last round, write D + Lb + C later:" +
                 describe(rmws) + " | issues" + issue_log(*machine));
         auto expected = sixteen_rounds(g);               // X
         for (const auto cycle : sixteen_rounds(w + 1)) expected.push_back(cycle); // Y
-        require_eq(grant_cycles(*machine, "A-write", "simt"), expected, what + "store rounds (X g..g + 15, Y from w + 1)");
+        require_eq(grant_cycles(*machine, "A-write", "simt"), expected, what + "store rounds (X from g, Y after the pause)");
         require_eq(issued_at(*machine, 4 * 8), std::vector<uint64_t>{x + 1}, what + "Y's issue (right after X)");
         require_eq(mbar_landed, w + d, what + "the RMW's write's landing (w + D)");
         require_eq(y_landed, w + 1 + d, what + "Y's first round's landing (w + 1 + D)");
         require_eq(machine->trace().summary().shmem_store_paused, w - (g + 15),
-            what + "store_paused (g + 16 .. w: Y waiting in serve under the pause)");
+            what + "store_paused (the cycles Y waits in serve under the pause)");
         require_lanes(shmem_lanes(*machine, 8, 64), 0x5a, what + "X's store data");
         require_lanes(shmem_lanes(*machine, 12, 64), 0x5a, what + "Y's store data");
     }
@@ -223,7 +223,7 @@ TEST(Rmw, store_pause_sequence) {
     const auto g = stores.front();
     const auto read = rmws[0].read;
     const auto write = rmws[0].write;
-    require(start == g + 2 && rmws[0].start == start, "two warps: the RMW did not start in the cycle the event was held (g + 2)");
+    require(start == g + 2 && rmws[0].start == start, "two warps: the RMW did not start in the cycle the event was held");
     require(std::vector<uint64_t>(stores.begin(), stores.begin() + 16) == sixteen_rounds(g) && read == g + 16 &&
             write == read + read_return(profile) + profile.shmem_rmw_compute_cycles,
         "two warps: the RMW's read was not granted the cycle after the store's last round, or its write D + Lb + C "
@@ -334,7 +334,7 @@ TEST(Rmw, rmw_store_alternation) {
     }
     const auto rmws = rmw_slices(*machine);
     const auto all_stores = store_starts(*machine);
-    require(rmws.size() == 8 && all_stores.size() == 8, "eight RMWs and eight stores:" + describe(rmws));
+    require(rmws.size() == 8 && all_stores.size() == 8, "not an RMW per event and a store per sts:" + describe(rmws));
     std::vector<std::pair<uint64_t, char>> starts;
     std::map<uint64_t, uint64_t> write_of; // an RMW's start -> its write grant
     for (const auto& rmw : rmws) {
@@ -354,7 +354,7 @@ TEST(Rmw, rmw_store_alternation) {
         require(order[i] != order[i + 1], "RMW (R) and store (S) starts did not alternate: " + order + describe(rmws));
         if (order[i] != 'S') continue;
         require(starts[i].first == write_of.at(starts[i - 1].first) + 1 && starts[i + 1].first == starts[i].first + 1,
-            "a store did not start at the RMW's write grant + 1, or the next RMW at + 2: " + order + describe(rmws));
+            "a store did not start right after the RMW's write grant, or the next RMW right after it: " + order + describe(rmws));
     }
     for (const auto& rmw : rmws) require(rmw.read == rmw.start, "an RMW did not read in its start cycle:" + describe(rmws));
     for (const auto cycle : grant_cycles(*machine, "A-write", "simt")) {
@@ -404,7 +404,7 @@ TEST(Rmw, simt_rmw_waits_for_own_stores) {
             "the arrive was ordered behind its own sts at issue");
         require(rmws[1].detail == "arrive, address=4160" && rmws[1].start == w + 17 && rmws[1].read == w + 17 &&
                 rmws[1].write == w + 17 + rmw,
-            "the arrive's RMW did not start and read at w + 17, after the sts's last round:" + describe(rmws));
+            "the arrive's RMW did not start and read the cycle after the sts's last round:" + describe(rmws));
         require(machine->read_mbar_state(4160).remaining == 1, "the arrive was lost");
     }
 
@@ -481,9 +481,9 @@ TEST(Rmw, rmw_admission_fairness) {
     }
     std::string seen;
     for (const auto& [cycle, detail] : services) seen += " c" + std::to_string(cycle) + ": " + detail + ";";
-    require(services.size() >= 9, "fewer than nine RMW services:" + seen);
+    require(services.size() >= 9, "too few RMW services:" + seen);
     require_eq(std::vector<RmwService>(services.begin(), services.begin() + 9), expected,
-        "the first nine RMW services (SIMT RMWs and engine events alternating)");
+        "the first RMW services (SIMT RMWs and engine events alternating)");
     const auto state = machine->read_mbar_state(4160);
     require(state.remaining == 1 && !state.phase, "an arrive was lost");
 
@@ -501,7 +501,7 @@ TEST(Rmw, rmw_admission_fairness) {
     require(m + 2 + issue_to_shmem_grant(profile) == p + 1, "the tie is built for the canonical depths");
     require_eq(issued_at(*tie, 2 * 8), std::vector<uint64_t>{m}, "first tie: the commit's issue (m)");
     require_eq(issued_at(*tie, 4 * 8), std::vector<uint64_t>{m + 2},
-        "first tie: the arrive's issue (m + 2: in serve the cycle after the commit was presented)");
+        "first tie: the arrive's issue (in serve the cycle after the commit was presented)");
     require_eq(mbar_rmw_services(*tie),
         std::vector<RmwService>{{p + 1, "arrive, address=4168"}, {p + 1 + busy, "arrive (mma.commit), address=4160"}},
         "first tie: RMW services (the SIMT arrive at P + 1, the commit after it)");
@@ -565,7 +565,7 @@ TEST(Rmw, signed_tx_both_orders) {
         "the expect_tx after the TMA's complete_tx did not complete the phase");
     const auto& summary = machine.trace().summary();
     require_eq(summary.shmem_a_read_tma, 1, "A-read rounds served to the TMA (its descriptor only)");
-    require_eq(summary.shmem_requests, 3, "shmem requests (the descriptor read and two sector placements)");
+    require_eq(summary.shmem_requests, 3, "shmem requests (the descriptor read and the sector placements)");
     for (uint32_t i = 0; i < 16; ++i) require(machine.read_shmem_u32(2048 + 4 * i) == pattern_word(i), "TMA data");
 }
 
@@ -603,7 +603,7 @@ TEST(Rmw, tx_range_panics) {
         mbar.arrive.expect_tx [ur4], ur2
         halt
     )", 1, {{4160, mbar_state(2, 2)}});
-    expect_panic(*rising, {"transaction byte count overflow"}, "a tx count above 2^20 - 1");
+    expect_panic(*rising, {"transaction byte count overflow"}, "a tx count above the limit");
     auto operand = debug_machine(profile, R"(
         umov ur4, 4160
         umov ur2, 1048576
@@ -616,10 +616,10 @@ TEST(Rmw, tx_range_panics) {
         {{4160, mbar_state(1, 1)}});
     falling->complete_mbar_tx(4160, 1048575, 0);
     while (falling->read_mbar_state(4160).tx_bytes == 0) tick_capped(*falling);
-    require(falling->read_mbar_state(4160).tx_bytes == -1048575, "the count did not reach -(2^20 - 1)");
+    require(falling->read_mbar_state(4160).tx_bytes == -1048575, "the count did not reach the negative limit");
     while (falling->tma_mbar_event_held()) tick_capped(*falling);
     falling->complete_mbar_tx(4160, 1048575, 0);
-    expect_panic(*falling, {"transaction byte count underflow"}, "a tx count below -(2^20 - 1)");
+    expect_panic(*falling, {"transaction byte count underflow"}, "a tx count below the negative limit");
 }
 
 // SANITIZER: a TMA load's complete_tx that reaches its mbar in a later phase than the one the load

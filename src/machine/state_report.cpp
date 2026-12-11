@@ -1,6 +1,6 @@
 // The state report: every piece of clocked state by unit, with what the code knows of its size,
 // and every black box's contract.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -41,10 +41,9 @@ std::string size_text(const StateSize& size) {
 
 } // namespace
 
-// The black boxes (blackbox.hpp), each declared where it is defined: the
-// arithmetic units (arith.cpp), the tensor core's
-// arithmetic (tensor_core.cpp), and the memories, beside each in machine.hpp.
-// Listed by unit.
+// The black boxes (blackbox.hpp), each declared where it is defined: the arithmetic units
+// (arith.cpp), the tensor core's arithmetic (tensor_core.cpp), and the memories, beside each
+// in machine.hpp. Listed by unit.
 void Machine::declare_black_boxes() {
     declare_arithmetic_black_boxes();
     declare_mma_core_black_box();
@@ -59,14 +58,11 @@ void Machine::declare_black_boxes() {
 }
 
 // ===========================================================================
-// The report. Per unit: each piece of clocked state (AllClocked, in
-// declaration order) with its kind, its name and its size -- a group's
-// members, a pipeline's stages, a FIFO's capacity and ports, a memory's shape.
-// Then each black box's contract: its latency and the profile settings it
-// comes from, its interval, an arithmetic unit's operations, its inputs and
-// outputs.
+// The report
 // ===========================================================================
 
+// Per unit, each piece of clocked state (AllClocked, in declaration order) with its kind, its
+// name and its size. Then each black box's contract.
 std::string Machine::state_report() const {
     std::ostringstream out;
     const auto sizes = clocked_.sizes();

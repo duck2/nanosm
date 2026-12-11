@@ -1,42 +1,7 @@
-// The kernel's own memory by name (src/qtxc/; docs/qtx.md "Memory"): the
-// `.shmem` and `.tmem` lines, where qtxc puts each object, and the same lines
-// as assembly carries them.
-//
-//     .shmem QBUF[2],   rows=32, cols=64, elem=2          a tile: rows back to back, a row is cols x elem bytes
-//     .shmem STATS[2],  bytes=1024, align=4               a plain buffer
-//     .shmem OSTAGE[2], rows=32, cols=64, elem=4, over=QBUF, KBUF[0]
-//     .tmem  S[2],      rows=32, cols=64                  tensor memory, in words
-//
-// An object is the author's bookkeeping: the machine never sees one, only the
-// addresses instructions carry. So a line says nothing about a layout (a
-// tile's layout is its TMA descriptor's and the tensor core's, both keyed by
-// the address: src/layout.hpp), and its alignment is its own statement:
-//
-//   - `align=` is in the memory's unit (bytes; words for tmem) and replaces
-//     the default. The defaults are only what the machine needs: a shared
-//     tile on a multiple of its row and of 64 bytes (swizzle64's base rule;
-//     64 is also what a TMA buffer needs), a plain buffer on 64, a tmem tile
-//     on four of its rows (a matmul result's and an acc.ld's pointer rule).
-//     A kernel that needs more says so (FlashAttention's software shuffle
-//     wants its tiles on 16-row multiples).
-//   - An array's elements are contiguous: element i is at NAME + i x stride,
-//     the stride being one element rounded up to the alignment.
-//
-// Placement: objects go one after another from address 0 in the order they
-// are declared, each on its alignment; the launch block (.param / .mbar /
-// .data) stays at the top of shared memory; an object that does not fit is
-// named. Two objects never overlap unless one says `over=`: it is then not
-// placed but laid on the objects it lists (a bare array name is all its
-// elements), which must follow one another in that order and be large enough
-// (up to the last covered element's own size: the padding after an object is
-// not its own). The first of them takes the overlay's alignment before
-// anything is placed.
-//
-// Assembly carries each line with the address qtxc chose (`at=ADDRESS`,
-// assembly only), so reading it back needs no placement. A hand-written
-// assembly may put an object elsewhere, under the same rules: on its
-// alignment, inside its memory, apart from the others unless it says over=
-// (and then inside what it names).
+// The kernel's own memory by name (docs/qtx.md "Memory"): the `.shmem` and `.tmem` lines, where
+// qtxc puts each object, and the same lines as assembly carries them (with `at=ADDRESS`). An
+// object is the author's bookkeeping: the machine never sees one, only the addresses instructions
+// carry.
 
 #include "qtxc/internal.hpp"
 #include "layout.hpp"
@@ -91,11 +56,9 @@ std::pair<std::string, std::optional<uint32_t>> target_of(const std::string& tex
 
 } // namespace
 
-// `.shmem` / `.tmem` (`tail`: the line after the directive's name). The
-// object is appended to `objects` -- before its `align=` is read, so that an
-// alignment may be written with the object's own row (align=16 *
-// NAME.row_bytes). It has no address yet unless the line gives one (`at=`,
-// assembly: allow_at).
+// Parses a `.shmem` / `.tmem` line (`tail`: the line after the directive's name) and appends its
+// object to `objects`. The object is appended before its `align=` is read, so that an alignment
+// may name the object's own row (align=16 * NAME.row_bytes). `at=` is assembly's (allow_at).
 void parse_object_directive(
     const std::string& tail, bool tmem, const std::unordered_map<std::string, int32_t>& constants, uint32_t line,
     bool allow_at, std::vector<MemoryObject>& objects) {
@@ -120,7 +83,7 @@ void parse_object_directive(
     for (const auto& earlier : objects) {
         if (earlier.name == object.name) throw SimError(at(line) + "duplicate symbol '" + object.name + "'");
     }
-    // key=value items; what follows `over=` without a key of its own belongs to it.
+    // key=value items. What follows `over=` without a key of its own belongs to it.
     std::vector<std::pair<std::string, std::string>> items;
     for (std::size_t index = 1; index < args.size(); ++index) {
         const auto equals = args[index].find('=');
@@ -224,9 +187,10 @@ void parse_object_directive(
     }
 }
 
-// Every object that has no address yet gets one (the rule at the top of this
-// file). `shmem_limit`: where the launch block starts, or the end of shared
-// memory; `tmem_words`: the profile's tmem.
+// Gives every object that has no address one, then checks every object's address. Objects go one
+// after another from address 0 in the order declared, each on its alignment. An overlay (over=)
+// is laid on the objects it lists. `shmem_limit`: where the launch block starts, or the end of
+// shared memory. `tmem_words`: the profile's tmem.
 void place_objects(std::vector<MemoryObject>& objects, uint32_t shmem_limit, uint64_t tmem_words) {
     struct Target {
         std::size_t object = 0;
@@ -294,11 +258,9 @@ void place_objects(std::vector<MemoryObject>& objects, uint32_t shmem_limit, uin
         object.placed = true;
         next = address + object_extent(object);
     }
-    // The overlays, on what they named. What an overlay may use is the run of
-    // its targets: from the first one's base to the LAST covered element's
-    // base + size. The stride (an element rounded up to the alignment) counts
-    // only between two elements of one array: the padding after an object's
-    // last element is not the object's, and the next declaration may sit in it.
+    // The overlays, on what they named. An overlay may use from its first target's base to the
+    // LAST covered element's base + size, not its stride: the padding after an object's last
+    // element is not the object's, and the next declaration may sit in it.
     for (std::size_t index = 0; index < objects.size(); ++index) {
         auto& object = objects[index];
         if (object.over.empty()) continue;
@@ -346,11 +308,9 @@ void place_objects(std::vector<MemoryObject>& objects, uint32_t shmem_limit, uin
         object.address = static_cast<uint32_t>(start);
         object.placed = true;
     }
-    // Every object, wherever its address came from (qtxc's placement above, or
-    // an at= in hand-written assembly): on its alignment, inside its memory,
-    // and no two overlapping unless one says so. An overlay was held inside
-    // its targets above, so what is left is that the objects that lie over
-    // nothing are apart.
+    // Every object, wherever its address came from (the placement above, or an at= in assembly):
+    // on its alignment and inside its memory. An overlay was held inside its targets above, so
+    // only the objects that lie over nothing are checked to be apart.
     for (std::size_t index = 0; index < objects.size(); ++index) {
         const auto& object = objects[index];
         const auto what = at(object.line) + directive_of(object) + " " + object.name + ": ";

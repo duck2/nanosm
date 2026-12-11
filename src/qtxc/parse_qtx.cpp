@@ -1,8 +1,7 @@
-// QTX frontend (src/qtxc/): parses QTX source text into IrProgram with 32-bit
-// virtual register IDs, symbolic branch targets, lowered QTX pseudo-ops
-// (ld.param, wait, fence.g, not, fneg, fabs, natural constant operands, an
-// arrival's .release / .relaxed), and launch-flag tracking. Standard forms
-// delegate to parse_standard_op.
+// The qtx front end: parses qtx source into an IrProgram with virtual register IDs and symbolic
+// branch targets. It lowers what only qtx has (ld.param, wait, fence.g, not, fneg, fabs, constant
+// operands, an arrival's .release / .relaxed) and records the launch flags each line names. The
+// forms assembly shares go through parse_standard_op (parse_common.cpp).
 
 #include "qtxc/internal.hpp"
 
@@ -55,10 +54,9 @@ bool is_shift(Opcode op) {
     }
 }
 
-// An arrival is mbar.arrive or mbar.arrive.expect_tx, bare or with `.release`
-// (the same: an arrival is a release) or `.relaxed`. Returns the instruction
-// an arrival's spelling names and sets `relaxed`; any other op comes back as
-// written.
+// An arrival is mbar.arrive or mbar.arrive.expect_tx, bare or with `.release` (the same: an
+// arrival is a release) or `.relaxed`. Returns the instruction an arrival's spelling names and
+// sets `relaxed`. Any other op comes back as written.
 std::string arrival_instruction(const std::string& op, uint32_t line, bool& relaxed) {
     if (!op.starts_with("mbar.arrive.")) return op;
     for (const std::string base : {"mbar.arrive.expect_tx", "mbar.arrive"}) {
@@ -106,7 +104,8 @@ struct QtxFrontend final : RegBinder {
     std::unordered_map<std::string, int32_t> constants;
     std::unordered_map<std::string, std::size_t> label_index;
     std::unordered_map<std::string, uint8_t> section_flags;
-    std::unordered_map<std::string, std::pair<int, uint32_t>> index; // name -> (0 vec, 1 unif, 2 pred; id)
+    // name -> (0 vector, 1 uniform or 2 predicate, id)
+    std::unordered_map<std::string, std::pair<int, uint32_t>> index;
     std::unordered_map<std::string, bool> fixed_vector_source;
     std::string current_text;
 

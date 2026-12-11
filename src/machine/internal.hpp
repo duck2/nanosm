@@ -1,5 +1,5 @@
 // Small pure functions that more than one of the machine's files uses. Included by
-// src/machine/*.cpp only; each file gets its own copy (an anonymous namespace). The opcode
+// src/machine/*.cpp only: each file gets its own copy (an anonymous namespace). The opcode
 // classes not below are src/isa.hpp's.
 #pragma once
 
@@ -13,9 +13,9 @@ namespace nanosm {
 
 namespace {
 
-// setp's and usetp's integer comparisons: unsigned 32-bit, the .s32 ones
-// signed. An immediate arrives sign-extended from its 22-bit field either
-// way. (setp.f32's are the FPU's: src/machine/arith.cpp float_compare.)
+// setp's and usetp's integer comparisons: unsigned 32-bit, the .s32 ones signed. An immediate
+// arrives sign-extended either way. (setp.f32's are the FPU's: src/machine/arith.cpp
+// float_compare.)
 inline bool compare_setp(Opcode opcode, uint32_t lhs, uint32_t rhs) {
     const auto signed_lhs = static_cast<int32_t>(lhs);
     const auto signed_rhs = static_cast<int32_t>(rhs);
@@ -55,6 +55,7 @@ inline bool is_acc_transfer(Opcode opcode) {
     return unit == IssueUnit::acc_load || unit == IssueUnit::acc_store;
 }
 
+// The bus beats that move one sector, a beat being one DRAM tick.
 inline uint32_t beats_per_sector(const Config& config) {
     return (config.gmem_sector_bytes + config.gmem_bus_bytes_per_dram_tick - 1) /
         config.gmem_bus_bytes_per_dram_tick;

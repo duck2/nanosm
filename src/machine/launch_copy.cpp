@@ -1,6 +1,6 @@
 // The launch copy: the block the host placed in global memory is copied into the
 // parameter area of shared memory while the warps already run.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -9,24 +9,10 @@
 
 namespace nanosm {
 
-// The launch copy (docs/qtx.md "Launch"). The
-// host wrote the kernel's launch block into global memory and the launch
-// record says where it is, where it goes in shared memory and how long it
-// is. Nothing of it is in shared memory at the first cycle. The copy is the
-// TMA's engine doing one dense load with no instruction behind it: at reset
-// the TMA's queue holds one command and the walker registers are loaded from
-// the launch record (one row of 4-byte elements from the block's global
-// address to its shared address), so there is no descriptor fetch and no
-// barrier; its sectors go through the request channel, the bus, the ingress
-// FIFO, the TMA sector register and the port-B write like any load's, and
-// share them with the kernel's own work. The warps start at the first cycle
-// too. Each launch flag starts counted once in every warp (the depbar's
-// reset value) and is decremented in every warp when the copy has landed its
-// bytes (land_launch_bytes). When the last sector has landed the command
-// leaves the queue; a kernel's own TMA commands queue behind it meanwhile.
-// Hardware beyond the TMA's: the launch record (src/image.hpp), a 17-bit
-// landed counter, one comparator per flag, and one more decrement source on
-// each flag's counter in every warp.
+// Sets up the launch copy at reset (docs/qtx.md "Launch"): the TMA's queue holds one dense
+// load with no instruction behind it, its walker loaded from the launch record, so there is
+// no descriptor fetch and no barrier. Each launch flag starts counted once in every warp
+// and is lowered by land_launch_bytes.
 void Machine::start_launch_copy(const LaunchRecord& record) {
     if (config_.tma_queue_commands == 0) {
         throw SimError("internal: a launch record on a profile with no TMA (check_kernel_image refuses it)");
@@ -77,12 +63,8 @@ void Machine::start_launch_copy(const LaunchRecord& record) {
     sanitizer_.record_launch_copy(record.shared_address, record.shared_address + record.bytes);
 }
 
-// A sector of the launch copy has reached the RAM (placements are in order:
-// one sector register, one write transaction): the block's landed bytes
-// grow, and every launch flag whose cut they now reach is decremented in
-// every warp. The counters are zero in Q from the next cycle, when the bytes
-// are in the RAM, and a waiting instruction can issue from the cycle after
-// that (issue tests the nonzero bits, drive_depbar).
+// A sector of the launch copy has reached the RAM: the block's landed bytes grow, and every
+// launch flag whose cut they now reach is lowered in every warp. Placements land in order.
 void Machine::land_launch_bytes(TmaQueue& tma, const PlacementEnd& placed, Wires& w) {
     auto* found = tma.commands.find_in_slot(placed.slot, placed.command);
     if (found == nullptr || !found->launch) return;

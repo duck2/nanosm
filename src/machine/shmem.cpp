@@ -1,9 +1,8 @@
-// Shared memory: ports A and B, the two sides (queues, collect and serve stages), the
-// write-back buffer, the selects, bank rounds, and what issue sees of them. At the register
-// file's async ports (src/machine/rf.cpp) the collect stages present reads, the write-back
-// entries and the atomic's old-word register present writes.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
-// src/machine/machine.cpp.)
+// Shared memory: ports A and B, the read side and the write side (a collect stage and a serve
+// stage each, behind the memory queues of src/machine/dispatch.cpp), the write-back buffer, the
+// selects, bank rounds and the counts issue tests.
+// Machine is one class (src/machine/machine.hpp). The list of its files is at the top of
+// src/machine/machine.cpp.
 
 #include "machine/machine.hpp"
 
@@ -15,74 +14,23 @@
 namespace nanosm {
 
 // ===========================================================================
-// shmem. Four services, each granting at most one bank round per core cycle:
-//   A-read   the read side (lds, lds.uni, mbar probes), RMW reads, TMA reads
-//   A-write  the write side's stores (sts), RMW writes
-//   B-read   the MMA's operand fetch (step_mma)
-//   B-write  TMA placement (gmem -> shmem)
-// A transaction -- one SIMT access, one TMA read or placement, one RMW step --
-// keeps its service from its first round to its last (no preemption). Every
-// wait happens before a grant. A granted round reaches the RAM
-// shmem.port_a_depth (D) cycles later -- the same D on all four services, so
-// the RAM sees rounds in grant order -- and a read's words reach the port
-// output shmem.read_latency_cycles (Lb) cycles after its sample. An RMW's
-// update then crosses the RMW engine's shmem.rmw_compute_cycles (C) ALU
-// stages before its write is granted. A read and a write of one word at the
-// RAM in one cycle: READ_FIRST (the write lands at the clock edge). The MMA's
-// port-B read pipeline lives in the MMA engine's register (advance_mma,
-// src/machine/tensor_core.cpp); the RMW engine's own timeline is at the top of
-// src/machine/barriers.cpp, the TMA's rounds are src/machine/tma_ports.cpp.
-//
-// The warps' instructions reach port A through two sides that share
-// nothing, each strictly in order for all warps:
-//
-//   READ   lds, lds.uni, mbar.test_wait, mbar.try_wait
-//          read queue -> collect -> serve (A-read, one access at a time)
-//          -> a load's words into the write-back buffer -> the RF; a probe's
-//          result to its predicate / wait slot
-//   WRITE  sts, mbar.init, mbar.arrive, mbar.arrive.expect_tx, the atomics
-//          write queue -> collect -> serve: a store's rounds on A-write, a
-//          barrier change or atomic to the RMW engine (an atomic's old word
-//          into the old-word register -> the RF)
-//
-// The queues are the memory queues of src/machine/dispatch.cpp: an
-// instruction enters at its issue's edge, samples its predicate and uniform
-// registers at issue + 1, and an lds / sts left with no lane leaves then
-// (giving back its warp's counts too). The queue's head moves into the
-// collect stage when that stage is free or moves on now; a try_wait installs
-// its wait slot as it leaves. The collect stage reads the access's vector
-// registers (an lds its address, an sts its address and data: the collect
-// rule of src/machine/dispatch.cpp) through the RF's async read ports: it
-// presents its next read (collect_rf_read) and takes the grant
-// (take_collect_reads; the read of the last one lowers the instruction's read
-// depbar); when they are at the RF output, it adds the immediate and plans
-// the bank rounds, and the access moves into serve when serve is free or
-// frees now. Issue asks only for its queue's credit and the warp's order
-// (its counts' nonzero bits, Q: drive_shmem_counts).
-//
-// The order of one warp's accesses: each side keeps it by construction;
-// between the sides, issue holds a read while the warp has an unserviced
-// write and a write while it has an unserviced read (an RMW is unserviced
-// until its final write grant). fence.sh is admitted once the warp's count
-// of accesses not at the RAM (a read's last sample, a write's last landing)
-// is zero. Whether an engine command needed one is the sanitizer's question
-// at the command's accept (missing fence.sh / race).
+// The four services and the two sides
 // ===========================================================================
 
-// shmem this cycle, in wire order:
-//   1. the RAM stage, from the pipelines' Q: the write rounds reaching the RAM
-//      now and the completions they carry (an sts's depbar, an RMW's wake, a
-//      placement's end, a warp's access at the RAM); the read round sampled
-//      now; the read round at the port output, whose requester takes its
-//      words now;
-//   2. the selects, one per shared resource, in this order: A-write (an RMW's
-//      write, a store round, and which transaction STARTS next: an RMW or a
-//      store), the RMW engine's admission (which requester an RMW start
-//      takes), A-read (sees that start: an RMW's read may be granted in its
-//      start cycle), B-write;
-//   3. their data paths: the RMW start, the granted rounds enter the
-//      pipelines, the requesters advance;
-//   4. the two sides' stages move (advance_shmem_sides).
+// Four services, each granting at most one bank round a cycle:
+//   A-read   the read side's loads and probes, the RMW engine's reads, the TMA's reads
+//   A-write  the write side's stores, the RMW engine's writes
+//   B-read   the tensor core's operand reads (src/machine/tensor_core.cpp)
+//   B-write  the TMA's placements
+// A transaction keeps its service from its first round to its last. All four have one depth
+// (shmem.port_a_depth), so rounds reach the RAM in grant order.
+//
+// The read side takes lds, lds.uni and the probes (mbar.test_wait, mbar.try_wait). The write
+// side takes sts, the barrier changes and the atomics. Each keeps issue order for all warps.
+
+// Shared memory's cycle. The order matters: the RAM stage and its completions, then the selects
+// (A-write, the RMW engine's admission, A-read, B-write: A-read sees an RMW that starts now),
+// then the data paths, then the two sides' stages.
 void Machine::step_shmem(Wires& w) {
     w.shmem.arbiters = shmem_arbiters_.cur();
     shmem_ram_stage(w.shmem);
@@ -101,8 +49,9 @@ void Machine::step_shmem(Wires& w) {
     advance_shmem_sides(w);
 }
 
-// The RAM stage. The sample reads shmem through port A as it is now, before
-// this cycle's writes land at the clock edge (READ_FIRST).
+// The RAM stage: the read round at the port output, the read round at the RAM and the write
+// rounds at the RAM. The sample reads shmem as it is now, before this cycle's writes land at the
+// clock edge (READ_FIRST).
 void Machine::shmem_ram_stage(ShmemCycle& shmem) {
     const auto& reads = a_read_pipe_.cur();
     shmem.delivered = reads.back();
@@ -122,14 +71,13 @@ void Machine::shmem_ram_stage(ShmemCycle& shmem) {
     }
 }
 
-// The memory word holding byte `byte_address`: its bank and row (shmem_).
+// The memory word holding byte `byte_address`: its bank, its row and the byte's place in it.
 Machine::ShmemWord Machine::shmem_word(uint32_t byte_address) const {
     const uint32_t word = byte_address / shmem_word_bytes_;
     return ShmemWord{word % config_.shmem_banks, word / config_.shmem_banks, byte_address % shmem_word_bytes_};
 }
 
-// The 4-byte word at `byte_address` (4-aligned) through read port `port` of
-// its bank now.
+// The 4-byte word at `byte_address` (4-aligned), read now through read port `port` of its bank.
 uint32_t Machine::read_shmem_word(uint32_t byte_address, uint32_t port, const char* tag) {
     if (byte_address % 4 != 0 || uint64_t{byte_address} + 4 > shmem_bytes()) {
         throw SimError("internal: a shmem word read at " + std::to_string(byte_address));
@@ -141,9 +89,8 @@ uint32_t Machine::read_shmem_word(uint32_t byte_address, uint32_t port, const ch
     return value;
 }
 
-// The write rounds at the RAM now, through their ports (A-write's on port
-// A, the port-B write's on port B): each piece's bytes enter their words with
-// those bytes enabled, and land at the clock edge, port B's after port A's.
+// The write rounds at the RAM now go into the memory with their bytes enabled: A-write's
+// through port A, then the port-B write's through port B. They land at the clock edge.
 void Machine::land_shmem_writes(const Wires& w) {
     for (std::size_t index = 0; index < w.shmem.writes.size(); ++index) {
         const auto& write = w.shmem.writes[index];
@@ -168,11 +115,8 @@ void Machine::land_shmem_writes(const Wires& w) {
     }
 }
 
-// What a write round carries to the RAM happens there: an sts's last round
-// clears its depbar; a warp's write (an sts's last round, a SIMT RMW's write)
-// has reached the RAM; an RMW write that flipped the phase wakes the waiters
-// (at the commit, never at the grant); a placement's last round ends the
-// TMA's load write (step_tma).
+// The completions a write round carries happen as it reaches the RAM, never at its grant: an
+// sts's depbar, a warp's write at the RAM, a phase flip's wake, the end of a TMA placement.
 void Machine::commit_shmem_writes(Wires& w) {
     if (const auto& beat = a_write_pipe_.cur().back(); beat.has_value()) {
         if (const auto& done = beat->sts_done; done.has_value()) {
@@ -186,12 +130,10 @@ void Machine::commit_shmem_writes(Wires& w) {
     }
 }
 
-// The read round at the port output goes to its requester: a load round to
-// its write-back entry (each word to its lane; an lds.uni's one word to
-// every lane), a probe to its warp, an RMW's words through its update into
-// the ALU (an atomic's old word also into the old-word register), a
-// store-source round to its TMA store register. (A descriptor round: the
-// frontend latch, advance_tma_read.)
+// The read round at the port output goes to its requester: a load's words to its write-back
+// entry (an lds.uni's one word to every lane), a probe to deliver_probe, an RMW's words to
+// rmw_update (an atomic's old word also to the old-word register), a TMA store's source round
+// to its store register. A TMA descriptor round is taken in advance_tma_read.
 void Machine::deliver_shmem_read(Wires& w) {
     const auto& beat = w.shmem.delivered;
     if (!beat.has_value()) return;
@@ -227,45 +169,41 @@ void Machine::deliver_shmem_read(Wires& w) {
 
 // ---- The requesters, from Q ----
 
-// The global store PAUSE is a register: the RMW engine's
-// operation register, held from the RMW's start to its final write grant.
-// While it is set no new store transaction starts on A-write. It clears at
-// the edge of the final write grant w, so stores may start at w + 1 (matched
-// D still lands them after the RMW's write; nothing waits for its commit).
+// The store pause: the RMW engine holds an operation. No new store transaction starts on
+// A-write meanwhile. It ends at the RMW's write grant, not at its commit: the services' equal
+// depth still lands a later store after the RMW's write.
 bool Machine::store_pause() const {
     return rmw_.cur().active.has_value();
 }
 
-// The read side's access is under way on A-read (started, rounds left).
+// The read side's access is under way on A-read: started, with rounds left.
 bool Machine::read_side_in_service() const {
     const auto& serve = read_serve_.cur();
     return serve.has_value() && serve->access.started() && !serve->access.serviced();
 }
 
-// The write side's store is under way on A-write (started; a store whose
-// last round is granted has left serve).
+// The write side's store is under way on A-write: started, and still in serve (it leaves serve
+// at its last round's grant).
 bool Machine::store_in_service() const {
     const auto& serve = write_serve_.cur();
     return serve.has_value() && !serve->rmw.has_value() && serve->access.started();
 }
 
-// A store transaction waits to start: the write side's serve holds a store
-// not started.
+// A store transaction waits to start: the write side's serve stage holds a store not started.
 bool Machine::store_waiting() const {
     const auto& serve = write_serve_.cur();
     return serve.has_value() && !serve->rmw.has_value() && !serve->access.started();
 }
 
-// The read side asks A-read for a new transaction: its serve holds an access
-// not started -- a probe, or a load once a write-back entry is free (Q).
+// The read side asks A-read for a new transaction: its serve stage holds an access not started,
+// which is a probe, or a load with a write-back entry free in Q.
 bool Machine::read_serve_requests() const {
     const auto& serve = read_serve_.cur();
     if (!serve.has_value() || serve->access.started()) return false;
     return serve->probe.has_value() || free_writeback_entry().has_value();
 }
 
-// The write-back entry a load's first grant takes: the first one empty in
-// Q (an entry whose RF write is granted at t is free from t + 1).
+// The write-back entry a load's first grant takes: the first one empty in Q.
 std::optional<uint32_t> Machine::free_writeback_entry() const {
     for (uint32_t index = 0; index < writeback_.count(); ++index) {
         if (!writeback_[index].cur().has_value()) return index;
@@ -273,8 +211,8 @@ std::optional<uint32_t> Machine::free_writeback_entry() const {
     return std::nullopt;
 }
 
-// The write side's barrier change or atomic may start in the RMW engine: an
-// atomic only with the old-word register empty (Q).
+// The write side's barrier change or atomic may start in the RMW engine. An atomic may only
+// with the old-word register empty in Q.
 bool Machine::write_serve_rmw_ready() const {
     const auto& serve = write_serve_.cur();
     if (!serve.has_value() || !serve->rmw.has_value()) return false;
@@ -283,25 +221,10 @@ bool Machine::write_serve_rmw_ready() const {
 
 // ---- The selects: one per shared resource ----
 
-// A-write, in order:
-//   1. the RMW's write, when its update is in the ALU's last stage (Q):
-//      granted now, D + Lb + C after its read. It is the RMW's final write:
-//      the PAUSE ends at this cycle's edge;
-//   2. a store transaction under way takes its next round -- also once an
-//      RMW has started: that RMW's read waits for this store's last round
-//      (select_a_read);
-//   3. PAUSE: no new store transaction starts;
-//   4. which transaction STARTS next. An RMW waiting to start (the engine
-//      idle, a requester held) and a store waiting to start (the write
-//      side's store) alternate: when both wait, the one that did not start
-//      last goes (the alternation bit, ShmemArbiters::rmw_started_last), so
-//      one store transaction goes between consecutive RMWs; when one waits,
-//      it goes. An RMW start (rmw_start) begins the PAUSE; the engine's
-//      admission picks the requester. It may share its cycle with step 2's
-//      round. A store start is the store's round 0.
-// The alternation bit is read only here, to choose a START: from an RMW's
-// start to its final write grant the PAUSE holds every new store, so no store
-// is ever granted between an RMW's read and its write.
+// A-write's grant, in this priority: the RMW's write (its update is in the ALU's last stage),
+// the next round of a store under way, a new store. No store starts during the store pause.
+// It also says whether an RMW starts: an RMW and a store that both wait to start take turns
+// (ShmemArbiters::rmw_started_last). An RMW's start may share its cycle with a store's round.
 Machine::AWriteGrant Machine::select_a_write() const {
     AWriteGrant grant;
     const bool rmw_waiting = !store_pause() && rmw_requester_held();
@@ -321,19 +244,10 @@ Machine::AWriteGrant Machine::select_a_write() const {
     return grant;
 }
 
-// A-read, in order:
-//   1. a transaction under way takes its next round (no preemption);
-//   2. a started RMW waiting for its read (started earlier, or starting now)
-//      goes before every new requester. It is granted strictly after the
-//      last round of the store transaction under way on A-write, if any:
-//      matched D then lands that store before the RMW's sample. Until then
-//      nothing new starts on A-read (with no preemption a new multi-round
-//      read could only delay the RMW's read and so lengthen the store
-//      pause);
-//   3. ONE round-robin over the new requesters: the read side's access (a
-//      load with a free write-back entry, or a probe), the TMA's new read.
-// Reads are never paused: between an RMW's read and its write, step 3 serves
-// loads, probes and TMA reads as usual.
+// A-read's grant, in this priority: the next round of a transaction under way, a started RMW's
+// read, then one round robin over the new requesters (the read side's access, the TMA's read).
+// An RMW's read waits for the last round of a store under way on A-write, and nothing new
+// starts on A-read meanwhile: a new multi-round read would only lengthen the store pause.
 Machine::AReadGrant Machine::select_a_read(const Wires& w) const {
     if (tma_read_in_service()) return AReadGrant::to(AReadUser::tma);
     if (read_side_in_service()) return AReadGrant::to(AReadUser::read_side);
@@ -365,9 +279,9 @@ Machine::BWriteUser Machine::select_b_write(const Wires& w) const {
 
 // ---- The data paths ----
 
-// The granted A-read round enters the read pipeline. A round-robin grant
-// moves the pointer past its requester (pointer_after, from the select). A
-// store-source read starting now reserves its TMA store register.
+// The granted A-read round enters the read pipeline. A round-robin grant moves the pointer past
+// its requester (pointer_after, from the select). A TMA store's source read starting now
+// reserves its store register.
 void Machine::serve_a_read(Wires& w) {
     auto& shmem = w.shmem;
     const auto& grant = shmem.a_read;
@@ -384,7 +298,7 @@ void Machine::serve_a_read(Wires& w) {
         ReadBeat beat;
         beat.client = ReadClient::rmw;
         const auto address = active.request.byte_address;
-        // An mbar operation reads both mbar words; an atomic its one word.
+        // An mbar operation reads both of the mbar's words, an atomic its one word.
         beat.addresses = is_atomic_operation(active.request.operation) ? std::vector<uint32_t>{address}
                                                                        : std::vector<uint32_t>{address, address + 4};
         shmem.a_read_beat = std::move(beat);
@@ -403,10 +317,9 @@ void Machine::serve_a_read(Wires& w) {
     }
 }
 
-// The read side's next round: a load round's word addresses (with their
-// lanes and its write-back entry: the first round reserves one), or the
-// probe's two mbar words. The last round services the warp's read; at the
-// RAM, D cycles from now, it has reached the RAM.
+// The read side's next round: a load round's word addresses, lanes and write-back entry (the
+// first round reserves the entry), or a probe's two mbar words. The last round's grant services
+// the warp's read, and the round carries the warp to the RAM for the count fence.sh waits on.
 Machine::ReadBeat Machine::read_side_round(Wires& w) {
     const auto& serve = *read_serve_.cur();
     const auto round = serve.access.granted;
@@ -440,10 +353,8 @@ Machine::ReadBeat Machine::read_side_round(Wires& w) {
     return beat;
 }
 
-// The granted A-write round enters the A-write pipeline. Every start sets the
-// alternation bit (an RMW start: true; a store start: false). An RMW's write
-// takes its update from the ALU's last stage; a phase flip wakes the waiters
-// when the write reaches the RAM.
+// The granted A-write round enters the A-write pipeline. An RMW's start and a store's start
+// each set the alternation bit. An RMW's write takes its update from the ALU's last stage.
 void Machine::serve_a_write(Wires& w) {
     auto& shmem = w.shmem;
     const auto& grant = shmem.a_write;
@@ -466,8 +377,8 @@ void Machine::serve_a_write(Wires& w) {
         trace_->shmem_grant(cycle_, ShmemService::a_write, ShmemClient::rmw);
         if (is_atomic_operation(request.operation)) {
             trace_->atomic_rmw_end(cycle_ + 1);
-            // The sanitizer's live-mbar check: an ordinary atomic may not write a live mbar --
-            // using the RMW engine does not authorize it.
+            // The sanitizer's live-mbar check: an atomic may not write a live mbar, though it
+            // uses the RMW engine.
             sanitizer_.check_live_mbar_write(cycle_, format_instruction(request.instruction, false) + " (warp " +
                 std::to_string(*request.warp) + " pc " + std::to_string(request.pc) + ")",
                 std::vector<std::pair<uint32_t, uint32_t>>{{request.byte_address, request.byte_address + 4}});
@@ -475,8 +386,8 @@ void Machine::serve_a_write(Wires& w) {
             trace_->mbar_rmw_end(cycle_ + 1, update.wake_phase.has_value());
         }
         shmem.a_write_beat = rmw_write_round(update);
-        // A SIMT RMW's final write: its warp's write is serviced now and
-        // reaches the RAM D cycles from now.
+        // A warp's RMW: its write is serviced at this grant and is at the RAM
+        // shmem.port_a_depth cycles from now.
         if (const auto warp = request.warp; warp.has_value()) {
             sanitizer_.record_simt_shmem_grant(cycle_, SimtShmemHolder::write_side, 0, cycle_ + config_.shmem_port_a_depth);
             shmem.write_serviced = warp;
@@ -487,8 +398,8 @@ void Machine::serve_a_write(Wires& w) {
     }
 }
 
-// The store's next round: its lanes' words enter the A-write pipeline; the
-// last round carries the depbar completion and its warp to the RAM.
+// The store's next round: its lanes' words enter the A-write pipeline. The last round carries
+// the depbar completion and its warp to the RAM.
 Machine::WriteBeat Machine::store_round() {
     const auto& serve = *write_serve_.cur();
     const auto round = serve.access.granted;
@@ -498,7 +409,7 @@ Machine::WriteBeat Machine::store_round() {
             "warp=" + std::to_string(serve.warp) + ", rounds=" + std::to_string(rounds), TraceCategory::shmem);
     }
     trace_->shmem_grant(cycle_, ShmemService::a_write, ShmemClient::simt);
-    // (The sanitizer checks here too that the round does not write a live mbar.)
+    // The sanitizer also checks here that the round writes no live mbar.
     sanitizer_.record_simt_shmem_grant(cycle_, SimtShmemHolder::write_side, 0, cycle_ + config_.shmem_port_a_depth);
     WriteBeat beat;
     for (const auto lane : round_lanes(serve.access, round)) {
@@ -514,8 +425,8 @@ Machine::WriteBeat Machine::store_round() {
     return beat;
 }
 
-// The placement round granted on the port-B write enters its pipeline. Its
-// last round frees the TMA sector register (the pipeline owns the bytes now).
+// The placement round granted on the port-B write enters its pipeline. Its last round frees the
+// TMA sector register: the pipeline holds the bytes from then on.
 void Machine::serve_b_write(Wires& w) {
     auto& shmem = w.shmem;
     if (shmem.b_write == BWriteUser::none) return;
@@ -536,15 +447,10 @@ void Machine::serve_b_write(Wires& w) {
 // The two sides' stages
 // ===========================================================================
 
-// The two sides after this cycle's grants. On each side, in order: serve
-// frees (a read's last round granted now; a store's last round granted now,
-// or a barrier change / atomic taken by the RMW engine now); the collect
-// stage's access moves into serve when its registers are at the RF output
-// and serve is empty or frees now (the immediate added and the rounds
-// planned on the way: read_serve_from / write_serve_from); the queue's head
-// moves into the collect stage when it may leave (head_may_leave: a head its
-// sample, later this cycle, leaves with no lane does not) and that stage is
-// empty or moves on now. Each step uses only Q and this cycle's grants.
+// The two sides' stages move, from Q and this cycle's grants. On each side: serve frees at its
+// last round's grant (or when the RMW engine takes its request), the collect stage's access
+// enters serve once its registers are at the RF output, and the queue's head enters the collect
+// stage. A try_wait installs its wait slot as it leaves the queue.
 void Machine::advance_shmem_sides(Wires& w) {
     auto& shmem = w.shmem;
     const auto& read = read_serve_.cur();
@@ -579,8 +485,8 @@ void Machine::advance_shmem_sides(Wires& w) {
     }
 }
 
-// A collect stage's access has its registers at the RF output now: an lds
-// its address, an sts its address and its data (no RF read: at once).
+// A collect stage's access has its registers at the RF output: an lds its address, an sts its
+// address and its data. An access that reads no vector register is ready at once.
 bool Machine::collect_ready(const ShmemCollect& collect) const {
     const auto opcode = collect.entry.instruction.opcode;
     if (opcode == Opcode::lds) return collect.address_read && collect.wait == 0;
@@ -588,8 +494,8 @@ bool Machine::collect_ready(const ShmemCollect& collect) const {
     return true;
 }
 
-// The read side's access entering serve: an lds's lanes' addresses (base +
-// immediate) and bank rounds, an lds.uni's one access, or a probe.
+// The read side's access entering serve: an lds's lanes' addresses (base + immediate) and bank
+// rounds, an lds.uni's one access, or a probe.
 Machine::ReadServe Machine::read_serve_from(const ShmemCollect& collect) const {
     const auto& entry = collect.entry;
     const auto& inst = entry.instruction;
@@ -619,8 +525,8 @@ Machine::ReadServe Machine::read_serve_from(const ShmemCollect& collect) const {
     return serve;
 }
 
-// The write side's access entering serve: an sts's addresses, rounds and
-// each accessing lane's word; or a barrier change / atomic's request.
+// The write side's access entering serve: an sts's addresses, rounds and each accessing lane's
+// word, or a barrier change's or an atomic's request.
 Machine::WriteServe Machine::write_serve_from(const ShmemCollect& collect) const {
     const auto& entry = collect.entry;
     const auto& inst = entry.instruction;
@@ -635,8 +541,8 @@ Machine::WriteServe Machine::write_serve_from(const ShmemCollect& collect) const
         serve.mask = entry.lanes;
         return serve;
     }
-    // Two lanes on one word is UB (the sanitizer's PANIC); the machine just
-    // writes both, in round order, so the highest active lane's word lands.
+    // Two lanes on one word is undefined (the sanitizer's PANIC). The machine writes both in
+    // round order, so the highest active lane's word lands.
     serve.access = *shmem_rounds(entry, collect.address, true);
     for (uint32_t lane = 0; lane < config_.lanes; ++lane) {
         if ((serve.access.lanes >> lane & 1) != 0) serve.data[lane] = collect.data[lane];
@@ -644,8 +550,8 @@ Machine::WriteServe Machine::write_serve_from(const ShmemCollect& collect) const
     return serve;
 }
 
-// A try_wait's wait slot (its warp's), installed as it leaves the queue: a
-// wake that comes while its probe travels finds it.
+// A try_wait's wait slot (its warp's), installed as it leaves the queue: a wake that comes
+// while its probe travels finds it.
 Machine::MbarWaitSlot Machine::wait_slot_for(const QueuedEntry& entry) const {
     MbarWaitSlot slot;
     slot.byte_address = entry_mbar_address(entry);
@@ -656,9 +562,8 @@ Machine::MbarWaitSlot Machine::wait_slot_for(const QueuedEntry& entry) const {
 
 // ---- The sides' and the write-back buffer's RF ports ----
 
-// A collect stage's RF read request, from Q (next_collect_register): the
-// read side's lds address; the write side's sts address and data, a pair
-// (its data wanted with its address in one cycle).
+// A collect stage's RF read request, from Q (next_collect_register): the read side's lds
+// address, or the write side's sts address with its data as a pair wanted in the same cycle.
 std::optional<Machine::RfReadRequest> Machine::collect_rf_read(MemoryQueue side) const {
     const bool write_side = side == MemoryQueue::shmem_write;
     const auto& collect = collects_[queue_index(side)].cur();
@@ -673,12 +578,9 @@ std::optional<Machine::RfReadRequest> Machine::collect_rf_read(MemoryQueue side)
     return RfReadRequest{collect->entry.warp, *reg, next(true)};
 }
 
-// Each collect stage takes its RF read grant: a denied request is a bank
-// wait (T); a granted register is read-owned no longer (the sanitizer) and
-// its words latch as the collect rule says (collect_read: the address, or
-// the data, or both for one register); the read of its last vector register
-// -- an sts's data, an lds's address -- lowers the instruction's read
-// depbar. The read side first, then the write side.
+// Each collect stage takes its RF read grant and latches the words (collect_read). The read of
+// an instruction's last vector register (an lds's address, an sts's data) lowers its read
+// depbar.
 void Machine::take_collect_reads(Wires& w) {
     for (const auto side : shmem_side_queues) {
         const auto request = collect_rf_read(side);
@@ -708,8 +610,8 @@ void Machine::take_collect_reads(Wires& w) {
     }
 }
 
-// The write-back entries' RF write requests, one per entry: a complete
-// entry's load result, its lanes enabled, its depbar cleared as it lands.
+// The write-back entries' RF write requests, one per entry: a complete entry's load result,
+// its lanes enabled, its depbar cleared as it lands.
 std::vector<std::optional<RfWrite>> Machine::writeback_rf_writes() const {
     std::vector<std::optional<RfWrite>> writes(writeback_.count());
     for (uint32_t index = 0; index < writeback_.count(); ++index) {
@@ -720,21 +622,18 @@ std::vector<std::optional<RfWrite>> Machine::writeback_rf_writes() const {
     return writes;
 }
 
-// The old-word register's RF write request, once its word is in: the word to
-// every lane of the atomic's lanes, its depbar cleared as it lands.
+// The old-word register's RF write request, once its word is in: the word to each of the
+// atomic's lanes, its depbar cleared as it lands.
 std::optional<RfWrite> Machine::atomic_return_rf_write() const {
     const auto& old = atomic_return_.cur();
     if (!old.has_value() || !old->word.has_value()) return std::nullopt;
     return RfWrite{old->warp, old->dst, LaneWords(config_.lanes, *old->word), old->mask, old->depbar, {old->dst}};
 }
 
-// The sanitizer's record of a queued access at its issue + 1, with the
-// words it will touch: what the collect stage reads later is the register as
-// it stands now (its RAW was checked against this sample, and a write landing
-// before the collect stage's read is a WAR PANIC), and the uniform operands
-// were just sampled. An address the machine will refuse at its collect stage
-// (overflow, alignment, bounds: the machine's PANIC there) is not recorded.
-// Pure reads: nothing here feeds the machine.
+// The sanitizer's record of a queued access at its issue + 1, with the words it will touch. It
+// peeks the address registers as they stand now: a write that lands before the collect stage
+// reads them is a WAR PANIC, so the collect stage reads the same words. An address the machine
+// will refuse at its collect stage is not recorded. Nothing here feeds the machine.
 void Machine::record_queued_access(const QueuedEntry& entry) {
     const auto& inst = entry.instruction;
     const auto at = site(entry);
@@ -763,8 +662,7 @@ void Machine::record_queued_access(const QueuedEntry& entry) {
         const auto address = shmem_address(entry, base, false);
         if (!address.has_value()) return;
         sanitizer_.check_simt_shmem_access(at, std::vector<uint32_t>{*address}, false);
-        // The shadow of the warp's access: one 4-byte write round, reaching
-        // the RAM at its write grant + D.
+        // The warp's access as the sanitizer records it: one 4-byte write round.
         sanitizer_.record_simt_shmem_issue(at, SimtShmemHolder::write_side, 0,
             std::vector<std::vector<uint32_t>>{{*address}}, 4, true);
         return;
@@ -776,8 +674,7 @@ void Machine::record_queued_access(const QueuedEntry& entry) {
             std::vector<std::vector<uint32_t>>{{base}}, 8, false);
         return;
     }
-    // (An mbar.init makes its mbar live at its RMW start, in the write side's
-    // order: serve_rmw_start.)
+    // An mbar.init makes its mbar live later, at its RMW start (serve_rmw_start).
     sanitizer_.check_simt_mbar_rmw(at, base);
     sanitizer_.record_simt_shmem_issue(at, SimtShmemHolder::write_side, 0,
         std::vector<std::vector<uint32_t>>{{base}}, 8, true);
@@ -785,10 +682,8 @@ void Machine::record_queued_access(const QueuedEntry& entry) {
 
 // ---- The registers' next values ----
 
-// Each collect stage, in one calculation: its access leaves for serve; the
-// queue's head enters (with its issue + 1 sample if it takes it now); the RF
-// samples granted now latch (at the RF output Lr cycles later: `wait`); the
-// wait counts down.
+// Each collect stage's next value: its access leaves for serve, the queue's head enters, the RF
+// samples granted now latch. `wait` counts the cycles until those words are at the RF output.
 void Machine::drive_shmem_collects(const Wires& w) {
     for (const auto queue : shmem_side_queues) {
         const auto side = queue_index(queue);
@@ -822,10 +717,9 @@ void Machine::drive_shmem_collects(const Wires& w) {
     }
 }
 
-// Each serve stage: A-read / A-write grants its next round (the read side's
-// first also names its write-back entry), the last frees it; the write
-// side's barrier change or atomic leaves when the RMW engine takes it; the
-// collect stage's access enters (into a stage freed now).
+// Each serve stage's next value: a granted round is counted and the last one frees the stage
+// (the read side's first also names its write-back entry), the RMW engine takes the write
+// side's request, and the collect stage's access enters a stage that is empty or frees now.
 void Machine::drive_shmem_serves(const Wires& w) {
     {
         const bool granted = w.shmem.a_read.user == AReadUser::read_side;
@@ -863,9 +757,8 @@ void Machine::drive_shmem_serves(const Wires& w) {
     write_serve_.set_next(std::move(next), "drive_shmem_serves: write");
 }
 
-// Each write-back entry, in one calculation: the RF write decision grants
-// its write (it leaves); a load's first grant reserves it; a round's words
-// come back into it.
+// Each write-back entry's next value: its RF write is granted (it empties), a load's first
+// grant reserves it, a round's words come back into it.
 void Machine::drive_writeback(const Wires& w) {
     for (uint32_t index = 0; index < writeback_.count(); ++index) {
         const bool written = w.rf_write.granted.writeback[index] != 0;
@@ -894,8 +787,8 @@ void Machine::drive_writeback(const Wires& w) {
     }
 }
 
-// The atomic's old-word register: its RF write granted (it leaves), an
-// atomic's RMW start reserving it, its read's old word.
+// The old-word register's next value: its RF write is granted (it empties), an atomic's RMW
+// start reserves it, the RMW's read fills in the old word.
 void Machine::drive_atomic_return(const Wires& w) {
     const bool written = w.rf_write.granted.atomic_return != 0;
     if (!written && !w.shmem.atomic_reserved.has_value() && !w.shmem.atomic_fill.has_value()) return;
@@ -911,13 +804,10 @@ void Machine::drive_atomic_return(const Wires& w) {
     atomic_return_.set_next(std::move(next), "drive_atomic_return");
 }
 
-// Each warp's counts: issue's access adds one to its side and to the count
-// not at the RAM; a last round's grant (an RMW's final write) services one;
-// a last round at the RAM takes one off that count; a dropped entry gives
-// back both.
-// The nonzero bits, what issue tests: next = the count's Q is nonzero, or
-// issue's access adds to it now. Nothing that takes one off is in that, so
-// a count that reaches zero is seen a cycle late, and one that rises at once.
+// Each warp's shared-memory counts: its unserviced reads, its unserviced writes, its accesses
+// not yet at the RAM, and whether a probe of its is out. Issue tests one stored bit per count.
+// The bit is set by issue's own access and cleared from the count's Q, so a count that reaches
+// zero is seen a cycle late and one that rises is seen at once.
 void Machine::drive_shmem_counts(const Wires& w) {
     const auto& cur = shmem_counts_.cur();
     for (uint32_t warp = 0; warp < cur.size(); ++warp) {
@@ -955,9 +845,8 @@ void Machine::drive_shmem_counts(const Wires& w) {
     }
 }
 
-// The read pipeline: the round granted now enters stage 0; the round at the
-// RAM now (stage D - 1) goes on carrying the words it sampled; the round at
-// the output leaves.
+// The A-read pipeline: the round granted now enters, and the round at the RAM goes on carrying
+// the words it sampled.
 void Machine::drive_a_read_pipe(const Wires& w) {
     if (w.shmem.a_read_beat.has_value()) a_read_pipe_.push(*w.shmem.a_read_beat, "drive_a_read_pipe");
     if (w.shmem.sampled.has_value()) {
@@ -965,8 +854,8 @@ void Machine::drive_a_read_pipe(const Wires& w) {
     }
 }
 
-// The A-write and port-B write pipelines: the round granted now enters stage
-// 0; the round at the last stage reached the RAM now.
+// The A-write and port-B write pipelines: the round granted now enters. The last stage is the
+// RAM.
 void Machine::drive_write_pipes(const Wires& w) {
     if (w.shmem.a_write_beat.has_value()) a_write_pipe_.push(*w.shmem.a_write_beat, "drive_write_pipes: A-write");
     if (w.shmem.b_write_beat.has_value()) b_write_pipe_.push(*w.shmem.b_write_beat, "drive_write_pipes: port-B write");
@@ -977,19 +866,12 @@ void Machine::drive_shmem_arbiters(const Wires& w) {
     shmem_arbiters_.set_next(w.shmem.arbiters, "drive_shmem_arbiters");
 }
 
-// ---------------------------------------------------------------------------
-// SIMT shmem bank rounds (uniformity is declared, never
-// detected). Every lane of an lds/sts (the active lanes AND its write mask)
-// is one access to bank (byte_address / 4) % shmem_banks, even when lanes
-// name the same word; a lane that is off is no access at all. Round r
-// serves, in every bank, that bank's r-th accessing lane in ascending lane
-// order, so rounds = the most accessing lanes on any one bank. lds.uni is the
-// declared broadcast. An sts with two lanes on one word (UB: the sanitizer's
-// PANIC) writes both, in round order, so the higher lane's word lands last;
-// one over a live mbar (UB: the sanitizer's live-mbar check) simply writes
-// it.
-// ---------------------------------------------------------------------------
+// ---- The warps' bank rounds ----
 
+// The bank rounds of an lds or sts. Every lane that is on is one access to bank (address / 4) %
+// shmem_banks, even when two lanes name one word: nothing detects a shared word, and lds.uni is
+// the declared broadcast. Round r serves each bank's r-th accessing lane, in ascending lane
+// order.
 std::optional<Machine::SlotRounds> Machine::shmem_rounds(
     const QueuedEntry& entry, const LaneWords& bases, bool checked) const {
     SlotRounds access;
@@ -1007,8 +889,8 @@ std::optional<Machine::SlotRounds> Machine::shmem_rounds(
     return access;
 }
 
-// lds.uni: the address comes from a uniform register (as ldg.uni's does) and
-// makes one access, lane 0's; its word goes to every lane (deliver_shmem_read).
+// lds.uni's one access: its address is a uniform register's, it is held as lane 0's, and its
+// word goes to every lane (deliver_shmem_read).
 std::optional<Machine::SlotRounds> Machine::uniform_shmem_round(
     const QueuedEntry& entry, uint32_t base, bool checked) const {
     const auto address = shmem_address(entry, base, checked);
@@ -1020,8 +902,8 @@ std::optional<Machine::SlotRounds> Machine::uniform_shmem_round(
     return access;
 }
 
-// A round's lanes, one per bank at most, in bank order: bank b's lane is the
-// one of its lanes whose round it is.
+// A round's lanes, one per bank at most, in bank order: bank b's lane is the one of its lanes
+// whose round it is.
 Bounded<uint8_t, limits::shmem_banks> Machine::round_lanes(const SlotRounds& access, uint32_t round) const {
     std::array<int, limits::shmem_banks> lane_on_bank;
     lane_on_bank.fill(-1);
@@ -1035,8 +917,8 @@ Bounded<uint8_t, limits::shmem_banks> Machine::round_lanes(const SlotRounds& acc
     return lanes;
 }
 
-// One lane's address from its base and the immediate (the collect stage's
-// adder). Checked, a bad address is the machine's PANIC; unchecked, none.
+// One lane's address: its base plus the immediate. A bad address is the machine's PANIC when
+// `checked`, and no address otherwise (the sanitizer's early look).
 std::optional<uint32_t> Machine::shmem_address(const QueuedEntry& entry, uint32_t base, bool checked) const {
     const auto address = static_cast<int64_t>(base) + entry.instruction.imm;
     const char* problem = nullptr;

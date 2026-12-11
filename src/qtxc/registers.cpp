@@ -1,9 +1,7 @@
-// QTX register allocation and IR lowering (src/qtxc/): assigns physical vector,
-// uniform, and predicate register numbers to IrProgram's 32-bit virtual IDs
-// (bank assignment, bank-conflict copy insertion, CFG liveness/interference,
-// numbering, per-site constant registers, named predicates), checks unwritten
-// reads, and lowers once to AssemblyProgram with resolved displacements and
-// formatted instruction text.
+// qtx register allocation and lowering: gives IrProgram's virtual IDs physical vector, uniform and
+// predicate register numbers (bank assignment, bank-conflict copies, liveness and interference,
+// numbering, a register per constant-load site, named predicates), holds the unwritten-read check,
+// and lowers once to an AssemblyProgram with resolved displacements and formatted text.
 
 #include "qtxc/internal.hpp"
 #include "timing.hpp"

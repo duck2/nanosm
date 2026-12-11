@@ -650,7 +650,7 @@ TEST(Alu, sfu_tables_are_the_scripts) {
 // instruction issues beside the busy unit.
 TEST(Alu, sfu_unit_timing) {
     const auto& profile = canonical_profile();
-    require_eq(profile.timing.sfu, 11, "canonical effective SFU latency (3 + 8)");
+    require_eq(profile.timing.sfu, 11, "canonical effective SFU latency");
     const auto scheduled = qtx_program(R"(
         sread r1, LANE_ID
         ex2 r2, r1
@@ -672,7 +672,7 @@ TEST(Alu, sfu_unit_timing) {
     machine.run(10000);
     const auto first = issued_at(machine, 8);
     const auto second = issued_at(machine, 24);
-    require(first.size() == 2 && second.size() == 2, "expected four SFU issues");
+    require(first.size() == 2 && second.size() == 2, "an ex2 did not issue once in each warp");
     std::vector<uint64_t> sfu_issues{first[0], first[1], second[0], second[1]};
     std::sort(sfu_issues.begin(), sfu_issues.end());
     for (std::size_t i = 1; i < sfu_issues.size(); ++i) {
@@ -684,7 +684,7 @@ TEST(Alu, sfu_unit_timing) {
         require(adds[warp] > first[warp] && adds[warp] < first[warp] + 4, "an independent ALU op waited on the busy SFU");
     }
     const auto& summary = machine.trace().summary();
-    require(summary.sfu_ops == 4 && summary.sfu_busy_cycles == 16, "SFU counters did not record four quarter-rate ops");
+    require(summary.sfu_ops == 4 && summary.sfu_busy_cycles == 16, "SFU counters did not record the ops and their busy cycles");
     require(summary.sfu_unit_stalls > 0, "SFU contention produced no counted stalls");
     for (uint32_t warp = 0; warp < 2; ++warp) {
         require_lanes(machine, 5, [](uint32_t lane) { return 2 * lane; }, "the interleaved ALU op", warp);
@@ -695,7 +695,7 @@ TEST(Alu, sfu_profile_validation) {
     std::ifstream input("profiles/nanosm-v0.json");
     nlohmann::json document;
     input >> document;
-    require_eq(nanosm::parse_device_profile(document.dump()).timing.sfu, 11, "canonical sfu occupancy + latency");
+    require_eq(nanosm::parse_device_profile(document.dump()).timing.sfu, 11, "canonical effective sfu latency from the JSON");
     const auto refused = [&](const std::string& field, const nlohmann::json& value) {
         auto modified = document;
         modified["sfu"][field] = value;

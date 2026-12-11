@@ -1,11 +1,7 @@
-// What a source declares beside its code (src/qtxc/): `.warps`, and the
-// sections of the launch block -- the `.param` signature, `.mbar` and `.data`
-// -- with the launch flags over them, `.flag` (src/isa.hpp Kernel;
-// docs/qtx.md "Launch"). qtx, assembly and the hex text all write these lines, so their
-// parsers and formatters are here once; parse_common.cpp, assemble.cpp and hex.cpp call them, and
-// the rule that needs the whole kernel (the block fits, every section is
-// where the block rule puts it, the flags cover it) is check_kernel_image at
-// the end.
+// The lines a source writes beside its code, parsed and formatted once for qtx, assembly and the
+// hex text: `.warps`, the launch block's sections (`.param`, `.mbar`, `.data`), `.flag` and
+// `.name` (src/isa.hpp Kernel, docs/qtx.md "Launch"). check_kernel_image at the end is the rule
+// that needs the whole kernel.
 
 #include "qtxc/internal.hpp"
 #include "mbar.hpp"
@@ -62,8 +58,7 @@ void append_u32(std::vector<uint8_t>& bytes, uint32_t value) {
 
 } // namespace
 
-// A section's name: an identifier that is not a register, a predicate or a
-// depbar.
+// A section's name: an identifier that is not a register, a predicate or a depbar.
 std::string section_name(const std::string& name, uint32_t line, const char* what) {
     check_not_register_name(name, line, what);
     static const std::regex reserved_bar(R"(^sb[0-5]$)");
@@ -74,11 +69,10 @@ std::string section_name(const std::string& name, uint32_t line, const char* wha
     return name;
 }
 
-// An mbar's name with its optional element count: "NAME" (1) or "NAME[C]".
+// An mbar's name with its optional element count: "NAME" (1) or "NAME[C]", C a constant
+// expression.
 std::pair<std::string, uint32_t> mbar_name_and_count(
     const std::string& text, const std::unordered_map<std::string, int32_t>& constants, uint32_t line) {
-    // NAME[COUNT]: the count is a constant expression (a number, an `.equ`
-    // declared above the line), as a .shmem array's is.
     static const std::regex array(R"(^([^\[\]\s]+)\s*\[(.+)\]$)");
     std::smatch match;
     if (!std::regex_match(text, match, array)) return {section_name(text, line, "mbar"), 1};
@@ -108,8 +102,8 @@ uint32_t parse_warps_directive(const std::string& tail, uint32_t line) {
     return static_cast<uint32_t>(value);
 }
 
-// `.param TYPE NAME` (qtx, assembly); the hex text writes the address the
-// assembler gave it too: `.param TYPE NAME, ADDRESS` (with_address).
+// `.param TYPE NAME` (qtx, assembly). The hex text writes the address the assembler gave it too:
+// `.param TYPE NAME, ADDRESS` (with_address).
 KernelSection parse_param_directive(const std::string& tail, uint32_t line, bool with_address) {
     const auto args = operands(tail);
     if (args.size() != (with_address ? 2u : 1u)) {
@@ -133,10 +127,8 @@ KernelSection parse_param_directive(const std::string& tail, uint32_t line, bool
     return param;
 }
 
-// `.mbar NAME, expect N`: a barrier in phase 0 that expects N arrivals; NAME
-// becomes its address in the launch block. `.mbar NAME[C], expect N`: C such
-// barriers side by side, one section, element i at NAME + 8 i. The hex text:
-// `.mbar NAME, ADDRESS, expect N` (NAME[C] for an array).
+// `.mbar NAME, expect N` or `.mbar NAME[C], expect N`: one section of C barriers side by side,
+// each expecting N arrivals. The hex text: `.mbar NAME, ADDRESS, expect N`.
 KernelSection parse_mbar_directive(
     const std::string& tail, const std::unordered_map<std::string, int32_t>& constants, uint32_t line,
     bool with_address) {
@@ -159,10 +151,9 @@ KernelSection parse_mbar_directive(
     return mbar;
 }
 
-// `.data NAME, f32 V, V, ...` or `.data NAME, u32 V, V, ...`: words of the
-// launch block, little-endian; NAME becomes the first one's address. f32
-// values are decimal numbers, inf, -inf or nan; u32 values are numbers or
-// .equ names. The hex text: `.data NAME, ADDRESS, u32 ...`.
+// `.data NAME, f32 V, V, ...` or `.data NAME, u32 V, V, ...`: little-endian words of the launch
+// block. An f32 value is what strtof reads, a u32 value a constant expression. The hex text:
+// `.data NAME, ADDRESS, u32 ...`.
 KernelSection parse_data_directive(
     const std::string& tail, const std::unordered_map<std::string, int32_t>& constants, uint32_t line,
     bool with_address) {
@@ -199,9 +190,9 @@ KernelSection parse_data_directive(
     return data;
 }
 
-// `.flag sbN, BYTES` (assembly, hex): depbar sbN is a launch flag, cleared
-// when the first BYTES bytes of the launch block have landed. qtxc writes
-// these lines (src/isa.hpp default_launch_flags); qtx has no such line.
+// `.flag sbN, BYTES` (assembly, hex): depbar sbN is a launch flag, cleared when the first BYTES
+// bytes of the launch block have landed. qtxc writes these lines (src/isa.hpp
+// default_launch_flags). qtx has no such line.
 LaunchFlag parse_flag_directive(const std::string& tail, uint32_t line) {
     const auto args = operands(tail);
     static const std::regex bar(R"(^sb([0-5])$)");
@@ -239,10 +230,8 @@ std::string format_section_directive(const KernelSection& section, bool with_add
     return {};
 }
 
-// `.name %x, r5` / `.name %blk, ur6` (assembly, hex): the name a qtx gave a
-// register and the number qtxc gave it (registers.cpp). It changes nothing
-// about the code; a reader, a debugger or a test asks the kernel for it
-// (Kernel::register_names).
+// `.name %x, r5`, `.name %blk, ur6` or `.name %done, p2` (assembly, hex): the name a qtx gave a
+// register and the number qtxc gave it (registers.cpp). It changes nothing about the code.
 RegisterName parse_name_directive(const std::string& tail, uint32_t line) {
     const auto args = operands(tail);
     static const std::regex name_pattern(R"(^%([A-Za-z_][A-Za-z0-9_]*)$)");
@@ -268,12 +257,10 @@ std::string format_flag_directive(const LaunchFlag& flag) {
 
 } // namespace qtxc_internal
 
-// Kernel load and assembly: the kernel's sections are whole, named once, fit
-// this profile's shared memory and sit where the block rule puts them
-// (src/isa.hpp launch_block), so a kernel cannot carry its own idea of where
-// the launch's bytes land; its launch flags are distinct depbars, no more
-// than the profile reserves (core.launch_flags), and together cover the
-// block.
+// Kernel load and assembly: the kernel's sections are whole, named once, fit this profile's shared
+// memory and sit where the block rule puts them (src/isa.hpp launch_block). Its launch flags are
+// distinct depbars, no more than the profile reserves (core.launch_flags), and one of them covers
+// the whole block.
 void check_kernel_image(const Kernel& kernel, const DeviceProfile& profile) {
     if (kernel.warps > profile.core_warps) {
         throw SimError("kernel is written for " + std::to_string(kernel.warps) + " warps (.warps); the SM has " +

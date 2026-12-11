@@ -1,27 +1,11 @@
 #pragma once
 
-// Clocked registers: the storage boundaries of the declared hardware.
+// Clocked registers. A Reg<T> holds Q, the value every reader sees for the whole tick
+// (cur()), and D, the value it takes at the clock edge (set_next()). A register nobody writes
+// holds Q.
 //
-// A Reg<T> holds Q, the value every reader sees for the whole tick (cur()),
-// and D, the value it takes at the clock edge. set_next() supplies D. A
-// register nobody writes holds Q. A second set_next() in one tick is a bug,
-// even from the same writer: compute the complete next value in one place
-// (ordinary locals may be edited freely) and write it once.
-//
-// Everything clocked (Clocked below: a register, a group, a pipeline, a
-// FIFO, a memory, a black box's output) adds itself at construction to the
-// machine's AllClocked, and AllClocked::commit() clocks all of it at the end
-// of Machine::tick(), so a forgotten commit cannot happen.
-//
-// "D was written this tick" (the optional's engaged bit) is simulator
-// bookkeeping that implements the register's hold / update: commit takes D if
-// it was written and keeps Q otherwise, so it exists with the sanitizer
-// compiled out. It is not a hardware state bit or a detection circuit: in
-// hardware it is the register's enable (D = enable ? new value : Q). The
-// writer tags and the duplicate-write PANIC are sanitizer bookkeeping
-// (Sanitizer::record_register_write / check_register_rewrite); with
-// NANOSM_SANITIZER=0 they compile to nothing and a second write would simply
-// replace D. Correct code never writes twice, so both builds compute the same.
+// One set_next() a tick, even from the same writer: a second one is the sanitizer's PANIC.
+// With the sanitizer compiled out it replaces the first without a message.
 
 #include "machine/sanitizer.hpp"
 #include "machine/state.hpp"
@@ -37,8 +21,8 @@ namespace nanosm {
 
 class AllClocked;
 
-// The machine's units, for the state inventory: every piece of clocked state
-// names the one it belongs to when it is constructed.
+// The machine's units, for the state report: every piece of clocked state names the one it
+// belongs to when it is constructed.
 enum class Unit : uint8_t {
     none, // a primitive outside a machine (a test's)
     front_end,
@@ -77,20 +61,16 @@ inline const char* unit_name(Unit unit) {
     return "?";
 }
 
-// What one piece of clocked state is, for the inventory of the machine's
-// state by unit: its kind and how many entries it has (a register: 1; a
-// group: its members; a pipeline: its stages; a FIFO: its capacity; a memory:
-// its words).
+// What one piece of clocked state is, for the state report: its kind and its entries (a
+// register 1, a group its members, a pipeline its stages, a FIFO its capacity, a memory its
+// words).
 struct StateSize {
     std::string name;
     Unit unit = Unit::none;
     const char* kind = "register";
     uint64_t entries = 1;
-    // A memory (memory.hpp): its entries are its words, in `banks` banks of
-    // entries / banks words each, `word_bits` wide, with these ports per
-    // bank; the read delay and the rule for a read and a write of one word in
-    // one cycle. A FIFO: its write and read ports' widths in entries and its
-    // read latency.
+    // A memory's shape (memory.hpp), its ports counted per bank. A FIFO puts its ports' widths
+    // in entries in the two port fields and its read latency in read_delay.
     uint64_t banks = 1;
     uint64_t word_bits = 0;
     uint32_t read_ports = 0;
@@ -99,8 +79,9 @@ struct StateSize {
     const char* same_cycle = "";
 };
 
-// The base of everything that takes the clock edge: a register, group,
-// pipeline, FIFO, memory or black box (not all of them registers).
+// The base of everything that takes the clock edge: a register, group, pipeline, FIFO, memory
+// or black box. It adds its address to AllClocked when it is constructed, so it is never
+// copied or moved.
 class Clocked {
 public:
     Clocked(AllClocked& all, Unit unit, std::string name);
@@ -123,10 +104,10 @@ protected:
         size.entries = entries;
         return size;
     }
-    // Tells the sanitizer about a write; it panics on the second one in a tick.
+    // Tells the sanitizer about a write. It panics on the second one in a tick.
     void note_write(const char* tag, bool already_written) const;
-    // The same for one of several write points of a composite (a pipeline's
-    // entry, a stage's edit, its hold): each point is one net with one driver.
+    // The same for one of several write points of a composite (a pipeline's entry, a stage's
+    // edit, its hold): each point is one net with one driver.
     [[nodiscard]] uint32_t new_write_point();
     void note_write(uint32_t point, const std::string& point_name, const char* tag, bool already_written) const;
     [[nodiscard]] Sanitizer& sanitizer() const;
@@ -163,8 +144,7 @@ public:
         d_.reset();
     }
 
-    // Host/test seam, only between ticks (e.g. a DMA complete_tx the host
-    // places into the TMA's event register): Q changes at once.
+    // Host / test seam, only between ticks: Q changes at once.
     void poke(T value) { q_ = std::move(value); }
 
 private:
@@ -172,10 +152,9 @@ private:
     std::optional<T> d_;
 };
 
-// The roll call of everything clocked that the machine owns: it commits them
-// all at the end of a cycle, and the state report walks it. The machine must
-// not move after its state is built (Machine deletes its copy and move
-// operations).
+// The roll call of everything clocked that the machine owns: commit() clocks all of it at the
+// end of Machine::tick(), and the state report walks it. It holds addresses, so the machine
+// must not move once its state is built (Machine deletes its copy operations).
 class AllClocked {
 public:
     AllClocked(Sanitizer& sanitizer, const uint64_t& cycle) : sanitizer_(sanitizer), cycle_(cycle) {}
@@ -187,8 +166,8 @@ public:
         return next_id_++;
     }
 
-    // An id for a second write point of a composite register (no storage of
-    // its own: the sanitizer's write tags are kept per id).
+    // An id for a second write point of a composite register (no storage of its own: the
+    // sanitizer's write tags are kept per id).
     uint32_t new_write_point() { return next_id_++; }
 
     // The clock edge: everything takes its D (or holds).

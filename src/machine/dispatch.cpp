@@ -1,11 +1,8 @@
-// Dispatch: how an issued instruction reaches its unit. The dispatch pipeline and its end,
-// where the tensor core and the accumulator engines take an issued instruction (a unit's own
-// dispatch_* function is in the unit's file), and a dispatch entry's uniform operands. The
-// memory queues, where shared and global memory instructions wait instead: the entry issue
-// hands a queue, its issue + 1 sample, the drop of one left with no lane, the head leaving,
-// and the queues' next values -- the same for shared memory's two sides and the load / store
-// unit (what leaves a queue goes on in src/machine/shmem.cpp and src/machine/lsu.cpp).
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// Dispatch: how an issued instruction reaches its unit. The dispatch pipeline, at whose end
+// the tensor core and the accumulator engines take an instruction, and the memory queues,
+// where shared and global memory instructions wait instead (what leaves a queue goes on in
+// src/machine/shmem.cpp and src/machine/lsu.cpp).
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -16,8 +13,7 @@
 namespace nanosm {
 
 // ===========================================================================
-// Dispatch: the dispatch pipeline's end. The unit takes the instruction with
-// its uniform operands -- latched at their samples, at the URF output now.
+// The dispatch pipeline
 // ===========================================================================
 
 void Machine::dispatch_issued(Wires& w) {
@@ -47,11 +43,9 @@ void Machine::hand_over(const DispatchEntry& op, Wires& w) {
     }
 }
 
-// The dispatch pipeline in the RF read stage: the instruction in stage 0
-// (accepted last cycle: the issue register's) samples its round's uniform
-// registers through the URF's read ports (none of these reads a vector
-// register or may be masked). An mma.async's later round is the round
-// counter's (sample_urf_rounds).
+// The instruction in the dispatch pipeline's stage 0 (accepted last cycle) samples its first
+// round's uniform registers through the URF's read ports. An mma.async's later round is the
+// round counter's (sample_urf_rounds, src/machine/urf.cpp).
 void Machine::sample_dispatch_round(Wires& w) {
     const auto& first = dispatch_pipe_.cur().front();
     if (!first.has_value()) return;
@@ -61,11 +55,9 @@ void Machine::sample_dispatch_round(Wires& w) {
     }
 }
 
-// The dispatch pipeline: the RF read stage's uniform samples latch into
-// their entries, which go on carrying them (an mma.async's later round finds
-// its entry k stages on when the round counter is at round k: both move one
-// stage a cycle from issue + 1); the entry in the last stage dispatched now
-// and leaves; issue's accepted entry enters stage 0.
+// The dispatch pipeline's next value: this cycle's uniform samples latch into their entries
+// and issue's accepted entry enters stage 0. A later round finds its entry by stage: the
+// round counter and the pipeline both move one a cycle.
 void Machine::drive_dispatch_pipe(const Wires& w) {
     for (const auto& sample : w.dispatch_samples) {
         const auto& pipe = dispatch_pipe_.cur();
@@ -81,10 +73,8 @@ void Machine::drive_dispatch_pipe(const Wires& w) {
     if (w.issue.dispatch.has_value()) dispatch_pipe_.push(*w.issue.dispatch, "drive_dispatch_pipe");
 }
 
-// A uniform-register operand (acc.ld / acc.st tmem pointers,
-// MMA addresses and result pointer, mma.commit's mbar), as its round latched it
-// at its sample (sample_dispatch_round, sample_urf_rounds). Uniform by construction: no lane check. The
-// uniform operation's partial-mask rule stays (the sanitizer's PANIC).
+// A dispatch entry's uniform-register operand, as its round latched it. A partial active mask
+// is the sanitizer's PANIC here.
 uint32_t Machine::uniform_operand(const DispatchEntry& op, uint8_t ureg) const {
     sanitizer_.check_uniform_mask(site(op), op.active_mask, full_mask());
     for (std::size_t i = 0; i < op.uniform_reads.size(); ++i) {
@@ -94,31 +84,12 @@ uint32_t Machine::uniform_operand(const DispatchEntry& op, uint8_t ureg) const {
 }
 
 // ===========================================================================
-// The memory queues: shared memory's read and write sides' and the load /
-// store unit's, each strictly first in first out for every warp.
-//   issue       the instruction enters its queue at its issue's edge with
-//               the active mask (queued_entry); issue asks only for the
-//               queue's credit. Its depbar and read depbar rise then.
-//   issue + 1   the newest entry samples its predicate (lanes = the active
-//               mask AND the write mask) and its uniform registers
-//               (sample_newest). One left with no lane leaves the queue then,
-//               taking no register read and no access, and gives back its
-//               entry, both depbars and what else it took at issue
-//               (drop_queued).
-//   head        the head leaves when its wait is over and its unit takes it:
-//               a side's collect stage (advance_shmem_sides), a command slot
-//               (advance_lsu_queue).
-//   collect     there it reads its vector registers late, by one rule
-//               (next_collect_register, collect_read); the words wait in
-//               each unit's own state (a side's collect stage and its
-//               countdown, the command slots' read pipeline).
+// The memory queues: shared memory's read side's, its write side's, the load / store unit's
 // ===========================================================================
 
-// The entry issue hands a queue: the instruction with its warp, pc and the
-// issue cycle's active mask, the uniform registers its sample reads, and its
-// wait. Its uniform operands must be at the URF output where they are used:
-// as it leaves the queue for a try_wait's wait slot and an ldg.uni's plan,
-// else when its collect stage starts, the cycle after.
+// The entry issue hands a queue. Its `wait` holds it in the queue until its uniform operands
+// will be at the URF output where they are used: as it leaves for a try_wait and an ldg.uni,
+// in its collect stage (the cycle after) for the others.
 QueuedEntry Machine::queued_entry(const Warp& warp, const Instruction& inst, const IssuePlan& plan) const {
     QueuedEntry entry;
     entry.warp = warp.id;
@@ -132,12 +103,8 @@ QueuedEntry Machine::queued_entry(const Warp& warp, const Instruction& inst, con
     return entry;
 }
 
-// The vector registers a queued instruction reads after issue, in operand
-// order, each with its reader: an lds's or sts's address and data (its
-// collect stage); an ldg's, stg's or ldg.v8's address and a stg's data (its
-// command slot); a stg.v8's address (its command slot) and eight data
-// registers (its data beats). A one-word store whose two registers are one
-// reads it once. The sanitizer holds each read-owned from issue to its read.
+// The vector registers a queued instruction reads after issue, in operand order, each with
+// its reader. A one-word store whose two registers are one reads it once.
 std::vector<std::pair<uint8_t, AsyncReader>> Machine::late_vector_reads(const Instruction& inst) {
     const auto sources = vector_sources(inst);
     const bool lsu = is_lsu_opcode(inst.opcode);
@@ -152,8 +119,8 @@ std::vector<std::pair<uint8_t, AsyncReader>> Machine::late_vector_reads(const In
     return reads;
 }
 
-// The lanes an entry's sample leaves it: the active mask AND the write mask,
-// read from the predicate file.
+// The lanes an entry's sample leaves it: the active mask AND the write mask, read from the
+// predicate file.
 uint64_t Machine::sampled_lanes(const QueuedEntry& entry) const {
     const auto& inst = entry.instruction;
     return has_write_mask(inst) ? entry.lanes & write_mask_lanes(warps_[entry.warp], inst) : entry.lanes;
@@ -167,13 +134,9 @@ QueuedEntry Machine::with_sample(QueuedEntry entry, const Wires::QueueSample& sa
     return entry;
 }
 
-// The entry that entered `queue` at the last edge samples, in the issue
-// register's cycle (its issue + 1): its predicate (sampled_lanes) and its
-// uniform registers through the URF's read ports (check_urf_round_reads
-// counts them with the cycle's other URF reads). The uniform operation's partial-mask
-// rule is the sanitizer's PANIC here. An entry with no lane left leaves the
-// queue now (drop_queued) and gives its credit back; a shared-memory access
-// is otherwise recorded for the sanitizer now (record_queued_access).
+// The entry that entered `queue` at the last edge samples its predicate and its uniform
+// registers now, the cycle after its issue. One left with no lane leaves the queue now
+// (drop_queued) and gives its credit back.
 void Machine::sample_newest(MemoryQueue queue, Wires& w) {
     const auto& entries = queues_[queue_index(queue)].cur();
     if (entries.empty() || entries.back().sampled) return;
@@ -194,16 +157,9 @@ void Machine::sample_newest(MemoryQueue queue, Wires& w) {
     w.queue_sample = std::move(sample);
 }
 
-// An lds, sts, ldg, stg, ldg.v8 or stg.v8 whose write mask turned every
-// active lane off: no register read and no access. Its depbar and its read
-// depbar are decremented now (the counters are zero from the next cycle,
-// issue + 2, and a waiting instruction issues from issue + 3); a load's
-// destination keeps every lane's old value
-// and is not in flight from then on; its source registers are no longer read;
-// its queue entry (and a shared-memory access's warp counts,
-// drive_shmem_counts) is given back at this edge. Only a write mask can leave
-// no lane: the divergence stack's active mask is never empty, and every other
-// queued instruction refuses to be masked.
+// A queued instruction whose write mask turned every active lane off: no register read and no
+// access. It gives back its depbar and its read depbar now. Only a write mask can leave no
+// lane: the active mask is never empty.
 void Machine::drop_queued(const QueuedEntry& entry, Wires& w) {
     const auto& inst = entry.instruction;
     if (!can_be_masked(inst.opcode)) {
@@ -218,9 +174,8 @@ void Machine::drop_queued(const QueuedEntry& entry, Wires& w) {
     for (const auto& [reg, reader] : late_vector_reads(inst)) sanitizer_.record_async_reader_done(entry.warp, reg, reader);
 }
 
-// A queue's head may leave now: its uniform operands will be where they are
-// used (its wait is over) and its sample, if it takes it now, leaves it a
-// lane.
+// Whether a queue's head may leave now: its wait is over and its sample, if it takes it now,
+// leaves it a lane.
 bool Machine::head_may_leave(MemoryQueue queue) const {
     const auto& entries = queues_[queue_index(queue)].cur();
     if (entries.empty()) return false;
@@ -228,8 +183,8 @@ bool Machine::head_may_leave(MemoryQueue queue) const {
     return head.wait == 0 && (head.sampled || sampled_lanes(head) != 0);
 }
 
-// The head as it leaves its queue now: with its issue + 1 sample if it takes
-// it now (it is then the newest entry too).
+// The head as it leaves its queue now, with its sample if it takes it this cycle (it is then
+// the newest entry too).
 QueuedEntry Machine::leaving_head(MemoryQueue queue, const Wires& w) const {
     const auto& head = queues_[queue_index(queue)].cur().front();
     if (head.sampled) return head;
@@ -255,13 +210,10 @@ Credit Machine::queue_credit(MemoryQueue queue) {
     throw SimError("internal: an unknown memory queue");
 }
 
-// What has left a queue reads its vector registers through the RF's async
-// read ports (decide_rf_reads), the same way in a side's collect stage and a
-// command slot: its address register first; a pair's second register (a
-// one-word store's data) after it, or with it in one cycle (`data`: then it
-// takes a port only if one is left, outside the round-robin); one read when
-// the two are one register. The register asked for next (none once its
-// reads are granted):
+// The vector register a collect stage or a command slot asks the RF's async read ports for
+// next, or none once its reads are granted: the address first, then a pair's data. With
+// `data` it is the pair's data register asked for in the same cycle as the address, which
+// takes a port only if one is left (decide_rf_reads, src/machine/rf.cpp).
 std::optional<uint8_t> Machine::next_collect_register(
     const DecodedInstruction& inst, bool pair, bool address_read, bool data_read, bool data) {
     if (data) return pair && !address_read && inst.src1 != inst.src0 ? std::optional<uint8_t>{inst.src1} : std::nullopt;
@@ -270,17 +222,15 @@ std::optional<uint8_t> Machine::next_collect_register(
     return std::nullopt;
 }
 
-// What a read granted now latches: the address, when it is the named
-// reader's first read, else the data; both, when a pair's two registers are
-// one. A pair's last read is its data, anything else's its address.
+// What a read granted now latches: the address when it is the named reader's first read, else
+// the data. Both when a pair's two registers are one.
 Machine::CollectRead Machine::collect_read(const DecodedInstruction& inst, bool pair, bool address_read, bool named) {
     const bool address = named && !address_read;
     return CollectRead{address, !address || (pair && inst.src1 == inst.src0)};
 }
 
-// Each queue, in one calculation: its head leaves (popped); its newest entry
-// takes its issue + 1 sample or, left with no lane, leaves (dropped: never
-// the head popped now); every other entry's `wait` counts down; issue's new
+// The queues' next values, one calculation each: the head leaves, the newest entry takes its
+// sample or is dropped (never the head popped now), every `wait` counts down and issue's new
 // entry enters at the tail.
 void Machine::drive_queues(const Wires& w) {
     for (std::size_t index = 0; index < memory_queues; ++index) {

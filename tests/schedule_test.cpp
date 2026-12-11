@@ -66,7 +66,7 @@ WORK:
     drained_machine.run();
     require_lanes(shmem_lanes(drained_machine, 0), [](uint32_t lane) { return 110 + lane; }, "drained stored sums");
     require_eq(machine.cycle() + 64, drained_machine.cycle(),
-        "overlapping the ten addi across bra.uni did not save the expected 64 cycles");
+        "overlapping the addi chain across bra.uni did not save the expected cycles");
 
 #if NANOSM_SANITIZER
     {
@@ -444,7 +444,7 @@ TEST(Schedule, conditional_bra_uni_to_next_instruction) {
     require(bra != program.instructions.end(), "missing bra.uni in fall-through target test");
     require_eq(bra->imm, 0, "NEXT is not the immediately following instruction");
     require_eq(bra->control.stall, uint8_t{3},
-        "conditional bra.uni to NEXT did not count down by branch_not_taken_interval (2)");
+        "conditional bra.uni to NEXT did not count down by branch_not_taken_interval");
 
     const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);
     for (const uint64_t take : {0ull, 1ull}) {

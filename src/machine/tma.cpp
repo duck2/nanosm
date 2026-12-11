@@ -1,5 +1,8 @@
-// The TMA: its operand read, the command queue, the walker, requests and completions.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// The TMA: its operand read, the command queue, the walker, requests and completions. Its
+// rounds on the shared-memory ports are src/machine/tma_ports.cpp, its descriptor
+// src/tma_descriptor.hpp.
+// Units: coordinates, strides and tile sizes count elements, addresses bytes, credits sectors.
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -14,23 +17,10 @@ namespace nanosm {
 // TMA engine
 // ===========================================================================
 
-// What the TMA wants this cycle, from Q alone (no other unit's wants).
-//   1. Present its completion event: into its own register, when that is
-//      empty and the previous command has ended. The event is visible to the
-//      RMW engine from the next cycle (like the MMA's).
-//   2. A TMA store sector waiting, complete and visible, at the egress FIFO's
-//      request pointer wants the request channel.
-//   3. Port-B write: the front ticket's placement, when no placement is
-//      under way.
-//   4. The frontend command: its descriptor read (A-read), or the walker's
-//      step (plan_tma_walker) -- a load sector wants the request channel, a
-//      store sector the A-read of its source (and a free TMA store register
-//      for its words); a zero fill wants the placement tickets' write port
-//      (apply_tma_walker), a skipped store stretch nothing. One TMA read in service at a time: none while a descriptor
-//      read's words are still coming back, or while a store-source read has
-//      rounds left to be granted. There is no mbar read at the start: the
-//      walk begins once the descriptor is decoded and the
-//      walker's start has left its pipeline (nothing is wanted meanwhile).
+// What the TMA asks for this cycle: its completion event presented, a store's write request, a
+// placement's first round on write port B, and the front command's step (its descriptor read,
+// or the walker's next sector). One TMA read of shared memory is in service at a time.
+// `egress` is this cycle's egress decision: it may free the store register a source read needs.
 Machine::TmaRequests Machine::tma_requests(const EgressWrite& egress) const {
     TmaRequests want;
     const auto& tma = tma_.cur();
@@ -63,7 +53,7 @@ Machine::TmaRequests Machine::tma_requests(const EgressWrite& egress) const {
     const bool read_free = !tma_read_txn_.cur().has_value();
     if (command.state == TmaCommandState::descriptor) {
         if (!read_free) return want;
-        // The descriptor read: the run of its sixteen words (dense).
+        // The descriptor read, as a dense run of 4-byte words.
         TmaRun run;
         run.slot = command.slot;
         run.command = command.id;
@@ -79,9 +69,8 @@ Machine::TmaRequests Machine::tma_requests(const EgressWrite& egress) const {
         want.frontend_reset = true;
         return want;
     }
-    // A store sector's source read needs a TMA store register (free in Q, or
-    // the head one drained into the egress FIFO this cycle (d)) and no TMA
-    // read in service.
+    // A store sector's source read needs a free TMA store register (the head one draining this
+    // cycle counts) and no TMA read in service.
     const auto store_register = read_free ? tma_store_register_free(egress) : std::nullopt;
     want.walker = plan_tma_walker(command, tma.walker, tma.credits_used, store_register.has_value());
     if (want.walker->sector == TmaWalkerPlan::Sector::store) {
@@ -91,8 +80,8 @@ Machine::TmaRequests Machine::tma_requests(const EgressWrite& egress) const {
     return want;
 }
 
-// The TMA store register a source read granted now would reserve: the ring's
-// tail, when a register is free in Q or the head one drains this cycle (d).
+// The TMA store register a source read granted this cycle would reserve: the ring's tail, when
+// a register is free or the head one drains this cycle.
 std::optional<uint32_t> Machine::tma_store_register_free(const EgressWrite& egress) const {
     const auto size = static_cast<uint32_t>(tma_store_registers_.count());
     const auto held = static_cast<uint32_t>(tma_store_registers_held());
@@ -106,23 +95,10 @@ std::size_t Machine::tma_store_registers_held() const {
         std::count_if(registers.begin(), registers.end(), [](const auto& reg) { return reg.has_value(); }));
 }
 
-// The walker's step this cycle, planned from Q (TmaWalker, machine.hpp): ONE
-// run, one zero fill or one skipped stretch, found in closed form from the
-// walker's position and its bounds -- never a loop over elements. From (x, y):
-//   in range   a run to the first of the sector's end ((sector bytes -
-//              address mod sector bytes) / element bytes elements on) and
-//              x_high (the tensor's edge, or the row's end): a load or store
-//              sector;
-//   a load's   a zero fill to the first of x_low (the in-range part) or the
-//   stretch    row's end, and a sector's bytes;
-//   a store's  a skip to x_low or the row's end: no sector, no credit, one
-//   stretch    cycle.
-// A run never leaves its row: a tile whose rows are contiguous in gmem and
-// shorter than a sector takes a sector request per row.
-// Blocked (Sector::none; nothing changes): no credit; a store sector without
-// a free store register (and A-read). A load sector also needs the request
-// channel, which select_request_channel decides; a zero fill the placement
-// tickets' write port (apply_tma_walker).
+// The walker's step this cycle: one run (a load or store sector), one zero fill or one skipped
+// stretch, from the walker's position and its bounds (TmaWalker, machine.hpp). A run ends at
+// the sector's end, the tensor's edge or the row's end, so it never leaves its row.
+// Sector::none means blocked: no credit, or a store sector with no free store register.
 Machine::TmaWalkerPlan Machine::plan_tma_walker(const TmaCommand& command, const TmaWalker& walker,
     uint32_t credits_used, bool store_register_free) const {
     using Sector = TmaWalkerPlan::Sector;
@@ -134,7 +110,7 @@ Machine::TmaWalkerPlan Machine::plan_tma_walker(const TmaCommand& command, const
     const uint32_t x = walker.x;
     const bool row_in_range = walker.y >= walker.y_low && walker.y < walker.y_high;
     const bool in_range = row_in_range && x >= walker.x_low && x < walker.x_high;
-    const uint64_t global = walker.row_global + uint64_t{x} * bytes; // x x bytes: a shift
+    const uint64_t global = walker.row_global + uint64_t{x} * bytes; // in hardware a shift
     uint32_t end = 0;
     if (in_range) {
         const uint32_t to_sector_end = (sector_bytes - static_cast<uint32_t>(global % sector_bytes)) / bytes;
@@ -162,8 +138,8 @@ Machine::TmaWalkerPlan Machine::plan_tma_walker(const TmaCommand& command, const
         run.layout = walker.layout;
         run.transposed = walker.transposed;
         run.spacing = walker.spacing;
-        // Element x's unshuffled shared address: x x bytes, or (transposed) x x
-        // the stored row's bytes -- a shift either way.
+        // Element x's unshuffled shared address: x times its bytes, or (transposed) x times the
+        // stored row's bytes.
         run.shared_address = walker.row_shared + x * (walker.transposed ? walker.spacing : bytes);
         const uint64_t step = walker.transposed ? walker.spacing : bytes;
         if (uint64_t{run.shared_address} + (run.elements - 1) * step + bytes > shmem_bytes()) {
@@ -178,8 +154,7 @@ Machine::TmaWalkerPlan Machine::plan_tma_walker(const TmaCommand& command, const
             plan.sector_address = run_sector_address(run);
         }
     }
-    // The walker after the step: along the row, or to the next row (one add
-    // of each row step).
+    // The walker after the step: along the row, or to the next row (one add of each row step).
     auto& next = plan.walker_after;
     next = walker;
     next.x = static_cast<uint16_t>(end);
@@ -193,16 +168,14 @@ Machine::TmaWalkerPlan Machine::plan_tma_walker(const TmaCommand& command, const
     return plan;
 }
 
-// The TMA's cycle, computed on a copy of its queue: the command end (the old
-// event's command leaves before a presentation names a new one), its own
-// requests, its shmem transactions' ends, the ingress ticket, the write acks.
-// drive_tma_queue commits it with the command the operand read pushes now.
-// (A slot freed now gives issue its credit back, seen from the next cycle.)
+// The TMA's cycle, computed on a copy of its queue that drive_tma_queue commits: commands
+// ending, this cycle's requests applied, its shared-memory transactions' ends, the ingress
+// ticket, the write acknowledgements. A command whose event is claimed leaves before a
+// presentation names a new one.
 void Machine::step_tma(Wires& w) {
     auto tma = tma_.cur();
     tma_returns_traced_ = tma_returns_.count();
-    // The launch copy, done last cycle, leaves the queue: it has no
-    // completion event.
+    // The launch copy, done last cycle, leaves the queue: it has no completion event.
     for (const auto* done : tma.commands.oldest_first()) {
         if (done->state != TmaCommandState::launch_done) continue;
         trace_->tma_command_end(cycle_, done->id, done->logical_bytes, done->useful_bytes);
@@ -210,10 +183,8 @@ void Machine::step_tma(Wires& w) {
         return_credit(w, Credit::tma_queue);
         trace_tma_depths(tma, cycle_);
     }
-    // The command whose event the register holds ends in the cycle the RMW
-    // engine claims that event (the event's RMW starts: serve_rmw_start).
-    // (Today the TMA never presents in that cycle:
-    // it presents only when event_command is empty in Q.)
+    // The command whose event the register holds ends in the cycle the read-modify-write engine
+    // claims that event (serve_rmw_start). The TMA never presents in that cycle.
     if (tma.event_command.has_value() && w.shmem.tma_event_claimed) {
         const auto& command = tma.commands.at(*tma.event_command);
         trace_->tma_command_end(cycle_ + 1, command.id, command.logical_bytes, command.useful_bytes);
@@ -223,8 +194,8 @@ void Machine::step_tma(Wires& w) {
         trace_tma_depths(tma, cycle_ + 1);
     }
     apply_tma_requests(tma, w);
-    // The walker's start at the start pipeline's last stage loads the walker:
-    // the command walks from the next cycle.
+    // The walker's start at the start pipeline's last stage loads the walker: the command walks
+    // from the next cycle.
     if (const auto& leaving = tma_walker_start_pipe_.last(); leaving.has_value()) {
         const auto& start = *leaving;
         auto& command = tma.commands.in_slot(start.slot, start.command);
@@ -275,12 +246,10 @@ void Machine::apply_tma_walker(TmaQueue& tma, Wires& w) {
     using Sector = TmaWalkerPlan::Sector;
     const auto& plan = *w.tma.walker;
     auto& command = tma.commands.at(*tma.frontend);
-    // A store sector goes when A-read grants its source read; a load sector
-    // when the request channel lets it through; a zero fill when the
-    // placement tickets' one write port is free: a sector the ingress
-    // completes now has it (that sector's last word would otherwise hold the
-    // ingress FIFO's head, and both read streams behind it), and the zero
-    // fill tries again next cycle. A skip always goes.
+    // A store sector goes on its source read's grant, a load sector on the request channel's,
+    // and a zero fill when the placement tickets' one write port is free: a sector the ingress
+    // completes this cycle has the port first, or its last word would hold the ingress FIFO's
+    // head and both read streams behind it. A skip always goes.
     const bool store_read_granted = w.shmem.a_read.user == AReadUser::tma && w.shmem.a_read.tma_start;
     const bool emits = plan.sector == Sector::store ? store_read_granted
         : plan.sector == Sector::load ? w.channel.walker_proceeds
@@ -289,9 +258,8 @@ void Machine::apply_tma_walker(TmaQueue& tma, Wires& w) {
         tma.walker = plan.walker_after;
         if (plan.done_after) command.walker_done = true;
     }
-    // A store's record counts the writes its walker makes and learns that the
-    // walk is over (a store clipped to nothing makes none and is walked all
-    // the same).
+    // A store's record counts the writes its walker makes and learns that the walk is over (a
+    // store clipped to nothing makes none and is walked all the same).
     if (command.direction == TmaDirection::store && ((emits && plan.sector == Sector::store) || command.walker_done)) {
         w.tma_store_walk = Wires::TmaStoreWalk{command.store_record, emits && plan.sector == Sector::store,
             command.walker_done};
@@ -326,7 +294,7 @@ void Machine::apply_tma_walker(TmaQueue& tma, Wires& w) {
             break;
         }
     }
-    if (!command.walker_done) return; // credit or channel pressure: retry next cycle
+    if (!command.walker_done) return; // more to walk, or blocked this cycle
     const bool load = command.direction == TmaDirection::load;
     if ((load && command.pending_load_writes == 0) || (!load && command.pending_store_captures == 0)) {
         mark_tma_data_complete(command);
@@ -334,11 +302,9 @@ void Machine::apply_tma_walker(TmaQueue& tma, Wires& w) {
     tma.frontend.reset();
 }
 
-// A descriptor read's last round is back: its data is in `request` (the
-// frontend latch). The walker's start enters its pipeline (or, with no
-// stages, loads the walker now); the command walks after it (no mbar
-// phase read and no "enough transaction bytes" check -- the tx count is
-// signed).
+// A descriptor read's last round is back, its words in the read's latch. The descriptor is
+// decoded and checked, and the walker's start enters its pipeline (with no stages it loads the
+// walker at once). No barrier is read here: a barrier's byte count is signed.
 void Machine::complete_tma_frontend_read(TmaQueue& tma, const TmaReadTransaction& read, Wires& w) {
     const auto& request = read.request;
     auto* found = tma.commands.find_in_slot(request.run.slot, request.run.command);
@@ -355,7 +321,7 @@ void Machine::complete_tma_frontend_read(TmaQueue& tma, const TmaReadTransaction
         command.logical_bytes = tma_logical_bytes(descriptor);
         validate_tma_runtime_descriptor(command, descriptor);
         auto walker = tma_walker_start(command, descriptor);
-        // releases the descriptor read-ownership; verifies the accept-time peek
+        // The sanitizer releases the descriptor's read ownership and verifies its accept-time peek.
         sanitizer_.record_tma_descriptor_read(command.id, descriptor, command.shmem_address,
             command.direction == TmaDirection::load);
         if (config_.tma_walker_start_cycles == 0) {
@@ -374,11 +340,8 @@ void Machine::complete_tma_frontend_read(TmaQueue& tma, const TmaReadTransaction
     throw SimError("unexpected tma frontend read");
 }
 
-// A placement's last write reached the RAM: its command's load write ends.
-// A placement over an mbar with a live waiter is UB (as on NVIDIA: an
-// mbarrier's memory serves nothing else until mbarrier.inval); the
-// sanitizer PANICs at the placement write. The machine just wrote the
-// bytes.
+// A placement's last write reached the RAM: its command has one load write fewer pending and
+// the sector's credit returns.
 void Machine::complete_tma_load_write(TmaQueue& tma, const PlacementEnd& placed) {
     auto* found = tma.commands.find_in_slot(placed.slot, placed.command);
     if (found == nullptr) throw SimError("orphaned tma shmem transaction");
@@ -393,8 +356,8 @@ void Machine::complete_tma_load_write(TmaQueue& tma, const PlacementEnd& placed)
     }
 }
 
-// A store sector's source is captured: its TMA store register is complete
-// (from the next cycle it waits for the egress write port).
+// A store sector's source is captured: its TMA store register is complete and waits for the
+// egress write port from the next cycle.
 void Machine::complete_tma_store_capture(TmaQueue& tma, uint8_t slot, uint64_t command_id) {
     auto* found = tma.commands.find_in_slot(slot, command_id);
     if (found == nullptr) throw SimError("orphaned tma shmem transaction");
@@ -425,8 +388,8 @@ std::optional<uint64_t> Machine::next_data_complete_tma_command(const TmaQueue& 
     return std::nullopt;
 }
 
-// The run's sector, its first byte's offset in it, and the byte enables of
-// its bytes (a store's AXI strobes): a decoder of (offset, length).
+// The run's sector address, its first byte's offset in the sector, and the byte enables of its
+// bytes (a store's write strobes).
 uint64_t Machine::run_sector_address(const TmaRun& run) const {
     return run.global_address - run.global_address % config_.gmem_sector_bytes;
 }
@@ -441,29 +404,13 @@ uint64_t Machine::run_byte_enable(const TmaRun& run) const {
     return mask << run_sector_offset(run);
 }
 
-// The walker's registers for the command whose descriptor has just come
-// back (TmaWalker, machine.hpp), computed in that cycle from the decoded
-// descriptor and the command's coordinates; they travel through the walker
-// start pipeline's tma.walker_start_cycles stages (TmaWalkerStart, canonical
-// 2) before the walker is loaded, so the walk starts that many cycles after
-// the next one (0 stages: in the next one).
-// Three products, side by side, each a 32-bit coordinate x a 32-bit stride:
-// the row dimension's (c_row x s_row) and the two other dimensions' (c_k x
-// s_k; their in-range test is two compares each); the stages are theirs and
-// the add chain's.
-// Everything else is subtracts, compares and shifts:
-//   x_low  = clamp(-c0, 0, length)        x_high = clamp(d0 - c0, 0, length)
-//   y_low  = clamp(-c_row, 0, rows)       y_high = clamp(d_row - c_row, 0, rows)
-//            (both 0 when another dimension's coordinate is outside)
-//   row_global (row 0) = base + (c0 + c_row s_row + c_a s_a + c_b s_b) x element bytes,
-//            modulo 2^64: exact wherever a row is in range.
+// The checks of a decoded descriptor that need its command: the tile's byte count fits a
+// barrier's count, the whole tile lies in shared memory, the base lies in global memory.
 void Machine::validate_tma_runtime_descriptor(const TmaCommand& command, const TmaDescriptor& descriptor) const {
     if (command.logical_bytes == 0 ||
         command.logical_bytes > std::numeric_limits<uint32_t>::max()) {
         throw SimError("tma logical byte count is outside the mbar encoding");
     }
-    // The buffer address is 64-byte aligned (its low bits are not wired,
-    // src/tma_descriptor.hpp); the whole tile must lie in shmem.
     if (command.shmem_address > shmem_bytes() ||
         command.logical_bytes > shmem_bytes() - command.shmem_address) {
         throw SimError("tma tile does not fit in shmem");
@@ -473,6 +420,9 @@ void Machine::validate_tma_runtime_descriptor(const TmaCommand& command, const T
     }
 }
 
+// The walker's registers for a command, from its decoded descriptor and its coordinates
+// (TmaWalker, machine.hpp). The bounds are clamps. Row 0's global address is computed modulo
+// 2^64 and is exact wherever a row is in range.
 Machine::TmaWalker Machine::tma_walker_start(const TmaCommand& command, const TmaDescriptor& descriptor) const {
     TmaWalker walker;
     const uint32_t bytes = descriptor.element_bytes;
@@ -509,16 +459,15 @@ Machine::TmaWalker Machine::tma_walker_start(const TmaCommand& command, const Tm
         walker.y_high = clamp(int64_t{descriptor.dimensions[row]} - c_row, rows);
     }
     const uint64_t s_row = tma_stride(descriptor, row);
-    // Element (0, 0)'s index and address, modulo 2^64 (unsigned wrap): |c_row x
-    // s_row| < 2^63.
+    // Element (0, 0)'s index and address, modulo 2^64 (unsigned wrap): |c_row x s_row| < 2^63.
     const uint64_t element0 = static_cast<uint64_t>(c0) + static_cast<uint64_t>(c_row * static_cast<int64_t>(s_row)) +
         others;
     walker.row_global = descriptor.base + element0 * bytes;
     walker.row_step_global = s_row * bytes;
     walker.row_shared = command.shmem_address;
     walker.row_step_shared = descriptor.transposed ? bytes : uint32_t{descriptor.tile_length} * bytes;
-    // Simulator check, not machine behaviour: the highest in-range element's
-    // address must not leave 64 bits (each in-range address is then exact).
+    // Simulator check, not machine behaviour: the highest in-range element's address must not
+    // leave 64 bits (each in-range address is then exact).
     if (walker.x_low < walker.x_high && walker.y_low < walker.y_high) {
         const auto overflow = [] { throw SimError("tma global address arithmetic overflow"); };
         const uint64_t last_x = static_cast<uint64_t>(c0 + walker.x_high - 1);
@@ -545,12 +494,11 @@ void Machine::trace_tma_depths(const TmaQueue& tma, uint64_t at_cycle) {
     trace_->tma_depths(at_cycle, tma.commands.size(), tma.credits_used, tma_returns_traced_);
 }
 
-// Hardware: the command's data movement is done. Sanitizer: its box
-// ownership ends here.
+// The command's data movement is done. The sanitizer's ownership of its buffer ends here.
 void Machine::mark_tma_data_complete(TmaCommand& command) {
     if (command.launch) {
-        // The launch copy completes into the launch flags (land_launch_bytes),
-        // not into a barrier: no event to present.
+        // The launch copy completes into the launch flags (land_launch_bytes), not into a
+        // barrier: no event to present.
         command.state = TmaCommandState::launch_done;
         return;
     }
@@ -559,14 +507,13 @@ void Machine::mark_tma_data_complete(TmaCommand& command) {
 }
 
 // ===========================================================================
-// The TMA operand read's end (UrfReadRounds in src/machine/machine.hpp; the timing is
-// src/timing.hpp tma_operand_rounds). The pair in the URF read stages' last stage
-// is at the URF output now: it goes into the holding register (round 0 starts
-// the command: its instruction's fields, the buffer and the barrier, the
-// coordinates zero until supplied). With the command's last pair the command
-// is pushed into the TMA queue now; the engine sees it from the next cycle.
+// The TMA operand read's end
 // ===========================================================================
 
+// The pair of uniform operands at the URF's output this cycle goes into the holding register:
+// round 0 brings the buffer and the barrier, later rounds the coordinates (zero until
+// supplied). The command's last pair pushes it into the TMA queue, where the engine sees it
+// from the next cycle. The rounds' timing is tma_operand_rounds (src/timing.hpp).
 void Machine::arrive_tma_operands(Wires& w) {
     const auto& pairs = tma_read_pairs_.cur();
     if (pairs.empty() || !pairs.back().has_value()) return;
@@ -594,10 +541,8 @@ void Machine::arrive_tma_operands(Wires& w) {
     w.tma_holding_after = std::move(holding);
 }
 
-// The holding register's command, complete now, as the TMA queue takes it:
-// the machine's panics on its operands, and
-// the sanitizer's checks -- the uniform operation's partial-mask rule, the
-// address operands' low bits, the descriptor's and the tile's footprint.
+// The holding register's command as the TMA queue takes it, with the machine's PANICs on its
+// operands and the sanitizer's checks at its accept.
 Machine::TmaCommand Machine::tma_command_from(const TmaReadHolding& holding, Wires& w) {
     const auto& header = holding.header;
     const auto& inst = header.instruction;
@@ -618,8 +563,8 @@ Machine::TmaCommand Machine::tma_command_from(const TmaReadHolding& holding, Wir
     if (static_cast<uint64_t>(command.mbar_address) + 8 > shmem_bytes()) {
         throw_issue_panic(where, "tma completion mbar is outside shmem");
     }
-    // A store takes its record now (its credit was taken at its issue, so one
-    // is free in Q): the warp and depbar its last acknowledgement lowers.
+    // A store takes its record here: the warp and depbar its last acknowledgement lowers. Its
+    // issue took the record's credit, so one is free.
     if (command.direction == TmaDirection::store) {
         command.store_record = free_tma_store_record();
         TmaStoreRecord record;
@@ -629,13 +574,9 @@ Machine::TmaCommand Machine::tma_command_from(const TmaReadHolding& holding, Wir
         record.command = command.id;
         w.tma_store_record_taken = record;
     }
-    // Sanitizer: the descriptor the engine will read -- memory as of this
-    // cycle's edge; anything still travelling to it PANICs in
-    // record_tma_accept (missing fence.sh / race) -- and the
-    // phase of its completion mbar now, the accept-time peek a TMA's
-    // complete_tx is checked against (the hardware reads no mbar). The
-    // engine accepts the command now, at its push, issue_to_tma_command after
-    // its issue.
+    // Sanitizer: the descriptor's bytes as memory holds them at this cycle's edge, and the
+    // barrier's phase now (the machine reads no barrier). The accept is this push,
+    // issue_to_tma_command cycles after the issue.
     const auto descriptor_bytes = tma_descriptor_at_accept(command.descriptor_address, w);
     sanitizer_.record_tma_accept(where, cycle_ - issue_to_tma_command(tma_coordinate_count(inst.opcode), config_),
         command.id, command.descriptor_address, descriptor_bytes,
@@ -647,17 +588,12 @@ Machine::TmaCommand Machine::tma_command_from(const TmaReadHolding& holding, Wir
 }
 
 // ===========================================================================
-// The TMA's store records (TmaStoreRecord, machine.hpp): a store's warp and
-// depbar from its push until its last write is acknowledged. Its command's
-// slot is freed when its barrier's event is claimed, which can be long before
-// its writes are acknowledged, so the record, not the slot, is what each
-// write names (its run's store_record, the egress slot's owner, the write's
-// ack_record) on its way to its acknowledgement.
+// The TMA's store records
 // ===========================================================================
 
-// Stores whose record was walked and owed nothing in Q (the last
-// acknowledgement came last cycle, or the store made no write) complete now:
-// the depbar counts down and the record's credit goes back.
+// Stores whose record is walked and owes no write complete: the depbar is lowered and the
+// record's credit goes back. A record outlives its command's queue slot, which is why each
+// write names the record and not the slot (TmaStoreRecord, machine.hpp).
 void Machine::complete_tma_stores(Wires& w) {
     for (const auto& record : tma_store_records_.cur()) {
         if (!record.valid || !record.walked || record.writes_owed != 0) continue;
@@ -667,8 +603,8 @@ void Machine::complete_tma_stores(Wires& w) {
     }
 }
 
-// The record a store pushed now takes: the lowest free in Q. Its issue took a
-// record's credit, so there is one.
+// The record a store pushed this cycle takes: the lowest free one. Its issue took a record's
+// credit, so there is one.
 uint8_t Machine::free_tma_store_record() const {
     const auto& records = tma_store_records_.cur();
     for (uint32_t index = 0; index < records.size(); ++index) {
@@ -677,10 +613,9 @@ uint8_t Machine::free_tma_store_record() const {
     throw SimError("internal: a tma.store pushed with every store record in use");
 }
 
-// The records, each in one calculation: a store that completed now leaves;
-// this cycle's acknowledgements count down and the walker's write counts up;
-// the walk's end is noted; a store pushed now takes the record it chose (free
-// in Q).
+// The store records' next values: a completed store's record is freed, this cycle's
+// acknowledgements count down and the walker's write counts up, the walk's end is noted, a
+// store pushed this cycle takes the record it chose.
 void Machine::drive_tma_store_records(const Wires& w) {
     const auto& records = tma_store_records_.cur();
     const auto& acks = w.controller.tma_store_acks;
@@ -690,7 +625,7 @@ void Machine::drive_tma_store_records(const Wires& w) {
         if (cur.valid && cur.walked && cur.writes_owed == 0) {
             next = TmaStoreRecord{};
         } else if (cur.valid) {
-            if (index < acks.size()) next.writes_owed -= acks[index]; // (checked when each was delivered)
+            if (index < acks.size()) next.writes_owed -= acks[index]; // checked at delivery
             if (w.tma_store_walk.has_value() && w.tma_store_walk->record == index) {
                 if (w.tma_store_walk->write) ++next.writes_owed;
                 if (w.tma_store_walk->walked) next.walked = true;
@@ -710,9 +645,8 @@ void Machine::drive_tma_store_records(const Wires& w) {
     }
 }
 
-// The TMA's event register: emptied by the RMW engine's claim, filled by the
-// TMA's presentation (never both in one cycle: the TMA presents only into an
-// empty register).
+// The TMA's event register: emptied by the read-modify-write engine's claim, filled by the
+// TMA's presentation. Never both in one cycle: the TMA presents only into an empty register.
 void Machine::drive_tma_event(const Wires& w) {
     if (!w.shmem.tma_event_claimed && !w.tma.present_event.has_value()) return;
     auto next = w.shmem.tma_event_claimed ? std::nullopt : tma_mbar_event_.cur();
@@ -723,15 +657,14 @@ void Machine::drive_tma_event(const Wires& w) {
     tma_mbar_event_.set_next(std::move(next), "drive_tma_event");
 }
 
-// The TMA command queue: step_tma's result, plus issue's new command.
+// The TMA command queue: step_tma's result, plus the command the operand read pushes.
 void Machine::drive_tma_queue(const Wires& w) {
     auto next = w.tma_next;
     if (w.tma_pushed.has_value()) {
         next.commands.take(*w.tma_pushed, config_.tma_queue_commands);
         tma_command_number_.set_next(w.tma_pushed->id + 1, "drive_tma_queue");
     }
-    // The hardware sizes (TmaQueue, machine.hpp): issue's admission and the
-    // credits keep them; exceeding one is a machine bug.
+    // Issue's admission and the credits keep these sizes. Exceeding one is a bug in the machine.
     if (next.commands.size() > config_.tma_queue_commands) {
         throw SimError("internal: the TMA queue holds more than tma.queue_commands commands");
     }
@@ -742,34 +675,29 @@ void Machine::drive_tma_queue(const Wires& w) {
     tma_.set_next(std::move(next), "drive_tma_queue");
 }
 
-// The placement tickets: the head leaves when its placement starts (port-B
-// write grants its first round); a ticket enters at the tail through the one
-// write port, from the ingress's completed sector or the walker's zero fill
-// (never both in a cycle: apply_tma_walker).
+// The placement tickets: the head leaves when its placement starts, a ticket enters at the
+// tail from the ingress's completed sector or the walker's zero fill (never both in a cycle:
+// apply_tma_walker).
 void Machine::drive_tma_returns(const Wires& w) {
     if (w.tma_return_taken) tma_returns_.pop(1, "drive_tma_returns");
     if (w.tma_returns_pushed.has_value()) tma_returns_.push(*w.tma_returns_pushed, "drive_tma_returns");
 }
 
-// The walker start pipeline: a start whose descriptor came back now enters
-// stage 0; the one in the last stage loaded the walker now (step_tma) and
-// leaves. Only the frontend command starts, so at most one stage is occupied
-// (checked).
+// The walker start pipeline: a start whose descriptor came back this cycle enters. Only the
+// front command starts, so at most one stage is occupied.
 void Machine::drive_tma_walker_start(const Wires& w) {
     if (!w.tma_walker_starting.has_value()) return;
     const auto& cur = tma_walker_start_pipe_.cur();
     if (cur.empty()) throw SimError("internal: a tma walker start with no start stages");
-    // (The start in the last stage leaves at this edge.)
+    // The start in the last stage leaves at this edge, so it is not counted.
     if (std::any_of(cur.begin(), cur.end() - 1, [](const auto& stage) { return stage.has_value(); })) {
         throw SimError("internal: two tma walker starts in the start pipeline");
     }
     tma_walker_start_pipe_.push(*w.tma_walker_starting, "drive_tma_walker_start");
 }
 
-// The URF's round counter moves to its next round (it empties after the
-// last) or takes issue's new instruction; the TMA operand read's sampled
-// pairs move one URF read stage on (the one in the last stage arrived now);
-// its holding register takes this cycle's arrival.
+// Three registers of the operand read: the URF's round counter (its next round, or issue's new
+// instruction), the sampled pairs in the URF's read stages, and the holding register.
 void Machine::drive_tma_operand_read(const Wires& w) {
     const auto& rounds = urf_read_rounds_.cur();
     std::optional<UrfReadRounds> next_rounds;

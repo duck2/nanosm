@@ -297,7 +297,7 @@ TEST(Tma, tma_store_entirely_out_of_range) {
                 "an out-of-range store (" + c.what + ") moved data");
         }
         require_eq(completion[1], completion[0] + 32, "the completion of an out-of-range store (" + c.what +
-            ") of 33 rows: 32 cycles after one of 1 row (one skip per row)");
+            ") of 33 rows (one skip per row after the store of 1 row)");
     }
 }
 
@@ -496,7 +496,7 @@ TEST(TmaSlow, tma_swizzle64_pieces_land_anywhere) {
         const auto halfword = [&](uint32_t address) { return element_at(whole, address - tile_address, 2); };
         // Stored row 0's logical bytes 0 and 16, at physical addresses written out by hand.
         require(halfword(0x4090) == value(0, 0) && halfword(0x4080) == (transposed ? value(0, 8) : value(8, 0)),
-            "stored row 0's logical bytes 0 and 16 are not at 0x4090 and 0x4080");
+            "stored row 0's logical bytes 0 and 16 are not where the rule puts them");
         for (uint32_t y = 0; y < 64; ++y) {
             for (uint32_t x = 0; x < 64; ++x) {
                 const uint32_t position = transposed ? y : x;
@@ -631,10 +631,10 @@ TEST(TmaSlow, swizzle64_mma_reads_a_tma_tile) {
     const auto& summary = machine.trace().summary();
     require(summary.mma_commands == 24 && summary.mma_a_block_reads == 8 * 16 + 2 * 8 * 8 &&
             summary.mma_shmem_rounds == 8 * 272 + 2 * 8 * 136,
-        "128-byte rows did not keep one bank round per B block and per A block: " +
+        "the operands' row spacing did not keep one bank round per B block and per A block: " +
             std::to_string(summary.mma_shmem_rounds) + " rounds");
     require(summary.tma_port_requests == 512 && summary.tma_port_rounds == 512,
-        "the TMA did not place one sector per port-A round");
+        "the TMA did not place one sector per port-B round");
 }
 
 // A dense tile of 1-byte elements, loaded and stored: runs of a whole sector and crooked ones,
@@ -658,7 +658,7 @@ TEST(Tma, tma_byte_tile_longest_run) {
         require(summary.tma_port_requests == 12 && summary.tma_sector_bytes == 384 &&
                 summary.tma_port_rounds > summary.tma_port_requests && summary.tma_port_rounds <= 2 * summary.tma_port_requests,
             "byte tile load: " + std::to_string(summary.tma_port_requests) + " placements of " +
-                std::to_string(summary.tma_port_rounds) + " rounds (expected 12 sectors, at most two rounds each)");
+                std::to_string(summary.tma_port_rounds) + " rounds (expected one placement per sector, some of a second round)");
     }
     {
         auto machine = tma_machine(descriptor, true, tile_address, {5, 1}, tile_address + length * rows, 800,
@@ -674,7 +674,7 @@ TEST(Tma, tma_byte_tile_longest_run) {
             const uint8_t expected = tile ? value(length * (row - 1) + column - 5) : 0x5a;
             require(machine->gmem()[address] == expected, "byte tile store: gmem byte " + std::to_string(address));
         }
-        require_eq(machine->trace().summary().tma_sector_bytes, 384, "byte tile store: sector bytes (12 sectors)");
+        require_eq(machine->trace().summary().tma_sector_bytes, 384, "byte tile store: sector bytes");
     }
 }
 
@@ -739,17 +739,17 @@ TEST(TmaSlow, tma_store_sector_registers) {
             }
         }
     }
-    require(l == 4 && canonical.lsu_pluck_words_per_cycle == 2, "the named cases are derived for D = Lb = 2, pluck 2");
+    require(l == 4 && canonical.lsu_pluck_words_per_cycle == 2, "the named cases are derived for another read return or pluck width");
     {
         const auto returns = tma_store_returns(fast_bus_profile(2), 16).first;
         for (std::size_t k = 1; k < returns.size(); ++k) {
-            require(returns[k] - returns[k - 1] == 8, "N=1 pluck 2: one register does not turn over every L + d = 8 cycles");
+            require(returns[k] - returns[k - 1] == 8, "N=1 pluck 2: one register does not turn over every L + d cycles");
         }
         auto two = fast_bus_profile(2);
         two.tma_store_sector_registers = 2;
         const auto pair = tma_store_returns(two, 16).first;
         for (std::size_t k = 3; k < pair.size(); ++k) {
-            require(pair[k] - pair[k - 1] == 4, "N=2 pluck 2: not egress-bound (one sector every d = 4 cycles)");
+            require(pair[k] - pair[k - 1] == 4, "N=2 pluck 2: not egress-bound (one sector every d cycles)");
         }
     }
     for (const uint32_t pluck : {1u, 2u, 8u}) {
@@ -978,7 +978,7 @@ TEST(TmaSlow, tma_store_wait_then_ldg_behind_a_full_egress) {
                 std::to_string(i) + " read " + std::to_string(with_fence[i]));
         }
     }
-    require(stale_without_wait > 0, "no offset read the old bytes without wait: the case no longer tests anything");
+    require(stale_without_wait > 0, "no offset read the old bytes without wait: the case tests nothing");
 }
 
 // The same two warps, warp 0 keeping an ldg in flight across its tma.store, barrier and fence.
@@ -1011,7 +1011,7 @@ TEST(Tma, fence_g_after_a_tma_store_does_not_wait_for_a_load) {
         }
     }
     require(acknowledged_first > 0, "no offset had the store acknowledged before the kept load landed: "
-        "the case no longer tests anything");
+        "the case tests nothing");
 }
 
 // A store clipped to nothing makes no write and still lowers its depbar once: `wait` returns

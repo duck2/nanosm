@@ -218,7 +218,7 @@ TEST(Shmem, sts_bank_serves_lanes_in_order) {
             }
         }
     }
-    require_eq(shmem_request_rounds(*machine), std::vector<uint32_t>{1, 2}, "sts rounds (bank 0 holds two lanes)");
+    require_eq(shmem_request_rounds(*machine), std::vector<uint32_t>{1, 2}, "sts rounds (lanes 0 and 1 share bank 0)");
     require_lanes([&](uint32_t lane) { return machine->read_shmem_u32(addresses[lane]); },
         [](uint32_t lane) { return 1000 + 4 * lane; }, "sts: lane value");
     require_eq(written.at(0), written.at(64) + 1, "the write of lane 1's word (the cycle after lane 0's on bank 0)");
@@ -382,7 +382,7 @@ TEST(Shmem, divergence) {
         halt {pred=PT, stall=0, set=-, wait=sb0|sb1}
     )");
     machine->run();
-    require_eq(shmem_request_rounds(*machine), std::vector<uint32_t>{4, 4}, "rounds (four active lanes are four rounds)");
+    require_eq(shmem_request_rounds(*machine), std::vector<uint32_t>{4, 4}, "rounds (one for each active lane)");
     const auto active = [](uint32_t lane) { return lane >= 4 && lane < 8; };
     require_lanes(shmem_lanes(*machine, 0, 64), [&](uint32_t lane) { return active(lane) ? 0x55 : 0x100 + 16 * lane; },
         "sts lane");
@@ -466,7 +466,7 @@ TEST(Shmem, a_read_and_a_write_same_cycle) {
 // they are granted in afterwards, with the pointer at its start and with it past the read side.
 TEST(Shmem, round_robin_tma_reads_and_loads) {
     const auto& profile = canonical_profile();
-    require(read_return(profile) == 4, "the stalls are tuned for D = Lb = 2");
+    require(read_return(profile) == 4, "the stalls are tuned for the canonical depths");
     const auto run = [&](bool primed) {
         const std::string priming = primed ? "lds.uni r5, [ur1 + 8] {pred=PT, stall=0, set=sb3, wait=-}\n"
                                              "lds.uni r6, [ur1 + 12] {pred=PT, stall=0, set=sb4, wait=-}\n"
@@ -572,7 +572,7 @@ TEST(ShmemSlow, read_first_across_services) {
         const std::array<uint64_t, 4> sampled{step_start.at(0) + depth, step_start.at(0) + 1 + depth,
             step_start.at(128) + depth, step_start.at(128) + 1 + depth};
         require(stores.size() == 16 && stores[0].cycle == paused_until + 1,
-            what + ": the sts was not sixteen rounds granted from w + 1");
+            what + ": the sts was not a round per lane, granted from the cycle after the pause");
         float expected = 0.0f;
         for (uint32_t word = 0; word < 4; ++word) {
             const auto landed = stores[word].cycle + depth; // its bytes land at this cycle's edge
@@ -793,7 +793,7 @@ TEST(Shmem, rmw_read_behind_a_read_transaction) {
         expected.push_back({g + 16 + d + lb + c, "A-write", "rmw", 0});
         const auto grants = grants_of(*machine);
         require(grants == expected, what + "the RMW's read preempted the lds or waited too long:" + describe(grants));
-        require_eq(mbar_rmw_services(*machine).front().first, g + 2, what + "the RMW's start (g + 2)");
+        require_eq(mbar_rmw_services(*machine).front().first, g + 2, what + "the RMW's start (the cycle of the event)");
         require_lanes(*machine, 6, [](uint32_t lane) { return 0x100 + 16 * lane + 3; }, what + "lds data");
     }
 }
@@ -1148,7 +1148,7 @@ TEST(Shmem, live_mbar_opacity) {
     repurpose->run();
     const auto state = repurpose->read_mbar_state(4160);
     require(state.valid && state.expected == 1 && repurpose->read_shmem_u32(4168) == 9,
-        "an sts before the mbar.init was refused, or the init did not land after it");
+        "an sts before the mbar.init did not land, or the init did not land after it");
 }
 
 // ---- The two sides: queues, collect and serve stages ----
@@ -1208,7 +1208,7 @@ TEST(Shmem, sts_registers_in_one_bank) {
     const auto address = rf_events(*machine, "RF read", 3);
     const auto data = rf_events(*machine, "RF read", 6);
     require(std::count(address.begin(), address.end(), i + 2) == 1 && std::count(data.begin(), data.end(), i + 3) == 1,
-        "the collect stage did not read the address at i + 2 and the data at i + 3" + issue_log(*machine));
+        "the collect stage did not read the address and the data one after the other" + issue_log(*machine));
     const auto writes = grants_of(*machine, "A-write");
     require(writes.size() == 1 && writes[0].cycle == i + issue_to_shmem_grant(profile, true) + 1,
         "the store was not granted one cycle later than with two banks:" + describe(writes));
@@ -1437,7 +1437,7 @@ TEST(Shmem, predicate_sampled_at_issue_plus_one) {
     )");
     machine->run();
     require_eq(issued_at(*machine, 5 * 8).at(0), issued_at(*machine, 4 * 8).at(0) + 4,
-        "the masked sts's issue (four cycles after the setp)", issue_log(*machine));
+        "the masked sts's issue (the setp's stall count after the setp)", issue_log(*machine));
     // (the image's word w holds 0x100 + w)
     require_lanes(shmem_lanes(*machine, 256), [](uint32_t lane) { return lane % 2 == 1 ? 7u : 0x100 + 64 + lane; },
         "the sts under the setp's predicate");
@@ -1460,7 +1460,7 @@ TEST(Shmem, fence_with_a_queued_store) {
     )");
     machine->run();
     const auto stores = grant_cycles(*machine, "A-write", "simt");
-    require_eq(stores.size(), 17, "store rounds (sixteen and one)", ":" + describe(grants_of(*machine)));
+    require_eq(stores.size(), 17, "store rounds (X's and Y's)", ":" + describe(grants_of(*machine)));
     const auto gy = stores.back();
     const auto y = issued_at(*machine, 5 * 8).at(0);
     require(gy == stores.front() + 16 && gy > y + issue_to_shmem_grant(profile, true),

@@ -2,9 +2,9 @@
 
 *Written by models from the code, and checked against it by other models. The pages a person wrote are `README.md` and `design.md`.*
 
-Every size and delay is a number in the device profile, `profiles/nanosm-v0.json`. Each
-unit's source file in `src/machine/` opens with a comment that describes it; the list of
-files is at the top of `src/machine/machine.cpp`.
+Every size and delay is a number in the device profile, `profiles/nanosm-v0.json`. To learn
+a unit, find its source file in the list at the top of `src/machine/machine.cpp` and read
+`design.md`.
 
 ```
  instruction memory

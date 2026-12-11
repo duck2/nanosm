@@ -1,5 +1,5 @@
 // Branch resolution (bra, bra.uni, ssy, sync) and the divergence stack.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -8,28 +8,10 @@
 
 namespace nanosm {
 
-// The control instruction in the issue register (accepted last cycle)
-// resolves now (issue_to_branch_resolve),
-// from the warp's divergence registers' Q (its active mask, stack depth and
-// top copy) and the predicate file:
-//   - bra.uni: @PT taken, @!PT not; otherwise its predicate is read like an
-//     operand through the issue register, lane 0 (a declared-uniform operand;
-//     the sanitizer checks the other lanes, and the active mask -- bra.uni is
-//     a uniform operation in every form).
-//   - bra (plain): every active lane goes; taken.
-//   - bra with a predicate (the divergent branch): all its lanes are read;
-//     taken = active AND p, fall = active AND NOT p. No taken lane: not
-//     taken. No falling lane: taken, the mask unchanged. Both: (taken,
-//     target) is pushed and the warp falls through under fall.
-//   - ssy: (the active mask, its label) is pushed.
-//   - sync: the top entry is popped (from the top copy, no memory read now)
-//     and switched to, whoever pushed it: its mask becomes active and the
-//     warp goes to its pc. If that pc is the sync's pc + 8 (one compare),
-//     the words already fetched are the right ones: it continues like a
-//     not-taken branch; any other pc is a redirect like a taken one.
-// A push onto a full stack and a sync on an empty one are the machine's
-// PANICs. Taken: the one target adder, the instruction's pc + 8 + its
-// offset (an ssy's label too).
+// The control instruction in the issue register (accepted last cycle) resolves now, from the
+// warp's divergence registers' Q and the predicate file (what each one does: docs/isa.md,
+// "Control"). A sync pops from the registered top copy, with no memory read now. A push onto
+// a full stack and a sync on an empty one are the machine's PANICs.
 std::optional<Machine::BranchResolution> Machine::resolve_branch() const {
     const auto& branch = issue_branch_.cur();
     if (!branch.has_value()) return std::nullopt;
@@ -69,8 +51,8 @@ std::optional<Machine::BranchResolution> Machine::resolve_branch() const {
         if (state.depth == 0) throw_issue_panic(here, "sync with an empty divergence stack");
         resolution.pop = true;
         resolution.mask = state.top.mask;
-        // One address compare: an entry whose pc is the next instruction
-        // continues with the words already fetched; any other is a redirect.
+        // An entry whose pc is the next instruction goes on with the words already
+        // fetched. Any other pc is a redirect.
         if (state.top.pc != branch->pc + 8) {
             resolution.taken = true;
             resolution.target = state.top.pc;
@@ -115,8 +97,8 @@ std::optional<Machine::BranchResolution> Machine::resolve_branch() const {
     return resolution;
 }
 
-// A pop presented the new top's address last cycle (DivergenceRefill): the
-// entry is at the stack memory's read port output now.
+// A pop presented the new top's address last cycle (DivergenceRefill): the entry is at the
+// stack memory's read port output now.
 std::optional<std::pair<uint32_t, Machine::DivergenceEntry>> Machine::divergence_memory_output() {
     const auto& refill = divergence_refill_.cur();
     if (!refill.has_value()) return std::nullopt;
@@ -124,7 +106,7 @@ std::optional<std::pair<uint32_t, Machine::DivergenceEntry>> Machine::divergence
     return std::make_pair(refill->warp, divergence_stack_.read(0, row, "divergence stack: a pop's refill", 0)[0]);
 }
 
-// A push at the resolve cycle: its entry goes through the write port and
+// A push at the resolve cycle: its entry goes through the stack memory's write port and
 // lands at the clock edge.
 void Machine::land_divergence_push(const Wires& w) {
     if (!w.branch.has_value() || !w.branch->push.has_value()) return;
@@ -142,14 +124,10 @@ void Machine::drive_issue_branch(const Wires& w) {
     issue_branch_.set_next(w.issue.branch, "drive_issue_branch");
 }
 
-// The warps' divergence registers, in one
-// calculation: the stack memory's output now lands in its warp's top copy (a
-// pop's refill); the control instruction resolving now pushes (the top copy
-// takes the entry the memory takes at this edge, the depth grows), pops (the
-// depth shrinks and, if an entry is left, its address is presented: the
-// memory's read in flight for the next cycle) and sets its warp's active
-// mask. A refill and a resolution never touch one warp in one cycle
-// (resolve_branch checks it).
+// The warps' divergence registers (active mask, depth, top copy) and the refill in flight.
+// A pop with an entry left presents that entry's address to the stack memory, and the warp's
+// top copy takes the entry next cycle. A refill and a resolution never touch one warp in one
+// cycle (resolve_branch checks it).
 void Machine::drive_divergence(const Wires& w) {
     const bool stack_effect =
         w.branch.has_value() && (w.branch->mask.has_value() || w.branch->push.has_value() || w.branch->pop);

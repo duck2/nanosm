@@ -30,7 +30,8 @@ std::vector<std::string> mma_shape_names(const std::vector<MmaShape>& shapes) {
     return names;
 }
 
-// What the fingerprint hashes.
+// The profile as JSON: what the fingerprint hashes, and the keys a profile may carry
+// (refuse_unknown_keys).
 json profile_json(const DeviceProfile& p) {
     return {
         {"name", p.name},
@@ -127,8 +128,8 @@ template<typename T>
 T field(const json& object, const char* name) {
     try {
         const auto& value = object.at(name);
-        // An integer field takes a non-negative integer that fits its type;
-        // anything else is refused by name (never narrowed silently).
+        // An integer field takes a non-negative integer that fits its type. Anything else is
+        // refused by name (never narrowed silently).
         if constexpr (std::is_integral_v<T>) {
             if (!unsigned_field<T>(value).has_value()) {
                 throw ProfileError(std::string("device profile field '") + name + "' must be an integer in 0.." +
@@ -141,8 +142,8 @@ T field(const json& object, const char* name) {
     }
 }
 
-// An integer field with a stated range: `value` must be an integer in
-// [low, high]; `section` and `name` say which field in the message.
+// An integer field with a stated range: `value` must be an integer in [low, high]. `section`
+// and `name` say which field in the message.
 uint32_t ranged_field(const json& value, const char* section, const char* name, uint32_t low, uint32_t high) {
     if (!value.is_number_unsigned() || value < low || value > high) {
         throw ProfileError(std::string("device profile: ") + section + " " + name + " must be an integer in " +
@@ -151,19 +152,14 @@ uint32_t ranged_field(const json& value, const char* section, const char* name, 
     return value.get<uint32_t>();
 }
 
-// The same for a field the profile may leave out: absent, `out` keeps its
-// canonical default.
+// The same for a field the profile may leave out: absent, `out` keeps the struct's default.
 void optional_field(
     const json& object, const char* section, const char* name, uint32_t low, uint32_t high, uint32_t& out) {
     if (object.contains(name)) out = ranged_field(object.at(name), section, name, low, high);
 }
 
-// Every key a profile carries must be one the parser reads. The document the
-// fingerprint hashes (profile_json) names each of them once, so a key outside
-// it is a misspelt field or a section nothing reads: refused by name, never
-// ignored. A section given as anything but an object (null, a number, an
-// array) is refused by name too; an optional section left out keeps its
-// defaults.
+// Refuses, by name, a key that profile_json does not name (a misspelt field, or a section
+// nothing reads) and a section that is not an object.
 void refuse_unknown_keys(const json& document) {
     if (!document.is_object()) return; // the fields' own errors say what is wrong
     const auto known = profile_json(DeviceProfile{});
@@ -190,28 +186,19 @@ void validate_device_profile(const DeviceProfile& p) {
     if (p.mma_layout != TileLayout::dense && p.mma_layout != TileLayout::swizzle64) {
         throw ProfileError("device profile: unsupported MMA layout");
     }
-    // The RF's own depths: nonzero register stages.
     if (p.rf_read_latency_cycles == 0 || p.rf_read_latency_cycles > 8 ||
         p.rf_write_depth_cycles == 0 || p.rf_write_depth_cycles > 8) {
         throw ProfileError("device profile: rf read_latency_cycles and write_depth_cycles must be in 1..8 "
             "register stages");
     }
-    // The longest fixed-latency dependency must fit the five-bit stall field:
-    // a consumer issued d cycles after its producer samples at d + 1 (the
-    // issue register), the producer's result is visible from 1 + Lr + E + Wd
-    // + 1 (src/timing.hpp), so d = Lr + E + Wd + 1.
+    // The stall count of the longest fixed-latency dependency: the distance from a producer's
+    // issue to its reader's (src/timing.hpp issue_to_visible, less the reader's own sample).
     const uint32_t longest_execution = std::max({p.timing.alu, p.timing.fadd, p.timing.sfu});
     if (p.rf_read_latency_cycles + longest_execution + p.rf_write_depth_cycles + 1 > encoding::stall_mask) {
         throw ProfileError("device profile: the longest fixed-latency dependency (RF depths and execution) "
             "must fit the five-bit stall field");
     }
-    // The uniform register file (src/timing.hpp). Its depths are nonzero register
-    // stages; a uniform operand must reach its unit no later than the vector
-    // operands read in the same round (an arithmetic instruction's are at its
-    // unit at issue + 1 + Lr); every
-    // writer presents at issue + L, so L covers the longest writer (r2ur
-    // through the vector RF, or the uniform ALU through the URF) and a
-    // dependent uniform reader, d = L + Wu cycles later, fits the stall field.
+    // The uniform register file (src/timing.hpp).
     if (p.urf_registers == 0 || p.urf_registers > 64) {
         throw ProfileError("device profile: urf registers must be in 1..64");
     }
@@ -240,8 +227,7 @@ void validate_device_profile(const DeviceProfile& p) {
     if (p.core_warps == 0 || p.core_warps > 64) {
         throw ProfileError("device profile: core warps must be in 1..64");
     }
-    // The architectural maxima (src/limits.hpp): the machine's state is built
-    // for at most these.
+    // The architectural maxima (src/limits.hpp): the machine's state is built for at most these.
     const auto within = [](const char* knob, uint64_t value, std::size_t limit) {
         if (value > limit) {
             throw ProfileError(std::string("device profile: ") + knob + " is " + std::to_string(value) +
@@ -277,7 +263,6 @@ void validate_device_profile(const DeviceProfile& p) {
         throw ProfileError("device profile: shmem read_queue_entries, write_queue_entries and writeback_entries "
             "must be at least 1");
     }
-    // Every latency is a nonzero number of register stages.
     if (p.shmem_port_a_depth == 0 || p.shmem_port_a_depth > 64 ||
         p.shmem_read_latency_cycles == 0 || p.shmem_read_latency_cycles > 64 ||
         p.shmem_rmw_compute_cycles == 0 || p.shmem_rmw_compute_cycles > 64) {
@@ -287,8 +272,6 @@ void validate_device_profile(const DeviceProfile& p) {
     if (p.tma_store_sector_registers == 0 || p.tma_store_sector_registers > 64) {
         throw ProfileError("device profile: tma store_sector_registers must be in 1..64");
     }
-    // The walker's start stages (0: none, the products in the descriptor's
-    // return cycle).
     if (p.tma_walker_start_cycles > 8) {
         throw ProfileError("device profile: tma walker_start_cycles must be in 0..8 register stages");
     }
@@ -317,12 +300,9 @@ void validate_device_profile(const DeviceProfile& p) {
         p.gmem_queue_sectors == 0) {
         throw ProfileError("device profile: zero, range or alignment constraint failed");
     }
-    // The three fixed RF write delays (issue -> the write port: issue_to_operands
-    // + the class's execution, src/timing.hpp) are equal or at least two cycles
-    // apart, never exactly one. Then a write-calendar booking made in cycle c is
-    // never the entry an instruction issued in cycle c + 1 looks at, so hardware
-    // may write the booking into the calendar a cycle late and keep one stored
-    // "my calendar entry is free" bit per warp.
+    // The three fixed RF write delays are equal or at least two cycles apart, never exactly
+    // one: a write-calendar booking is then never the entry an instruction issued in the next
+    // cycle looks at (docs/machine.md "Issue's loop").
     {
         struct WriteDelay {
             const char* unit;
@@ -363,14 +343,8 @@ void validate_device_profile(const DeviceProfile& p) {
         p.mma_result_latency_cycles == 0) {
         throw ProfileError("device profile: invalid MMA core, timing, or queue capacity");
     }
-    // The MMA shapes: m, n and k are powers of two and multiples of the
-    // core's m, n and k; a result has at least one row per lane and fits in
-    // tmem; and a shape whose k is more than the core's needs m and n large
-    // enough to hide the accumulator latency (below). Each listed shape takes
-    // one opcode pair of the mma.async block, in list order (src/isa.hpp
-    // mma_block_first), so the list's order is in the profile's fingerprint.
-    // A kernel naming a shape the list lacks is refused by qtxc, the
-    // assembler and kernel load (src/qtxc/checks.cpp check_instruction).
+    // The MMA shapes. Each takes one opcode pair of the mma.async block, in list order
+    // (src/isa.hpp mma_block_first), so the list's order is in the profile's fingerprint.
     if (p.mma_shapes.empty()) throw ProfileError("device profile: mma shapes must list at least one shape");
     if (p.mma_shapes.size() > mma_block_shapes) {
         throw ProfileError("device profile: mma shapes lists " + std::to_string(p.mma_shapes.size()) +
@@ -383,9 +357,6 @@ void validate_device_profile(const DeviceProfile& p) {
             p.mma_shapes.begin() + static_cast<std::ptrdiff_t>(i)) {
             throw ProfileError(name + " is listed twice");
         }
-        // Every dimension is a power of two ("K also needs to
-        // be a power of 2"; "m and n can get that rule too ... it needs to
-        // somehow line up with lanes and shmem width").
         for (const auto& [letter, size] :
              std::initializer_list<std::pair<char, uint32_t>>{{'m', shape.m}, {'n', shape.n}, {'k', shape.k}}) {
             if (!std::has_single_bit(size)) {
@@ -393,17 +364,13 @@ void validate_device_profile(const DeviceProfile& p) {
                     std::to_string(size) + ")");
             }
         }
-        // The walker covers m in core_m blocks, n in core_n blocks and k in
-        // core_k steps, each step one fused group of core_k products plus C.
+        // The walker covers m in core_m blocks, n in core_n blocks and k in core_k steps.
         if (shape.m % p.mma_core_m != 0 || shape.n % p.mma_core_n != 0 || shape.k % p.mma_core_k != 0) {
             throw ProfileError(name + ": m, n and k must be multiples of the core's " +
                 std::to_string(p.mma_core_m) + "x" + std::to_string(p.mma_core_n) + "x" +
                 std::to_string(p.mma_core_k));
         }
-        // The result: at least `lanes` rows (an acc.ld / acc.st beat moves one
-        // row per lane; kept from the declared accumulators of a5d0652, though
-        // a pointer could now read 16 rows across two results), and it fits
-        // in tmem.
+        // The result has at least `lanes` rows and fits in tmem.
         if (shape.m < p.lanes) {
             throw ProfileError(name + ": its accumulator has " + std::to_string(shape.m) +
                 " rows; acc.ld / acc.st move one row per lane, so an accumulator needs at least " +
@@ -414,19 +381,9 @@ void validate_device_profile(const DeviceProfile& p) {
             throw ProfileError(name + ": its accumulator (" + std::to_string(uint64_t{shape.m} * shape.n) +
                 " words) does not fit in tmem");
         }
-        // k > core_k: the command visits each accumulator block once per K
-        // block, mma_blocks_per_k steps apart. A step's operand rounds start at
-        // f and end at f + r - 1; it enters the core D + Lb later, its C is
-        // sampled tmem.port_depth (Dt) after entry, and its result lands
-        // result_latency (R) + Dt after entry (written at that cycle's edge;
-        // READ_FIRST). The walker starts a step only when no earlier step of
-        // the same block is still in the read pipeline or the core, i.e. from
-        // that landing cycle on. Steps of one command start back to back, one
-        // per operand round (at least one each), so the next visit starts at
-        // f + r + (blocks - 1) or later: no stall iff
-        //   blocks >= D + Lb + R + Dt   (mma_min_blocks_per_k).
-        // The bound holds for any layout; under swizzle64 each A reload takes
-        // one more round, which only adds slack.
+        // A shape with k > core_k visits each accumulator block once per K block,
+        // mma_blocks_per_k steps apart. That must not be sooner than the block's last result
+        // lands in tmem, or the command stalls on its own accumulator.
         if (shape.k > p.mma_core_k && mma_blocks_per_k(p, shape) < mma_min_blocks_per_k(p)) {
             throw ProfileError(name + ": k " + std::to_string(shape.k) + " is more than the core's " +
                 std::to_string(p.mma_core_k) + ", so each accumulator block is revisited every " +
@@ -435,50 +392,28 @@ void validate_device_profile(const DeviceProfile& p) {
                 " (shmem port_a_depth + read_latency_cycles + mma result_latency_cycles + tmem port_depth)");
         }
     }
-    // tmem's own depths: nonzero register stages.
     if (p.tmem_port_depth == 0 || p.tmem_port_depth > 64 ||
         p.tmem_read_latency_cycles == 0 || p.tmem_read_latency_cycles > 64) {
         throw ProfileError("device profile: tmem port_depth and read_latency_cycles must be in 1..64 "
             "register stages");
     }
-    // A step's C is read from tmem as the step enters the core and is at
-    // tmem's output tmem port_depth + read_latency_cycles (W) after entry; it
-    // is added in the core's last stage, so the MMA core's black box (latency
-    // mma result_latency_cycles, src/machine/tensor_core.cpp) must leave at
-    // least one clock edge after C: the latency is more than W.
+    // A step's accumulator words are read from tmem as the step enters the core. The MMA core's
+    // black box (src/machine/tensor_core.cpp) needs at least one clock edge after they arrive.
     if (const uint32_t c_read = p.tmem_port_depth + p.tmem_read_latency_cycles;
         p.mma_result_latency_cycles <= c_read) {
         throw ProfileError("device profile: mma result_latency_cycles " + std::to_string(p.mma_result_latency_cycles) +
             " must be more than the accumulator read, tmem port_depth + read_latency_cycles = " +
             std::to_string(c_read) + ": at least " + std::to_string(c_read + 1));
     }
-    // The swizzle64 layout puts four neighbouring rows' same 16-byte piece in
-    // four different slots of 16 banks, which serves a core block of 4 rows
-    // by 8 or 4 fp16 of k: a 4x4x4 or a 4x4x8 core (4x4x8).
-    // It depends on the row only (any four neighbouring rows, wherever the
-    // tile sits), so any m and n in whole core blocks read one bank round per
-    // block (src/layout.hpp; src/machine/tensor_core.cpp mma_a_address). On a 4x4x4 core a
-    // step that reloads A reads half-pieces of A and B together; whether they
-    // share a round depends on the two tiles' row numbers mod 16
-    //.
+    // swizzle64 is laid out for a core block of 4 rows by 4 or 8 fp16 of k (src/layout.hpp).
     if (p.mma_layout == TileLayout::swizzle64 && (p.mma_core_m != 4 || p.mma_core_n != 4 ||
                              (p.mma_core_k != 4 && p.mma_core_k != 8))) {
         throw ProfileError("device profile: swizzle64 MMA layout needs a 4x4x4 or 4x4x8 core");
     }
-    // tmem gives each of its 16 fine banks one word per port per cycle, and a
-    // word's fine bank is 4 x (row % 4) + (column % 4 XOR band % 4), its band
-    // being row / 4 (src/layout.hpp: the region's words per row do not enter).
-    // So 16 consecutive rows of one column are 16 fine banks and a 17th
-    // repeats one; in one row 4 consecutive columns are 4 banks and a 5th
-    // repeats one; and two rows four apart (the next band) put a pair of
-    // neighbouring columns on the same two banks. Each port serves:
-    //   - an acc.ld / acc.st beat: one column of `lanes` consecutive rows, so
-    //     lanes <= tmem fine_banks;
-    //   - a matmul step's C read and result write: core_m consecutive rows by
-    //     core_n consecutive columns, so core_n <= 4, and core_m <= 4 unless
-    //     core_n is 1 (then core_m <= 16).
-    // Any pointer, aligned or not, keeps to these. A geometry outside them
-    // would need a beat or a block in more than one cycle; refused instead.
+    // tmem gives each fine bank one word per port per cycle (the word's bank: src/layout.hpp).
+    // An acc.ld / acc.st beat (one column of `lanes` consecutive rows) and a matmul step's
+    // block (core_m consecutive rows by core_n consecutive columns) must each fall on distinct
+    // fine banks, wherever the pointer is.
     if (p.lanes > p.tmem_fine_banks) {
         throw ProfileError("device profile: lanes " + std::to_string(p.lanes) + " is more than tmem fine_banks (" +
             std::to_string(p.tmem_fine_banks) + "): an acc.ld / acc.st beat moves one row per lane in one cycle, "
@@ -493,9 +428,9 @@ void validate_device_profile(const DeviceProfile& p) {
     if (p.tma_sector_credits >= p.gmem_queue_sectors) {
         throw ProfileError("device profile: tma sector credits must be smaller than gmem queue");
     }
-    // LSU. A lane-wide register (lanes x 4 B) must be whole sectors, a sector
-    // whole words, and a bus beat whole words, so every plucked word has one
-    // lane and never straddles a beat.
+    // The load / store unit. A lane-wide register (lanes x 4 bytes) must be whole sectors, a
+    // sector whole words and a bus beat whole words, so every plucked word has one lane and
+    // never straddles a beat.
     if (p.gmem_sector_bytes > 64 || (p.lanes * 4) % p.gmem_sector_bytes != 0 ||
         p.gmem_bus_bytes_per_dram_tick % 4 != 0 || p.lanes > 64) {
         throw ProfileError(
@@ -521,9 +456,8 @@ void validate_device_profile(const DeviceProfile& p) {
             "device profile: lsu store_group_lanes x 8 words must hold a scalar store's lanes "
             "(the store buffer takes a stg's data from its command slot's read)");
     }
-    // Two ordered read streams exist: the TMA's and the load / store unit's
-    // (every load returns in request order, for the one load buffer). The
-    // field says so; no other value describes this machine.
+    // Two ordered read streams exist: the TMA's and the load / store unit's (every load returns
+    // in request order, for the one load buffer). No other value describes this machine.
     if (p.lsu_read_streams != 2) {
         throw ProfileError(
             "device profile: lsu read_streams must be 2 (stream 0 the TMA's reads, stream 1 the load / "
@@ -557,11 +491,9 @@ DeviceProfile parse_device_profile(std::string_view source) {
     p.rf_rows_per_bank = field<uint32_t>(rf, "rows_per_bank");
     p.rf_read_ports_per_bank = field<uint32_t>(rf, "read_ports_per_bank");
     p.rf_write_ports_per_bank = field<uint32_t>(rf, "write_ports_per_bank");
-    // Optional (absent: the canonical 2).
     optional_field(rf, "rf", "read_latency_cycles", 1, 8, p.rf_read_latency_cycles);
     optional_field(rf, "rf", "write_depth_cycles", 1, 8, p.rf_write_depth_cycles);
-    // The uniform register file: an optional section, each field optional
-    // (absent: the canonical values); present: an integer in [low, high].
+    // The uniform register file: an optional section.
     if (document.contains("urf")) {
         const auto& urf = document.at("urf");
         optional_field(urf, "urf", "registers", 1, 64, p.urf_registers);
@@ -573,8 +505,6 @@ DeviceProfile parse_device_profile(std::string_view source) {
     const auto& shmem = document.at("shmem");
     p.shmem_bytes = field<uint32_t>(shmem, "bytes");
     p.shmem_banks = field<uint32_t>(shmem, "banks");
-    // Optional (absent: the struct's canonical default); present: an integer
-    // in [low, high]. A 0 is rejected here and again by validation.
     optional_field(shmem, "shmem", "read_queue_entries", 1, 16, p.shmem_read_queue_entries);
     optional_field(shmem, "shmem", "write_queue_entries", 1, 16, p.shmem_write_queue_entries);
     optional_field(shmem, "shmem", "writeback_entries", 1, 1024, p.shmem_writeback_entries);
@@ -585,7 +515,6 @@ DeviceProfile parse_device_profile(std::string_view source) {
     p.tmem_fine_banks = field<uint32_t>(tmem, "fine_banks");
     p.tmem_words_per_fine_bank = field<uint32_t>(tmem, "words_per_fine_bank");
     p.tmem_max_vector_width = field<uint32_t>(tmem, "max_vector_width");
-    // Optional (absent: the canonical 2).
     optional_field(tmem, "tmem", "port_depth", 1, 64, p.tmem_port_depth);
     optional_field(tmem, "tmem", "read_latency_cycles", 1, 64, p.tmem_read_latency_cycles);
     const auto& mma = document.at("mma");
@@ -617,18 +546,16 @@ DeviceProfile parse_device_profile(std::string_view source) {
     const auto& tma = document.at("tma");
     p.tma_queue_commands = field<uint32_t>(tma, "queue_commands");
     p.tma_sector_credits = field<uint32_t>(tma, "sector_credits");
-    optional_field(tma, "tma", "store_sector_registers", 1, 64, p.tma_store_sector_registers); // absent: 1
-    optional_field(tma, "tma", "walker_start_cycles", 0, 8, p.tma_walker_start_cycles);        // absent: 2
+    optional_field(tma, "tma", "store_sector_registers", 1, 64, p.tma_store_sector_registers);
+    optional_field(tma, "tma", "walker_start_cycles", 0, 8, p.tma_walker_start_cycles);
     const auto& core = document.at("core");
     p.core_clock_hz = field<uint64_t>(core, "clock_hz");
     p.timing.alu = field<uint8_t>(core, "alu_latency_cycles");
     p.timing.fadd = field<uint8_t>(core, "fadd_latency_cycles");
-    // Optional (absent: the canonical 16 warps, 2 packets); present: an integer
-    // in [low, high].
     optional_field(core, "core", "warps", 1, 64, p.core_warps);
     optional_field(core, "core", "instruction_buffer_packets", 1, 16, p.core_instruction_buffer_packets);
-    optional_field(core, "core", "divergence_stack_entries", 0, 64, p.core_divergence_stack_entries); // absent: 8
-    optional_field(core, "core", "launch_flags", 1, 6, p.core_launch_flags); // absent: 4
+    optional_field(core, "core", "divergence_stack_entries", 0, 64, p.core_divergence_stack_entries);
+    optional_field(core, "core", "launch_flags", 1, 6, p.core_launch_flags);
     const auto& sfu = document.at("sfu");
     p.sfu_lanes = ranged_field(sfu.at("lanes"), "sfu", "lanes", 1, p.lanes);
     p.sfu_latency_cycles = ranged_field(sfu.at("latency_cycles"), "sfu", "latency_cycles", 1, 24);
@@ -645,7 +572,6 @@ DeviceProfile parse_device_profile(std::string_view source) {
     if (!document.contains("lsu")) throw ProfileError("device profile: missing 'lsu' section");
     const auto& lsu = document.at("lsu");
     p.lsu_active_commands = field<uint32_t>(lsu, "active_commands");
-    // Optional (absent: the canonical 4); present: an integer in [1, 16].
     optional_field(lsu, "lsu", "queue_entries", 1, 16, p.lsu_queue_entries);
     p.lsu_load_group_lanes = field<uint32_t>(lsu, "load_group_lanes");
     p.lsu_store_group_lanes = field<uint32_t>(lsu, "store_group_lanes");
@@ -698,10 +624,8 @@ uint32_t mma_min_blocks_per_k(const DeviceProfile& profile) {
 
 std::vector<std::string> device_profile_warnings(const DeviceProfile& profile) {
     std::vector<std::string> warnings;
-    // A swizzle64 operand row is read in 16-byte pieces of 8 fp16, so a shape
-    // whose k is not a multiple of 8 reads only part of its last piece in each
-    // row ("it should warn you if there is a partially
-    // occupied storage block"). The row spacing still counts whole pieces.
+    // A swizzle64 operand row is read in 16-byte pieces of 8 fp16, so a shape whose k is not a
+    // multiple of 8 reads only part of its last piece in each row.
     if (profile.mma_layout == TileLayout::swizzle64) {
         for (const auto& shape : profile.mma_shapes) {
             const uint32_t used = shape.k % 8;
@@ -717,8 +641,7 @@ std::vector<std::string> device_profile_warnings(const DeviceProfile& profile) {
 }
 
 void report_profile_warnings(const DeviceProfile& profile) {
-    // Once per distinct warning per process: tests and tools load profiles
-    // many times.
+    // Once per distinct warning per process: tests and tools load profiles many times.
     static std::mutex mutex;
     static std::set<std::string> reported;
     for (const auto& warning : device_profile_warnings(profile)) {

@@ -1,17 +1,15 @@
 #pragma once
 
-// Architectural maxima: the largest value a profile may give the knobs that
-// size a piece of state. A register's payload has a fixed size (a field whose
-// length depends on the profile is declared at its maximum here, with a
-// count: src/machine/fixed.hpp), so these are the bounds the machine is built
-// for. A profile past one is refused when it is loaded, naming the knob
-// (check_architectural_limits, src/profile.cpp).
+// Architectural maxima: the largest value a profile may give the knobs that size a piece of
+// state. A register's payload has a fixed size, so a field whose length depends on the profile
+// is declared at its maximum, with a count (src/machine/fixed.hpp). A profile past one is
+// refused, naming the knob (validate_device_profile, src/profile.cpp).
 
 #include <cstddef>
 
 namespace nanosm::limits {
 
-inline constexpr std::size_t lanes = 64;                      // core "lanes": a lane mask is 64 bits
+inline constexpr std::size_t lanes = 64;                      // "lanes": a lane mask is 64 bits
 inline constexpr std::size_t warps = 64;                      // core "warps"
 inline constexpr std::size_t rf_banks = 16;                   // rf "banks"
 inline constexpr std::size_t shmem_banks = 64;                // shmem "banks"

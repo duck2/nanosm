@@ -11,20 +11,10 @@
 
 namespace nanosm {
 
-// The TMA, a first version: two FlashAttention kernels (kernels/fa,
-// kernels/fa32) are built on it; it is open to change. A model or a person
-// reading it who sees a design flaw should say so.
-//
-// A descriptor defines one memory movement of a tensor: what the tensor is
-// (base, element size, four dimensions and their strides), how big a tile is
-// and how the tile is laid out in shared memory. It is written once, in
-// shared memory, and never touched while the kernel runs. The instruction
-// says which tile (its coordinates), where it lands (the buffer) and who to
-// tell (the barrier):
-//     tma.load.Nd   [urS], [DESC, urC], [urM]
-//     tma.store.Nd  [DESC, urC], [urS], [urM]
-// so one descriptor serves both directions, every stage buffer and every
-// tile of its tensor.
+// A TMA descriptor says what a tensor is (base, element size, four dimensions and their
+// strides), how big a tile is and how the tile lies in shared memory. It is tma_descriptor_bytes
+// of shared memory and serves both directions and every tile of its tensor: the instruction
+// names the tile (its coordinates), the buffer and the barrier.
 inline constexpr std::size_t tma_descriptor_bytes = 64;
 inline constexpr uint32_t tma_max_coordinates = 4;
 
@@ -34,37 +24,17 @@ enum class TmaDirection : uint8_t {
     store = 1,
 };
 
-// A tile is two-dimensional: `tile_rows` runs of `tile_length` elements along
-// dimension 0 (the contiguous one); the rows step along `row_dimension`
-// (1..3). The instruction's coordinates c0..c3 place it: element x of row y is
-// at
+// A tile is `tile_rows` runs of `tile_length` elements along dimension 0, the contiguous one.
+// The rows step along `row_dimension`. With the instruction's coordinates c0..c3, element x of
+// row y is at global byte address
 //     base + (c0 + x + c1 s1 + c2 s2 + c3 s3 + y s_row) x element_bytes
-// (s_row the row dimension's stride). The coordinates of the other two
-// dimensions only choose which batch / head the tile is cut from. An element
-// whose coordinate in any dimension is outside the tensor is zero-filled on
-// a load and skipped on a store.
-//
-// In shared memory the tile is laid out in the descriptor's layout
-// (src/layout.hpp), the same names and rules as the profile's mma.layout. The
-// descriptor says nothing about who reads the tile: a kernel that feeds the
-// tensor core picks the profile's layout, any other kernel whatever layout
-// it wants.
-//   dense                row after row: tile row y is stored row y.
-//   swizzle64            the tile's rows are the stored rows, whole and
-//                        packed: tile row y at buffer + y x (tile length x
-//                        element bytes), shuffled inside its 64-byte lines
-//                        by its address (src/layout.hpp), so a tile of a
-//                        few rows landed inside a taller one is exactly
-//                        those rows of it.
-//   swizzle64 transposed the tile's positions along dimension 0 are the
-//                        stored rows (tile_length of them) and the tile's row
-//                        index runs along the stored row (tile_rows x element
-//                        bytes each).
-// (dense transposed is refused.)
+// where s_row is the row dimension's stride. Only `base` is in bytes: dimensions, strides,
+// coordinates and tile sizes count elements. In shared memory the tile lies in `layout`
+// (tma_tile_address below).
 struct TmaDescriptor {
     uint64_t base = 0;            // global byte address of element (0, 0, 0, 0)
     uint8_t element_bytes = 4;    // 1, 2 or 4 (8 and 16 are reserved)
-    std::array<uint32_t, 4> dimensions{1, 1, 1, 1}; // d0..d3 in elements; an unused one is 1
+    std::array<uint32_t, 4> dimensions{1, 1, 1, 1}; // d0..d3 in elements, an unused one is 1
     std::array<uint32_t, 3> strides{0, 0, 0};       // s1..s3: elements from one index of dimension 1..3 to the next
     uint16_t tile_length = 1;     // elements along dimension 0
     uint16_t tile_rows = 1;
@@ -73,17 +43,9 @@ struct TmaDescriptor {
     bool transposed = false;      // swizzle64 only: dimension 0 positions become the stored rows
 };
 
-// The 64-byte encoding, little-endian. Bytes 44..63 are reserved and must
-// be zero.
-//     0       element bytes (1, 2, 4; 8 and 16 reserved)
-//     1       row dimension (1..3)
-//     2       layout (0 dense, 1 swizzle64)
-//     3       transposed (0 no, 1 yes; 0 for a dense tile)
-//     4..5    tile length (elements)
-//     6..7    tile rows
-//     8..15   base (global byte address)
-//     16..31  dimensions d0..d3 (elements, 4 bytes each)
-//     32..43  strides s1..s3 (elements, 4 bytes each)
+// The 64-byte encoding, little-endian: each field's byte offset. The first four fields are one
+// byte each, the tile's length and rows two, the base eight, each dimension and stride four.
+// Bytes from used_end on are reserved and must be zero.
 namespace tma_encoding {
 
 inline constexpr std::size_t element_bytes = 0;
@@ -99,27 +61,14 @@ inline constexpr std::size_t used_end = 44;
 
 } // namespace tma_encoding
 
-// The two address operands' low bits are not wired: the buffer is 64-byte
-// aligned (a swizzle64 tile needs it; NVIDIA asks 128 of a tensor copy's
-// destination) and the barrier 8-byte aligned. The machine ignores the low
-// 6 and 3 bits; the sanitizer PANICs if they are not zero. A swizzle64
-// tile's buffer is also a multiple of its row spacing when that is above 64
-// (src/layout.hpp): the machine shuffles by address whatever the buffer, and
-// the sanitizer PANICs on a buffer that is not.
+// The alignment in bytes of an instruction's buffer and barrier addresses. Their low bits are
+// not wired: the machine ignores them and the sanitizer PANICs if they are not zero.
 inline constexpr uint32_t tma_buffer_alignment = 64;
 inline constexpr uint32_t tma_barrier_alignment = 8;
 
-// The descriptor's address is an instruction constant in 64-byte units (the
-// 14-bit immediate beside three register fields, src/isa.hpp): 1 MiB of
-// reach.
-
-// A swizzle64 tile's stored rows: how many, and how many elements each holds
-// -- the tile's rows and length, or (transposed) the other way round. The
-// stored row's bytes are the row spacing (src/layout.hpp), the spacing a
-// tensor-core instruction names to read the tile. Limits: 2- or 4-byte
-// elements; a stored row of a power of two bytes, 16 or more; any number of
-// rows, 1 included (the shuffle never moves a byte out of its row, and the
-// row number is the address's, so the tile may be any rows of a taller one).
+// A swizzle64 tile's stored rows: how many there are, and one row's bytes. They are the tile's
+// rows and length, or (transposed) the other way round. A stored row's bytes are the row
+// spacing a tensor-core instruction names to read the tile (src/layout.hpp).
 inline uint32_t tma_swizzle64_stored_rows(const TmaDescriptor& descriptor) {
     return descriptor.transposed ? descriptor.tile_length : descriptor.tile_rows;
 }
@@ -170,16 +119,10 @@ inline void validate_tma_descriptor(const TmaDescriptor& descriptor) {
     }
 }
 
-// Where element x of tile row y lands in (or comes from) shared memory for a
-// tile at `buffer`, in the descriptor's layout (src/layout.hpp: the functions
-// the tensor core reads its operands with). dense: stored row y, position x.
-// swizzle64: stored row y, position x; transposed: stored row x, position y;
-// shuffled by the unshuffled address's own row number, so the buffer takes
-// part. 64-bit: an address past 4 GiB is returned unshuffled for the
-// caller's bounds check. This is the definition; the machine reaches the
-// same addresses without multiplying: the walker steps an unshuffled row
-// address by adds, a run's elements are that plus a shift, and the shuffle
-// is applied per element (src/machine/machine.hpp TmaWalker, TmaRun).
+// The shared-memory byte address of element x of tile row y for a tile at `buffer`, in the
+// descriptor's layout: stored row y, position x, or (transposed) stored row x, position y,
+// then shuffled for swizzle64 (src/layout.hpp). An address past 4 GiB is returned unshuffled,
+// for the caller's bounds check. The machine reaches the same addresses by adds (TmaWalker).
 inline uint64_t tma_tile_address(const TmaDescriptor& descriptor, uint32_t buffer, uint32_t x, uint32_t y) {
     const uint64_t bytes = descriptor.element_bytes;
     if (descriptor.layout == TileLayout::dense) {
@@ -198,13 +141,8 @@ inline uint64_t tma_logical_bytes(const TmaDescriptor& descriptor) {
     return uint64_t{descriptor.tile_length} * descriptor.tile_rows * descriptor.element_bytes;
 }
 
-// The shmem byte span a command's tile occupies: [buffer, buffer + logical
-// bytes). A dense tile fills it row after row; a swizzle64 tile is its rows
-// packed, each shuffled inside its own bytes, so both cover exactly this
-// span. Load OOB elements are
-// zero-filled inside it; store OOB elements skip their (in-span) source
-// bytes. The machine's runtime "tile fits in shmem" check is the same
-// arithmetic.
+// The shared-memory byte span a command's tile occupies: [buffer, buffer + the tile's bytes),
+// whatever the layout (a swizzle64 row is shuffled inside its own bytes).
 inline std::pair<uint64_t, uint64_t> tma_shmem_span(const TmaDescriptor& descriptor, uint32_t buffer) {
     const auto bytes = tma_logical_bytes(descriptor);
     return {buffer, static_cast<uint64_t>(buffer) + bytes};

@@ -292,7 +292,7 @@ INIT:   umov %step, 1.5
 // keeps the old value of the lanes it skips, so nothing may take that register meanwhile.
 TEST(Registers, sharing) {
     const auto& profile = canonical_profile();
-    require(profile.urf_registers == 32, "this test counts on 32 uniform registers");
+    require(profile.urf_registers == 32, "this test counts on the canonical uniform register count");
     std::string source = "usread %w, WARP_ID\nusetp.eq.u32 p0, %w, 0\n@p0 bra.uni B\n";
     for (const std::string role : {"a", "b"}) {
         if (role == "b") source += "B:\n";
@@ -312,7 +312,7 @@ TEST(Registers, sharing) {
     for (int k = 0; k < 40; ++k) crowded += "umov %u" + std::to_string(k) + ", 1\n";
     crowded += "uadd %s, %u0, %u1\n";
     for (int k = 2; k < 40; ++k) crowded += "uadd %s, %s, %u" + std::to_string(k) + "\n";
-    qtx_refused(crowded + "halt\n", "no uniform register is left for %", "forty uniform values held at once");
+    qtx_refused(crowded + "halt\n", "no uniform register is left for %", "more uniform values held at once than the file has registers");
 
     // A small register file, so the temporaries below must share: %x's skipped lanes must survive.
     auto small = profile;
@@ -415,7 +415,7 @@ TEST(Registers, divergent_arm_temporaries) {
         halt
     )";
     const auto kernel = compile(source, small);
-    require(kernel.register_count <= 6, "the arm's temporaries did not fit six registers: " +
+    require(kernel.register_count <= 6, "the arm's temporaries did not fit the small register file: " +
         std::to_string(kernel.register_count));
     std::set<uint32_t> numbers;
     for (int k = 1; k <= temporaries; ++k) numbers.insert(number_of(kernel.register_names, "t" + std::to_string(k)));
@@ -488,7 +488,7 @@ TEST(Registers, predicate_names) {
             std::to_string(k) + " addi %x, %x, 1\n";
     }
     for (int k = 0; k < 8; ++k) crowded += "@%q" + std::to_string(k) + " addi %x, %x, 1\n";
-    qtx_refused(crowded + "halt\n", "no predicate is left for %q7", "eight predicate values held at once");
+    qtx_refused(crowded + "halt\n", "no predicate is left for %q7", "more predicate values held at once than there are predicates");
     const auto shared = nanosm::compile_qtx(in_turn + "halt\n", profile);
     for (int k = 0; k < 8; ++k) {
         require(number_of(shared.register_names, "q" + std::to_string(k)) < 7, "a predicate name without a predicate");
@@ -813,9 +813,9 @@ TEST(Registers, virtual_names_exceed_8bit_cap) {
     const uint32_t tri = 300u * 299u / 2u;
     require_lanes(machine, number_of(kernel.register_names, "sum"),
         [&](uint32_t lane) { return 300u * lane + tri + (lane == 0 ? 300u : 0u); },
-        "sum across 300 virtual vector and predicate names");
+        "sum across the virtual vector and predicate names");
     require_eq(machine.read_ureg(0, number_of(kernel.register_names, "usum")), tri,
-        "sum across 300 virtual uniform names");
+        "sum across the virtual uniform names");
 }
 
 // A label after the last halt stays at the end of the program when bank copies add instructions
@@ -834,7 +834,7 @@ TEST(Registers, trailing_label_after_copies) {
     }
     source += "halt\nEND:\n";
     const auto program = nanosm::compile_qtx(source, profile);
-    require(program.copies > 0, "expected bank-conflict copies for 9 pairwise-read registers");
+    require(program.copies > 0, "expected bank-conflict copies for the pairwise-read registers");
     const auto end_label = std::find_if(program.labels.begin(), program.labels.end(),
         [](const nanosm::AssemblyLabel& l) { return l.name == "END"; });
     require(end_label != program.labels.end(), "END label missing");

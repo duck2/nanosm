@@ -1,32 +1,10 @@
 #pragma once
 
-// A black box: a unit modelled opaquely, behind a wall.
-//
-// The machine's state is of two kinds. In the open: registers, groups,
-// pipelines and FIFOs (reg.hpp, regs.hpp, pipe.hpp, fifo.hpp), whose payloads
-// are plain data and whose every member has one writer a cycle. Behind a
-// wall: black boxes. A black box's inside is ordinary code with no rules --
-// it keeps what it likes in whatever C++ suits it (an arithmetic unit
-// computes a whole result at once and holds it; nothing here builds its
-// stages from gates) -- and its outside is a contract:
-//   inputs     taken from registers (their Q) in the cycle the black box
-//              takes them, each named with its bits and the register that
-//              holds it, which is in the open where it is;
-//   outputs    the black box's own registers, clocked with every other one:
-//              a value whose inputs were taken at t is in the output register
-//              at t + latency, latency >= 1, so nothing passes through a black
-//              box in one cycle;
-//   latency    fixed, from the profile's delays;
-//   interval   a new input at most every `interval` cycles;
-//   operations an arithmetic unit's: the instructions it executes (the
-//              opcodes src/isa.hpp's table gives that unit).
-// What it costs is not part of it. The state report prints every black box's
-// contract.
-// The memories (memory.hpp) are black boxes by the same contract --
-// registered ports, a declared read delay, a shape from the profile -- so they
-// are declared in the same list (memory_blackbox below, each memory's own
-// declaration beside it in machine.hpp), and the words in flight during a
-// read delay are the memory's business.
+// A black box: a unit modelled opaquely. Its inside is ordinary code with no rules. Its
+// outside is a contract (BlackBoxDeclaration): inputs taken from registers, outputs in the
+// black box's own registers a fixed `latency` cycles later (at least 1, so nothing passes
+// through in one cycle), a new input at most every `interval` cycles. The state report prints
+// every contract. The memories (memory.hpp) are declared as black boxes too (memory_blackbox).
 
 #include "machine/memory.hpp"
 #include "machine/reg.hpp"
@@ -67,13 +45,10 @@ struct BlackBoxDeclaration {
     std::string operations; // an arithmetic unit's, by name (none: not an arithmetic unit)
 };
 
-// A black box's output register, and what the inside has finished and not
-// yet output. The inside delivers a value with the cycle its inputs were
-// taken; the register takes it at the edge before taken + latency and holds
-// it for that one cycle (nothing delivered: empty). Inside: whatever else the
-// black box keeps (std::monostate: nothing); a black box that keeps anything
-// there is built with the question "is it idle?" about it, so that empty()
-// covers all its work.
+// A black box's output register, and what the inside has finished and not yet output. A value
+// delivered with the cycle its inputs were taken is in the register at taken + latency, for
+// that one cycle. `Inside` is whatever else the black box keeps: one that keeps anything is
+// built with an "is it idle?" question, so that empty() covers all its work.
 template <typename Out, typename Inside = std::monostate>
 class BlackBox final : public Clocked {
 public:
@@ -84,8 +59,8 @@ public:
         static_assert(FixedPayload<Out>, "a black box's output register holds a fixed bundle of bits (machine/state.hpp)");
     }
 
-    // Its contract, once, when the machine is built; with the inside's idle
-    // question when it keeps anything.
+    // Its contract, once, when the machine is built, with the inside's idle question when it
+    // keeps anything.
     void build(const BlackBoxDeclaration& declaration, InsideIdle inside_idle = nullptr) {
         if (built_) throw SimError("internal: black box '" + declaration.name + "' built twice");
         if (declaration.latency == 0 || declaration.interval == 0) {
@@ -103,10 +78,9 @@ public:
     }
     [[nodiscard]] uint32_t latency() const { return latency_; }
 
-    // The inside hands over a value whose inputs it took at cycle
-    // `taken_at`: it is in the output register at taken_at + latency. At most
-    // once per tick; inputs no closer than the interval. A refused value is
-    // not a write.
+    // The inside hands over a value whose inputs it took at cycle `taken_at`: it is in the
+    // output register at taken_at + latency. At most once per tick, inputs no closer than the
+    // interval. A refused value is not a write.
     void deliver(Out value, uint64_t taken_at, const char* tag) {
         if (!built_) throw SimError("internal: a value delivered to a black box not yet built ('" + name() + "')");
         const uint64_t at = taken_at + latency_;
@@ -123,8 +97,7 @@ public:
 
     // Q of the output register.
     [[nodiscard]] const std::optional<Out>& output() const { return q_; }
-    // Nothing inside -- delivered or kept -- and nothing at the output (the
-    // end of a run asks).
+    // Nothing inside, delivered or kept, and nothing at the output (Machine::done asks).
     [[nodiscard]] bool empty() const {
         return !q_.has_value() && in_flight_.empty() && (inside_idle_ == nullptr || inside_idle_(inside_));
     }
@@ -159,11 +132,8 @@ private:
     Inside inside_{};
 };
 
-// A memory as a black box: its read delay and its ports (its shape is the
-// memory's own, MemoryShape). What it
-// holds is its words (memory bits); a read's word in flight is in the
-// memory's own read registers (a block RAM's output register), not
-// flip-flops of the machine's.
+// A memory's contract as a black box: its read delay and its ports. A read's word in flight is
+// in the memory's own read registers, not in flip-flops of the machine's.
 template <typename T>
 BlackBoxDeclaration memory_blackbox(const Memory<T>& memory, std::string latency_from, std::string readers,
     std::string writers) {

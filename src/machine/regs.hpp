@@ -1,18 +1,9 @@
 #pragma once
 
-// A group of registers: N registers of one kind under one name (one per warp,
-// per bank, per slot), clocked with the others (reg.hpp).
-//
-// N comes from the profile and is fixed when the machine is built (build()).
-// Each member is a register of its own: readers see its Q for the whole tick,
-// set_next() supplies its D, and a member nobody writes holds. Different
-// members may be written by different logic in one tick -- each has its own
-// D input -- but one member takes at most one write per tick: that is one net
-// with one driver, and a second write of the same member is the sanitizer's
-// PANIC, as for Reg. With NANOSM_SANITIZER=0 the second write simply replaces
-// the first; correct code never writes twice.
-//
-// The group is listed in the state inventory as one thing of N members.
+// A group of registers: N registers of one kind under one name (one per warp, per bank, per
+// slot), clocked with the others (reg.hpp). N is fixed when the machine is built (build()).
+// Each member is a register of its own: different members may be written by different logic
+// in one tick, one member at most once (as for Reg).
 
 #include "machine/reg.hpp"
 
@@ -28,13 +19,12 @@ namespace nanosm {
 template <typename T>
 class Regs final : public Clocked {
 public:
-    // A member's Q as it is read: a reference to the value, or the value
-    // itself for a group of single bits (they are packed; a bit has no
-    // address to refer to).
+    // A member's Q as it is read: a reference to the value, or the value itself for a group of
+    // single bits (they are packed: a bit has no address to refer to).
     using Value = typename std::vector<T>::const_reference;
 
-    // One member, for code written against a single register:
-    // group[i].cur(), group[i].set_next(value, tag).
+    // One member, for code written against a single register: group[i].cur(),
+    // group[i].set_next(value, tag).
     class Member {
     public:
         Member(Regs& group, std::size_t index) : group_(group), index_(index) {}

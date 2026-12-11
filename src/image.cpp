@@ -118,8 +118,8 @@ std::vector<ImageSegment> load_segments(const json& value, const std::string& na
     return result;
 }
 
-// Optional: a launch that does not say takes the kernel's `.warps`
-// (bind_launch); 0 is that absence, never written.
+// Optional: a launch that does not say takes the kernel's `.warps` (bind_launch). 0 is that
+// absence and is never written.
 uint32_t load_active_warps(const json& document, const std::string& format) {
     if (!document.contains("active_warps")) return 0;
     const auto warps = unsigned_field<uint32_t>(document.at("active_warps"));
@@ -132,8 +132,8 @@ void emit_active_warps(json& document, uint32_t warps) {
     if (warps != 0) document["active_warps"] = warps;
 }
 
-// "args": {"NAME": value}: an unsigned integer, a number, or the hex text of
-// bytes (a descriptor). Emitted only when there are arguments.
+// "args": {"NAME": value}: an unsigned integer, a number, or the hex text of bytes (a
+// descriptor). Emitted only when there are arguments.
 void emit_args(json& document, const std::vector<LaunchArgument>& args) {
     if (args.empty()) return;
     auto object = json::object();
@@ -170,8 +170,8 @@ std::vector<LaunchArgument> load_args(const json& document) {
     return args;
 }
 
-// What the kernel declares beside its words (src/isa.hpp Kernel), in a saved
-// launch image; each key is written only when the kernel has it.
+// What the kernel declares beside its words (src/isa.hpp Kernel), in a saved launch image.
+// Each key is written only when the kernel has it.
 void emit_kernel_declarations(json& kernel_json, const Kernel& kernel) {
     if (kernel.warps != 0) kernel_json["warps"] = kernel.warps;
     if (!kernel.sections.empty()) {
@@ -266,8 +266,7 @@ void append_le(std::vector<uint8_t>& bytes, uint64_t value, unsigned count) {
     for (unsigned index = 0; index < count; ++index) bytes.push_back(static_cast<uint8_t>(value >> (8 * index)));
 }
 
-// The optional declared-mbar list (Launch::mbars): emitted only when there is
-// one, so launches without declared mbars keep their exact text.
+// The optional declared-mbar list (Launch::mbars): emitted only when there is one.
 void emit_mbars(json& document, const std::vector<uint32_t>& mbars) {
     if (!mbars.empty()) document["mbars"] = mbars;
 }
@@ -287,8 +286,8 @@ std::vector<uint32_t> load_mbars(const json& document) {
     return mbars;
 }
 
-// Where the host puts the launch block in global memory (Launch::
-// block_address); written only when the launch chose one.
+// Where the host puts the launch block in global memory (Launch::block_address): written only
+// when the launch chose one.
 void emit_block_address(json& document, const std::optional<uint64_t>& address) {
     if (address.has_value()) document["block_address"] = *address;
 }
@@ -337,8 +336,8 @@ Launch bind_launch(const Kernel& kernel, Launch launch, const DeviceProfile& pro
         return launch;
     }
 
-    // The launch block's bytes, section by section (check_kernel_image has
-    // settled that it fits and where each section sits).
+    // The launch block's bytes, section by section (check_kernel_image has settled that it fits
+    // and where each section sits).
     const auto block = *launch_block(kernel.sections, profile.shmem_bytes);
     std::vector<uint8_t> bytes(block.bytes, 0);
     std::vector<uint32_t> mbars;
@@ -370,8 +369,8 @@ Launch bind_launch(const Kernel& kernel, Launch launch, const DeviceProfile& pro
             switch (section.type) {
             case ParamType::ptr:
                 if (integer == nullptr) throw SimError(what + " must be an unsigned integer, a global byte address");
-                // The parameter is 8 bytes; ldg and stg take their whole address
-                // from one 32-bit register until they take a second one.
+                // The parameter is 8 bytes, but ldg and stg take their whole address from one
+                // 32-bit register.
                 if (*integer > 0xffffffffull) {
                     throw SimError(what + " = " + std::to_string(*integer) +
                         " does not fit 32 bits: ldg / stg take their address from one 32-bit register for now");
@@ -408,8 +407,8 @@ Launch bind_launch(const Kernel& kernel, Launch launch, const DeviceProfile& pro
     mbars.insert(mbars.end(), launch.mbars.begin(), launch.mbars.end());
     launch.mbars = std::move(mbars);
 
-    // A test's preload (Launch::test_shmem) is untimed; it may not stand in
-    // for the launch block, whose bytes arrive by the copy.
+    // A test's preload (Launch::test_shmem) is untimed. It may not stand in for the launch
+    // block, whose bytes arrive by the copy.
     for (const auto& segment : launch.test_shmem) {
         if (segment.address < uint64_t{block.start} + block.bytes &&
             block.start < segment.address + segment.bytes.size()) {
@@ -420,8 +419,8 @@ Launch bind_launch(const Kernel& kernel, Launch launch, const DeviceProfile& pro
         }
     }
 
-    // The host writes the block into global memory and says where in the
-    // launch record; the machine copies it from the first cycle on.
+    // The host writes the block into global memory and says where in the launch record. The
+    // machine copies it from the first cycle on.
     const uint64_t sector = profile.gmem_sector_bytes;
     if (profile.gmem_bytes < block.bytes) {
         throw SimError("the kernel's launch block (" + std::to_string(block.bytes) + " bytes) does not fit global memory");
@@ -482,8 +481,8 @@ std::string emit_kernel_info(const Kernel& kernel) {
     for (const auto& flag : kernel.flags) flags.push_back({{"bar", flag.bar}, {"bytes", flag.bytes}});
     auto symbols = json::object();
     for (const auto& [name, value] : kernel.symbols) symbols[name] = value;
-    // The kernel's own memory by name (.shmem / .tmem): where each object is
-    // and how large; element i of an array is at address + i x stride.
+    // The kernel's own memory by name (.shmem / .tmem): where each object is and how large.
+    // Element i of an array is at address + i x stride.
     auto objects = json::array();
     for (const auto& object : kernel.objects) {
         json item = {

@@ -419,7 +419,7 @@ TEST(Sanitizer, sanitizer_tmem_race_by_words) {
         umov ur12, 3072
         acc.ld.v8 r24, [ur12, 64]
         halt
-    )"), launch(), "acc.ld at row 48 of a 64-row view while an m32 matmul writes rows 32..63");
+    )"), launch(), "acc.ld through another pointer into rows an m32 matmul writes");
     require_mentions(message, {"accumulator transfer of tmem 3072 (64 words per row) rows [0, 16) cols [0, 8) "
         "races accepted MMA work: mma.async #1", "write-owner of tmem 2048 (64 words per row) rows [0, 32) cols [0, 64)",
         "wait on the mma.commit mbar phase first"}, "a transfer over a matmul's words through another pointer");
@@ -465,7 +465,7 @@ TEST(Sanitizer, sanitizer_row_spacing_shmem) {
         return mma_kernel({.b = 8192, .a_spacing = spacing, .mbar = 9224});
     };
     const auto message = panic_of(profile, compile(load + matmul(64)), launch(),
-        "a matmul reading a 128-byte-row TMA tile with rows 64 bytes apart");
+        "a matmul reading a TMA-loaded tile with another row spacing than the load's");
     require_mentions(message, {"row spacing mismatch: mma.async #1 A operand reads shmem byte 0",
         "with rows 64 bytes apart, but a TMA load into a swizzle64 tile wrote it with rows 128 bytes apart"},
         "shmem row spacing mismatch");
@@ -495,7 +495,7 @@ TEST(Sanitizer, sanitizer_row_spacing_tmem) {
     };
 #if NANOSM_SANITIZER
     const auto message = panic_of(profile, compile(program(32)), launch_warps(1),
-        "acc.ld with rows 32 words apart of what acc.st wrote with 64");
+        "acc.ld with another row length than the acc.st that wrote its words");
     require_mentions(message, {"row spacing mismatch: acc.ld reads tmem word",
         "with rows 32 words apart, but an acc.st wrote it with rows 64 words apart"}, "tmem row spacing mismatch");
 #endif

@@ -4,12 +4,9 @@
 
 namespace nanosm {
 
-// One mbar: two shmem words, read and written as one coherent 8-byte RMW.
-// tx_bytes is the SIGNED transaction count (as in PTX): expect_tx adds,
-// complete_tx subtracts, in either order, so a
-// complete_tx that runs ahead of its expect_tx leaves it negative. A phase
-// completes when the pending arrivals (remaining) AND tx_bytes are both zero.
-// Its range is +/-(2^20 - 1) (mbar_encoding::tx_limit); leaving it PANICs.
+// One mbar's state, as its 8 bytes in shared memory hold it. tx_bytes is signed: expect_tx adds
+// and complete_tx subtracts, in either order, so it may be negative. A phase completes when
+// `remaining` (the arrivals still to come) and tx_bytes are both zero.
 struct MbarState {
     bool phase = false;
     bool valid = false;
@@ -24,11 +21,12 @@ inline constexpr unsigned phase_shift = 0;
 inline constexpr unsigned valid_shift = 1;
 inline constexpr unsigned expected_shift = 2;
 inline constexpr unsigned remaining_shift = 17;
-inline constexpr unsigned tx_bytes_shift = 32;   // bits 32-63: tx_bytes, 32-bit two's complement
+inline constexpr unsigned tx_bytes_shift = 32;   // the high word: tx_bytes in two's complement
 inline constexpr uint64_t count_mask = 0x7fff;
 inline constexpr uint64_t tx_bytes_mask = 0xffffffff;
 inline constexpr uint16_t max_count = 0x7fff;
-inline constexpr int32_t tx_limit = (1 << 20) - 1; // PTX's tx-count range: -tx_limit..tx_limit
+// tx_bytes stays within -tx_limit..tx_limit, PTX's range. Leaving it is the machine's PANIC.
+inline constexpr int32_t tx_limit = (1 << 20) - 1;
 
 } // namespace mbar_encoding
 

@@ -1,8 +1,5 @@
-// The rules an instruction must pass whoever wrote it (src/qtxc/), in one
-// place: check_instruction, applied per source line by qtxc's scheduler and
-// the assembler and per pc at kernel load (check_kernel), and the other
-// kernel-load checks (validate_kernel, each word's opcode and reserved bits,
-// the uniform registers). It does not parse or schedule.
+// The rules an instruction must pass whoever wrote it: check_instruction (qtxc's scheduler and the
+// assembler, per source line) and the kernel-load checks (validate_kernel, check_kernel).
 
 #include "qtxc/internal.hpp"
 #include "timing.hpp"
@@ -15,8 +12,8 @@
 namespace nanosm {
 namespace qtxc_internal {
 
-// The one-round read rule (src/timing.hpp): distinct sources beyond a bank's read
-// ports make the instruction malformed. `where` is "line N" or "pc N".
+// Refuses an instruction whose distinct sources need more of a bank's read ports than it has
+// (src/timing.hpp rf_read_port_conflict). `where` is "line N" or "pc N".
 void check_rf_read_round(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (const auto conflict = rf_read_port_conflict(inst, profile, issue_sources(inst)); conflict.has_value()) {
         throw SimError(where + ": " + *conflict);
@@ -30,10 +27,8 @@ std::string cannot_be_masked(std::string_view name) {
 
 namespace {
 
-// An acc.ld / acc.st names the words per row of its region: a power of two,
-// 4 or more, and at most tmem's words (src/layout.hpp). A property of the
-// instruction, refused at assembly and at kernel load. Where its pointer
-// points is a runtime value: the machine's and the sanitizer's business.
+// An acc.ld / acc.st's words per row: a power of two, 4 or more (src/layout.hpp
+// valid_tmem_row_words), and at most tmem's words.
 void check_tmem_operand(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (inst.opcode != Opcode::acc_ld && inst.opcode != Opcode::acc_ld_v8 &&
         inst.opcode != Opcode::acc_st && inst.opcode != Opcode::acc_st_v8) {
@@ -47,9 +42,8 @@ void check_tmem_operand(const Instruction& inst, const DeviceProfile& profile, c
     }
 }
 
-// A write mask (@p / @!p) on an instruction that cannot be masked
-// (src/isa.hpp can_be_masked): only the per-lane instructions can; bra and
-// bra.uni have their own predicate.
+// Refuses a write mask (@p / @!p) on an instruction that cannot take one (src/isa.hpp
+// can_be_masked). bra and bra.uni pass: their predicate is the condition.
 void check_write_mask(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (!has_write_mask(inst) || inst.opcode == Opcode::bra || inst.opcode == Opcode::bra_uni ||
         can_be_masked(inst.opcode)) {
@@ -58,10 +52,8 @@ void check_write_mask(const Instruction& inst, const DeviceProfile& profile, con
     throw SimError(where + ": " + cannot_be_masked(opcode_name(inst.opcode, &profile.mma_shapes)));
 }
 
-// ldg.v8 / stg.v8 move one sector per lane, a lane's eight words: they need
-// a profile whose sectors are 32 bytes. A property of the instruction and
-// the profile, as an mma.async of an unlisted shape is. Scalar ldg / stg
-// work with any sector size.
+// ldg.v8 / stg.v8 move a lane's eight words as one sector, so they need a profile whose sectors
+// are 32 bytes. Scalar ldg / stg take any sector size.
 void check_v8_sector(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (inst.opcode != Opcode::ldg_v8 && inst.opcode != Opcode::stg_v8) return;
     if (profile.gmem_sector_bytes == 32) return;
@@ -70,13 +62,10 @@ void check_v8_sector(const Instruction& inst, const DeviceProfile& profile, cons
         std::to_string(profile.gmem_sector_bytes) + "-byte sectors (gmem.sector_bytes)");
 }
 
-// The depbar fields: on every form a set depbar that is a counter (sb0..sb5)
-// or none (7). The six vector memory forms' own fields (src/isa.hpp
-// has_read_depbar_field): an offset in the signed 19-bit immediate, and a
-// read depbar that is a counter or none, never the counter the set field
-// names. No other form has a read depbar.
+// The set depbar field of every form: a counter (sb0..sb5) or none (7). The six vector memory
+// forms' own fields (src/isa.hpp has_read_depbar_field): the offset fits its immediate, and the
+// read depbar is a counter or none and never the set field's counter.
 void check_depbar_and_offset_fields(const Instruction& inst, const std::string& where) {
-    // The set field, on every form: a counter (sb0..sb5) or none (7); 6 is neither.
     if (inst.control.set_depbar == 6) {
         throw SimError(where + ": " + opcode_name(inst.opcode) + ": set depbar field 6 names no counter");
     }
@@ -107,10 +96,7 @@ void check_divergence_stack(const Instruction& inst, const DeviceProfile& profil
     }
 }
 
-// An mma.async names a shape the profile lists: a property of the
-// instruction, so refused at assembly and at kernel load (both builds). Its
-// result is a tmem pointer whose rows are the shape's n words; where it
-// points is a runtime value. `where` is "line N" or "pc N".
+// An mma.async names a shape the profile lists, with row spacings the profile's layout takes.
 void check_mma_shape(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (!is_mma_async(inst.opcode)) return;
     const auto shape = mma_shape_of(profile, inst.opcode);
@@ -119,10 +105,8 @@ void check_mma_shape(const Instruction& inst, const DeviceProfile& profile, cons
         throw SimError(where + ": " + name + ": this device profile defines no mma shape for it (its list has " +
             std::to_string(profile.mma_shapes.size()) + " shapes)");
     }
-    // The row spacings (src/isa.hpp). swizzle64: a spacing of the layout (a
-    // power of two, 16 or more; the field reaches 1024) that holds the 16-byte
-    // pieces the shape reads in each row (k / 8, rounded up). The dense
-    // diagnostic layout is compact in the command's shape and takes none.
+    // The bytes the shape reads in a row: 16-byte pieces, k / 8 of them, rounded up. A swizzle64
+    // spacing holds at least that. The dense layout takes no spacing.
     const uint32_t row_bytes = (shape->k + 7) / 8 * 16;
     for (const bool a_operand : {true, false}) {
         const auto spacing = mma_row_spacing(inst, a_operand);
@@ -140,9 +124,8 @@ void check_mma_shape(const Instruction& inst, const DeviceProfile& profile, cons
     }
 }
 
-// An instruction this profile has no unit for: mbar.try_wait needs wait slots
-// (sync.mbar_wait_slots), a tma the TMA queue (tma.queue_commands). (A profile
-// always has an MMA queue: validate_device_profile refuses none.)
+// The refusal of an instruction this profile has no unit for: mbar.try_wait needs wait slots
+// (sync.mbar_wait_slots), a tma the TMA queue (tma.queue_commands).
 std::optional<std::string> unsupported_by_profile(const Instruction& inst, const DeviceProfile& profile) {
     if (is_mbar_try_wait(inst.opcode) && profile.mbar_wait_slots == 0) {
         return "mbar.try_wait is unsupported by this device profile";
@@ -166,15 +149,9 @@ void check_rules(const Instruction& inst, const DeviceProfile& profile, const st
 
 } // namespace
 
-// The rules every instruction must pass on this profile, whoever wrote it,
-// in this order: the profile has its unit (mbar.try_wait, tma); a write mask
-// only where it can be (check_write_mask); the set depbar field, a vector
-// memory form's offset and read depbar (check_depbar_and_offset_fields); the
-// divergence stack; the one-round RF read; an mma.async's shape and row
-// spacings; an acc.ld / acc.st's words per row; ldg.v8 / stg.v8's sectors;
-// and source-level immediate bounds for TMA descriptors and mbar operations.
-// qtxc's scheduler and the assembler apply it per source line (`where` is
-// "line N"); kernel load applies check_rules per pc (check_kernel).
+// Every rule an instruction must pass on this profile: that the profile has its unit, check_rules,
+// and the bounds of a TMA descriptor's address and the mbar immediates. Kernel load does not call
+// it: check_kernel applies check_rules per pc.
 void check_instruction(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (const auto refusal = unsupported_by_profile(inst, profile); refusal.has_value()) {
         throw SimError(where + ": " + *refusal);
@@ -200,9 +177,8 @@ void check_instruction(const Instruction& inst, const DeviceProfile& profile, co
 
 namespace {
 
-// A word whose opcode the instruction set does not have, or with a bit set
-// that its form does not define (src/isa.hpp reserved_bit): refused, naming
-// the pc and the opcode or the bit, before anything reads the word's fields.
+// Refuses a word whose opcode the instruction set does not have, or that sets a bit its form does
+// not define (src/isa.hpp reserved_bit). It runs before anything reads the word's fields.
 void check_words(const Kernel& kernel) {
     for (std::size_t index = 0; index < kernel.words.size(); ++index) {
         const auto word = kernel.words[index];

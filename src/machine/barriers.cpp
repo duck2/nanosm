@@ -1,6 +1,6 @@
-// Barriers (mbar): probes, the read-modify-write engine, atomics, and the try-wait slots.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
-// src/machine/machine.cpp.)
+// Barriers (mbar): probes, the read-modify-write (RMW) engine, the atomics and the try-wait
+// slots. Machine is one class (src/machine/machine.hpp). The list of its files is at the top of
+// src/machine/machine.cpp.
 
 #include "machine/machine.hpp"
 
@@ -11,44 +11,18 @@
 namespace nanosm {
 
 // ===========================================================================
-// The RMW engine: one operation at a time, each one
-// coherent 8-byte mbar RMW (both words in one read round, one write round)
-// or one uniform atomic (one 4-byte word, read and written
-// the same way). Its requester waits in a register (the write side's serve
-// stage, src/machine/shmem.cpp; the TMA's or the MMA's event register). One
-// RMW:
-//   s          START. A-write's alternation lets an RMW begin
-//              (select_a_write step 4) and the engine takes a requester
-//              (select_rmw_admission). The global store PAUSE -- the engine's
-//              operation register -- is set from s + 1: no new store
-//              transaction starts. A store transaction under way keeps its
-//              rounds.
-//   r >= s     READ, granted on A-read before any new requester, strictly
-//              after that store transaction's last round (r = s when no store
-//              and no A-read transaction is under way)
-//   r + D      the RAM sample
-//   r + D + Lb the words at the port output; the ALU computes the update (an
-//              atomic's old word also goes into the old-word register now)
-//   w = r + D + Lb + C
-//              WRITE (the final write) granted on A-write; the PAUSE ends at
-//              this cycle's edge
-//   w + 1      stores may start again: one granted now reaches the RAM at
-//              w + 1 + D, after the RMW's write (matched D, no drain)
-//   w + D      the write reaches the RAM; a phase flip wakes the waiters now
-// Reads are never paused: between r and w A-read serves loads, probes and
-// TMA reads, and a read of the mbar sampling at w + D sees the old word
-// (READ_FIRST). An atomic's old value waits in the old-word register for the
-// RF write decision, so rD may be written before w; the warp's next shmem
-// read still waits for w (its unserviced write), fence.sh for w + D.
-// (D, Lb and C are shared memory's depths: the top of src/machine/shmem.cpp.)
+// The RMW engine
 // ===========================================================================
 
-// A probe's words at the port output. test_wait writes its predicate now
-// (write-first (a)); its warp issues again now (b). try_wait completes its
-// wait slot (its warp's) or parks it. The probing warp was blocked while the
-// probe travelled, so if its slot is gone or completed now
-// (commit_shmem_writes ran first), a wake ended the wait first: the stale
-// probe does nothing.
+// One operation at a time: an mbar's 8 bytes or an atomic's 4-byte word, in one read round on
+// A-read and one write round on A-write. Its requester waits in a register: the write side's
+// serve stage (src/machine/shmem.cpp), or the TMA's or the tensor core's event register. From
+// its start to its write grant no new store starts (store_pause, src/machine/shmem.cpp).
+
+// A probe's words are at the port output. A test_wait writes its predicate. A try_wait
+// completes its warp's wait slot or parks in it. A try_wait whose slot is gone or completed is
+// stale and does nothing: a wake ended the wait while the probe travelled. commit_shmem_writes
+// runs before this, so a wake of this cycle is seen here.
 void Machine::deliver_probe(const ReadBeat& beat, Wires& w) {
     const auto& request = *beat.probe;
     auto& warp = warps_.at(request.warp);
@@ -63,8 +37,8 @@ void Machine::deliver_probe(const ReadBeat& beat, Wires& w) {
     }
     const bool complete = state.phase != (request.parity != 0);
     if (request.test) {
-        // The predicate file (flip-flops) takes it at this cycle's edge; the
-        // warp's probe bit clears at it too, so it issues from the next cycle.
+        // The predicate file takes it at this cycle's edge and the warp's probe bit clears
+        // then too: the warp issues from the next cycle.
         w.predicate_writes.push_back(
             PredicateWrite{warp.id, request.predicate_dst, complete ? full_mask() : 0, full_mask()});
         sanitizer_.record_pred_ready(warp.id, request.predicate_dst, cycle_ + 1);
@@ -86,26 +60,22 @@ void Machine::deliver_probe(const ReadBeat& beat, Wires& w) {
     trace_->mbar_sleep(cycle_, warp.id, request.byte_address, request.parity);
 }
 
-// An RMW waits to start: the write side's barrier change or atomic (an
-// atomic once the old-word register is free), or an engine's event register.
+// An RMW waits to start: the write side's barrier change or atomic (an atomic once the
+// old-word register is free), or an engine's event register.
 bool Machine::rmw_requester_held() const {
     return write_serve_rmw_ready() || tma_mbar_event_.cur().has_value() || mma_mbar_event_.cur().has_value();
 }
 
-// A started RMW waits for its read: the engine's operation (Q) whose read is
-// not granted yet, or the RMW starting now (A-write's alternation and the
-// engine's admission, earlier in wire order).
+// A started RMW waits for its read: the engine's operation in Q whose read is not granted yet,
+// or the RMW that starts this cycle (select_a_write and select_rmw_admission run before this).
 bool Machine::rmw_awaits_read(const Wires& w) const {
     const auto& active = rmw_.cur().active;
     return (active.has_value() && !active->read_granted) || w.shmem.rmw_start.has_value();
 }
 
-// The RMW engine's admission: when A-write lets an RMW
-// start, which requester the idle engine takes. Implementer choice, one
-// simple fairness rule: the write side and the engines' event registers
-// alternate BY CLASS -- when both classes hold a request, the class that did
-// not start last goes (RmwEngine::simt_started_last); within the engines the
-// existing TMA / MMA alternation decides (engine_to_claim).
+// The RMW engine's admission: when A-write lets an RMW start, which requester the engine takes.
+// The write side and the engines' event registers take turns as two classes
+// (RmwEngine::simt_started_last). Between the two engines engine_to_claim decides.
 std::optional<Machine::RmwStart> Machine::select_rmw_admission(const Wires& w) const {
     if (!w.shmem.a_write.rmw_start) return std::nullopt;
     const bool tma = tma_mbar_event_.cur().has_value();
@@ -115,12 +85,9 @@ std::optional<Machine::RmwStart> Machine::select_rmw_admission(const Wires& w) c
     return RmwStart{engine_to_claim(tma, mma)};
 }
 
-// An RMW starts: the engine takes the request out of its register (an
-// engine's event: its command ends now, step_tma; the sanitizer admits an
-// engine's RMW here, a SIMT one at its issue + 1). A SIMT one leaves the
-// write side's serve stage; an atomic reserves the old-word register. The
-// PAUSE is set from the next cycle; the trace's "mbar RMW" (an atomic:
-// "atomic RMW") slice runs from now to the write grant.
+// An RMW starts: the engine takes the request out of its register (a warp's leaves the write
+// side's serve stage, an engine's leaves its event register). An atomic reserves the old-word
+// register. The store pause holds from the next cycle.
 void Machine::serve_rmw_start(Wires& w) {
     auto& shmem = w.shmem;
     if (!shmem.rmw_start.has_value()) return;
@@ -133,7 +100,7 @@ void Machine::serve_rmw_start(Wires& w) {
         if (is_atomic_operation(active.request.operation)) {
             shmem.atomic_reserved = AtomicReturn{serve.warp, serve.dst, serve.mask, serve.depbar, std::nullopt};
         }
-        // An mbar.init's mbar is live from here: every earlier write-side
+        // An mbar.init's mbar is live from here for the sanitizer: every earlier write-side
         // access (an sts over it, say) has had its rounds granted.
         if (active.request.operation == MbarRmwOperation::init) {
             sanitizer_.record_mbar_init(IssueSite{cycle_, serve.warp, serve.pc, serve.instruction, &config_.mma_shapes},
@@ -154,23 +121,10 @@ void Machine::serve_rmw_start(Wires& w) {
     shmem.rmw_started = std::move(active);
 }
 
-// The RMW's update: its read's words are at the port output now. The ALU
-// computes the new mbar word (and whether the phase flips) from them; the
-// result enters ALU stage 0 at this cycle's edge and its write is granted C
-// cycles from now (select_a_write).
-//
-// The tx count is signed: arrive.expect_tx adds,
-// complete_tx subtracts, in either order --
-//     completion first:  (1, 0) -complete_tx 128-> (1, -128) -arrive.expect_tx 128-> (0, 0) done
-//     expectation first: (1, 0) -arrive.expect_tx 128-> (0, 128) -complete_tx 128-> (0, 0) done
-// (pending arrivals, tx). arrive.expect_tx changes both, THEN completion is
-// tested; the phase completes when both are zero. tx arithmetic is checked: an
-// operand above 2^20 - 1 or a count leaving -(2^20 - 1)..2^20 - 1 PANICs (an
-// atomic add wraps; this does not). complete_tx carries no phase: it changes
-// the current one. Whether that is the phase its sender meant is the
-// sanitizer's question (the TMA's accept-time peek; the host's parity).
-// An atomic's word is ordinary data, not an mbar: it goes to atomic_update
-// before any mbar decode (no live-phase validation, no tx check).
+// The RMW's update, from its read's words at the port output: the new word and whether the
+// phase flips (the rule is at MbarState, src/mbar.hpp). An atomic's word is plain data and goes
+// to atomic_update with no mbar decode. A complete_tx names no phase: it changes the current
+// one, and only the sanitizer asks whether that is the phase its sender meant.
 Machine::RmwUpdate Machine::rmw_update(const ReadBeat& read) {
     const auto& request = rmw_.cur().active->request;
     if (is_atomic_operation(request.operation)) return atomic_update(request, read.words.at(0));
@@ -197,10 +151,8 @@ Machine::RmwUpdate Machine::rmw_update(const ReadBeat& read) {
 
     switch (request.operation) {
     case MbarRmwOperation::init:
-        // An init over an mbar with a live waiter is UB (as on NVIDIA: an
-        // mbarrier is reinitialized only after mbarrier.inval); the
-        // sanitizer PANICs (mbar.init over a live mbar). The machine
-        // just writes the new state: a waiter is not woken by it.
+        // An init over an mbar with a live waiter is undefined (the sanitizer's PANIC). The
+        // machine writes the new state and wakes no waiter.
         if (request.value == 0 || request.value > mbar_encoding::max_count) {
             mbar_rmw_panic(request, "expected arrival count is outside 1..32767");
         }
@@ -244,9 +196,8 @@ Machine::RmwUpdate Machine::rmw_update(const ReadBeat& read) {
     return update;
 }
 
-// The write round of the RMW in flight: its update's word at its address,
-// eight bytes for an mbar, four for an atomic; a phase flip's wake rides to
-// the RAM with it.
+// The write round of the RMW in flight: its update's word at its address, eight bytes for an
+// mbar, four for an atomic. A phase flip's wake rides to the RAM with it.
 Machine::WriteBeat Machine::rmw_write_round(const RmwUpdate& update) const {
     const auto& request = rmw_.cur().active.value().request;
     const std::size_t size = is_atomic_operation(request.operation) ? 4 : 8;
@@ -263,12 +214,8 @@ bool Machine::is_atomic_operation(MbarRmwOperation operation) {
         operation == MbarRmwOperation::atom_xor || operation == MbarRmwOperation::atom_exch;
 }
 
-// A uniform atomic's update, on signed int32: the
-// new word from the old one and the operand, written back as one 4-byte
-// word. add wraps: the sum is taken in unsigned 32-bit arithmetic, i.e.
-// modulo 2^32 -- defined 32-bit two's-complement wrap, never host signed
-// overflow. (For add, and, xor and exchange the signed and unsigned bit
-// results agree.) No wake: an atomic is not an mbar operation.
+// An atomic's new word from the old one and the operand. add wraps modulo 2^32: the sum is
+// taken in unsigned arithmetic, never as a host signed overflow. An atomic wakes nobody.
 Machine::RmwUpdate Machine::atomic_update(const MbarRmwRequest& request, uint32_t old_word) {
     uint32_t word = 0;
     switch (request.operation) {
@@ -281,9 +228,8 @@ Machine::RmwUpdate Machine::atomic_update(const MbarRmwRequest& request, uint32_
     return RmwUpdate{word, std::nullopt};
 }
 
-// (T) An engine's held event waits while the RMW engine works on the OTHER
-// engine's event (from its start to its write grant). An event presented this
-// cycle is held from the next one.
+// (T) An engine's held event waits while the RMW engine works on the other engine's event,
+// from its start to its write grant. An event presented this cycle is held from the next one.
 void Machine::count_engine_wait_on_other(const Wires& w) {
     std::optional<MbarEngine> serving;
     if (w.shmem.rmw_start.has_value()) serving = w.shmem.rmw_start->engine;
@@ -294,8 +240,8 @@ void Machine::count_engine_wait_on_other(const Wires& w) {
     }
 }
 
-// The RMW engine's choice between the two engines' held events: one holder
-// is started; when both hold one, the engine not started last.
+// The RMW engine's choice between the two engines' held events: a lone holder goes, and when
+// both hold one, the engine that did not go last.
 Machine::MbarEngine Machine::engine_to_claim(bool tma_held, bool mma_held) const {
     if (!mma_held) return MbarEngine::tma;
     if (!tma_held) return MbarEngine::mma;
@@ -320,19 +266,17 @@ std::string Machine::rmw_label(const ActiveMbarRmw& active) {
     return operation;
 }
 
-// ---- mbar wait slots (the scheduler-visible try-wait state) ----
-// Slot w is warp w's (sync.mbar_wait_slots of them: a try_wait by a warp
-// past the last is refused at issue, a PANIC), so a try_wait never waits for
-// one. A warp's try_wait installs its slot as it leaves the read queue; the
-// warp issues nothing while its probe travels or its slot is held, so the
-// slot is free then.
+// ---- mbar wait slots ----
+
+// Slot w is warp w's, so a try_wait never waits for a slot. A try_wait by a warp past
+// sync.mbar_wait_slots is a PANIC at issue.
 
 bool Machine::wait_slot_completed(const Wires& w, uint32_t slot) const {
     return std::find(w.completed_waits.begin(), w.completed_waits.end(), slot) != w.completed_waits.end();
 }
 
-// The warp is parked in its slot (Q): a slot completed now frees at this
-// cycle's edge, and its warp issues from the next cycle.
+// The warp's wait slot is held in Q. A slot completed now frees at this cycle's edge, and its
+// warp issues from the next cycle.
 bool Machine::warp_waiting_in_slot(uint32_t warp) const {
     const auto& slots = mbar_wait_slots_.cur();
     return warp < slots.size() && slots[warp].has_value();
@@ -351,9 +295,8 @@ void Machine::wake_mbar_waiters(Wires& w, uint32_t byte_address, uint8_t new_pha
     }
 }
 
-// A try-wait ends: its predicate lands in the file at this cycle's edge and
-// its slot frees (drive_wait_slots clears it): the warp issues from the next
-// cycle.
+// A try-wait ends: its predicate is in the file at this cycle's edge and its slot frees then
+// (drive_wait_slots), so the warp issues from the next cycle.
 void Machine::complete_mbar_try_wait(Wires& w, uint32_t index, bool result) {
     const auto& slots = mbar_wait_slots_.cur();
     if (index >= slots.size() || !slots[index].has_value() || wait_slot_completed(w, index)) {
@@ -365,10 +308,8 @@ void Machine::complete_mbar_try_wait(Wires& w, uint32_t index, bool result) {
     w.completed_waits.push_back(index);
 }
 
-// A parked slot whose countdown is at 0 times out now: its try_wait fails.
-// The countdown loads sync.mbar_try_wait_timeout_cycles - 1 at the park and
-// counts down each cycle after, so a slot parked at t times out at t + T
-// (t + 1 for T = 0 or 1).
+// A parked slot whose countdown is at 0 times out now: its try_wait fails. A slot parked at t
+// times out at t + sync.mbar_try_wait_timeout_cycles (at t + 1 when that is 0 or 1).
 void Machine::decide_mbar_timeouts(Wires& w) {
     const auto& slots = mbar_wait_slots_.cur();
     for (uint32_t index = 0; index < slots.size(); ++index) {
@@ -380,17 +321,9 @@ void Machine::decide_mbar_timeouts(Wires& w) {
     }
 }
 
-// A barrier change's or an atomic's request, from its queue entry as it
-// enters the write side's serve stage: mbar.init / arrive /
-// arrive.expect_tx (the mbar's address, 8-byte aligned in shmem, and a count
-// in range: PANIC otherwise) or atom.op.uni rD, [urA + imm], urB (its word,
-// 4-byte aligned in bounds, and its operand). Uniform registers whatever the
-// active mask; a partial mask was the sanitizer's PANIC at its issue + 1.
-// The RMW engine reads the word, the ALU computes the new one, and its write
-// is granted D + Lb + C after the read. The warp's younger reads wait for
-// that write grant (its unserviced write); an atomic's rD waits for the
-// depbar, cleared as the old-word register's RF write lands -- possibly
-// before the write grant.
+// A barrier change's or an atomic's request, from its queue entry as it enters the write side's
+// serve stage. A bad mbar address, a count out of range or a bad atomic address is the
+// machine's PANIC here. The operands are uniform registers whatever the active mask.
 Machine::MbarRmwRequest Machine::entry_rmw_request(const QueuedEntry& entry) const {
     const auto& inst = entry.instruction;
     MbarRmwRequest request;
@@ -431,8 +364,7 @@ Machine::MbarRmwRequest Machine::entry_rmw_request(const QueuedEntry& entry) con
     return request;
 }
 
-// A probe's parity: its immediate or its uniform register, 0 or 1 (PANIC
-// otherwise).
+// A probe's parity: its immediate or its uniform register, 0 or 1 (PANIC otherwise).
 uint8_t Machine::entry_parity(const QueuedEntry& entry) const {
     const auto& inst = entry.instruction;
     const bool immediate = inst.opcode == Opcode::mbar_test_wait_i || inst.opcode == Opcode::mbar_try_wait_i;
@@ -441,16 +373,14 @@ uint8_t Machine::entry_parity(const QueuedEntry& entry) const {
     return static_cast<uint8_t>(parity);
 }
 
-// mbar wait slots: a parked slot's countdown moves; completed slots free; a
-// try-wait that found its phase incomplete parks (its countdown loads); a
-// try_wait leaving the read queue installs its warp's.
+// The wait slots' next values, in this order for each slot: its countdown moves, a completed
+// slot frees, a try_wait whose probe found the phase incomplete parks (its countdown loads), a
+// try_wait leaving the read queue installs its slot.
 void Machine::drive_wait_slots(const Wires& w) {
     const auto& slots = mbar_wait_slots_.cur();
     const auto counting = [](const std::optional<MbarWaitSlot>& slot) {
         return slot.has_value() && slot->parked && slot->timeout_left != 0;
     };
-    // (One calculation per slot touched now: count down, free, then park,
-    // then take.)
     std::vector<uint32_t> touched(w.completed_waits.begin(), w.completed_waits.end());
     if (w.shmem.park.has_value()) touched.push_back(*w.shmem.park);
     if (w.shmem.wait_slot.has_value()) touched.push_back(w.shmem.wait_slot->slot);
@@ -479,12 +409,9 @@ void Machine::drive_wait_slots(const Wires& w) {
     }
 }
 
-// The RMW engine, in one calculation: the update computed from the words at
-// the port output now enters its ALU's stage 0 (the last stage's leaves with
-// the write granted now); the write granted now ends the
-// operation and the PAUSE; an RMW starting now installs its operation (and
-// the admission state: which class, which engine started last); the read
-// granted now marks it.
+// The RMW engine's next value: an update computed now enters the ALU's first stage, the write
+// granted now ends the operation and the store pause, an RMW starting now installs its
+// operation and records which class and which engine started, the read granted now marks it.
 void Machine::drive_rmw_engine(const Wires& w) {
     const auto& cur = rmw_.cur();
     const bool started = w.shmem.rmw_start.has_value();
@@ -505,7 +432,7 @@ void Machine::drive_rmw_engine(const Wires& w) {
     rmw_.set_next(std::move(next), "drive_rmw_engine");
 }
 
-// mma.commit's mbar (the tensor core's dispatch).
+// mma.commit's mbar address, checked (for the tensor core's dispatch).
 uint32_t Machine::mbar_address_operand(const DispatchEntry& op) const {
     const auto address = uniform_operand(op, op.instruction.src0);
     if (address % 8 != 0 || static_cast<uint64_t>(address) + 8 > shmem_bytes()) {

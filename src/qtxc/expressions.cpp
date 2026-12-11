@@ -1,27 +1,7 @@
-// Constant expressions (src/qtxc/; docs/qtx.md "Memory"). Wherever qtx or assembly
-// takes a constant -- an immediate, an address offset, an `.equ`, a
-// directive's argument -- it may be an expression of numbers and names:
-//
-//     + - * / << >>   unary minus   ( )   log2(x)
-//
-// with C's precedence (* / over + - over << >>). log2 refuses an argument
-// that is not a power of two; / refuses a zero divisor; nothing wraps (a
-// value past +-2^40 anywhere in an expression is refused, before the step
-// that would make it; whoever asked checks the range of the result).
-// A name is an `.equ` constant, a launch section (its shared address), or a
-// memory object (src/isa.hpp MemoryObject):
-//
-//     NAME          the object's address (its element 0)
-//     NAME[i]       element i's address (an .mbar array's barrier i too);
-//                   an index past the end is refused
-//     NAME.bytes    the whole object's bytes; NAME[i].bytes one element's
-//                   (.words for a tmem object)
-//     NAME.stride   from one element to the next
-//     NAME.row_bytes   a shared tile's row (cols x elem)
-//     NAME.row_words   a tmem tile's row (cols)
-//
-// The names beyond the `.equ` constants come from whoever is parsing
-// (ExpressionScope); with none set, an expression is numbers and constants.
+// Constant expressions (docs/qtx.md "Memory"): wherever qtx or assembly takes a constant, it may
+// be an expression of numbers and names, with C's precedence. A name is an `.equ` constant, a
+// launch section or a memory object (src/isa.hpp MemoryObject). The names beyond the `.equ`
+// constants come from whoever is parsing (ExpressionScope).
 
 #include "qtxc/internal.hpp"
 
@@ -116,9 +96,9 @@ struct Parser {
         }
         return primary(value);
     }
-    // Every value stays within +-2^40, far inside 64 bits. A sum of two such
-    // values cannot overflow and is checked after it is made; a product can,
-    // so it is checked BEFORE the multiplication (a shift left is a product).
+    // Every value stays within +-2^40, far inside 64 bits. A sum of two such values cannot
+    // overflow and is checked after it is made. A product can, so it is checked BEFORE the
+    // multiplication (a shift left is a product).
     static constexpr int64_t limit = int64_t{1} << 40;
     bool in_range(int64_t value) {
         if (value > limit || value < -limit) return fail("the value is out of range");

@@ -1,6 +1,6 @@
 // Helpers shared by the units: float bit conversions, round-robin grants, the lane mask and
 // panics.
-// (Machine is one class, src/machine/machine.hpp; the map of its files is at the top of
+// (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
 #include "machine/machine.hpp"
@@ -38,25 +38,24 @@ uint16_t float_to_half_bits(uint32_t bits) {
     const uint32_t fraction = bits & 0x7fffff;
     if (exponent == 0xff) {
         if (fraction == 0) return sign | 0x7c00; // infinity
-        // NaN: keep the truncated payload so half NaNs round-trip; force the
-        // quiet bit when truncation would make the payload vanish.
+        // NaN: keep the truncated payload so half NaNs round-trip. Force the quiet bit
+        // when truncation would make the payload vanish.
         const auto payload = static_cast<uint16_t>(fraction >> 13);
         return static_cast<uint16_t>(sign | 0x7c00 | (payload != 0 ? payload : 0x200));
     }
     const int32_t e = static_cast<int32_t>(exponent) - 127 + 15; // half-biased exponent
     if (e >= 31) return sign | 0x7c00; // overflow to infinity
     const uint32_t significand = fraction | (exponent != 0 ? 0x800000u : 0u);
-    // Round to nearest even while dropping 13 bits (normal) or more
-    // (subnormal destination). Everything below the round bit is sticky.
+    // Round to nearest even while dropping 13 bits (normal) or more (subnormal destination).
+    // Everything below the round bit is sticky.
     const uint32_t shift = e <= 0 ? static_cast<uint32_t>(14 - e) : 13u;
     if (shift >= 25) return sign; // rounds to signed zero
     const uint32_t keep = significand >> shift;
     const uint32_t round = (significand >> (shift - 1)) & 1u;
     const uint32_t sticky = significand & ((1u << (shift - 1)) - 1u);
     const uint32_t rounded = keep + (round && (sticky || (keep & 1u)));
-    // Reassemble arithmetically so a rounding carry ripples into the
-    // exponent: subnormal->normal promotion and near-max overflow to
-    // infinity both fall out of the addition.
+    // Reassemble arithmetically so a rounding carry ripples into the exponent: subnormal to
+    // normal promotion and near-max overflow to infinity both fall out of the addition.
     const uint32_t result = e <= 0 ? rounded
         : (static_cast<uint32_t>(e) << 10) + (rounded - 0x400u);
     return static_cast<uint16_t>(sign | result);

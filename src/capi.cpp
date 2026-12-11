@@ -56,9 +56,9 @@ nanosm::TraceOptions trace_options(uint32_t flags, uint64_t max_events) {
     return options;
 }
 
-// Test seam (scripts/driver_shuffle_check.py): with NANOSM_DRIVER_SHUFFLE_SEED
-// set, every session runs its register drivers in a random order each cycle.
-// The results must not change; see Machine::set_driver_shuffle_seed.
+// Test seam (scripts/driver_shuffle_check.py): with NANOSM_DRIVER_SHUFFLE_SEED set, every
+// session runs its register drivers in a random order each cycle
+// (Machine::set_driver_shuffle_seed). The results must not change.
 void apply_test_environment(nanosm::Machine& machine) {
     const char* seed = std::getenv("NANOSM_DRIVER_SHUFFLE_SEED");
     if (seed == nullptr || *seed == '\0') return;

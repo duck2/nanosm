@@ -1,40 +1,13 @@
 #pragma once
 
-// A pipeline: N stages in a row, clocked with the registers (reg.hpp).
+// A pipeline: N stages in a row, clocked with the registers (reg.hpp). A value pushed in one
+// tick is in stage n - 1 after n enabled edges and gone after N: stage 0 is the entry, stage
+// N - 1 the output. Nothing waits in it (a queue whose entries leave when a consumer is ready
+// is not this).
 //
-// The question a pipeline answers is "where will a value that entered at
-// cycle t be after n enabled edges": in stage n - 1, and gone after N. Nothing
-// waits in it and nothing is addressed in it: a queue whose entries leave
-// when a consumer is ready is a FIFO, not this.
-//
-// Each stage holds at most one value (a valid bit and the payload). Readers
-// see Q for the whole tick, by stage number: stage 0 is the entry, stage
-// N - 1 the output, whose value leaves at this tick's edge. A unit names the
-// stage where it works ("stage D - 1 is at the RAM").
-//
-// At the clock edge, unless held:
-//   stage k + 1 takes stage k's value (with this tick's replacement, if any),
-//   stage 0 takes the value pushed this tick, or nothing,
-//   the last stage's value leaves.
-// hold() is the clock enable to every stage, low for this edge: no stage
-// moves and stage 0 takes nothing (a push in a held tick is a bug).
-//
-// replace(k, v) is the logic a unit puts at stage k: the value there carries
-// v from the edge on (a RAM's sampled words, an ALU's result), in stage
-// k + 1 if the pipeline moves and in stage k if it is held; nothing as v
-// means the value leaves the pipeline at stage k. An empty stage takes v the
-// same way: a value entering at a tap, N - 1 - k edges from the output (the
-// RF write calendar's bookings enter so, by how far ahead they are).
-//
-// Each write point -- the push, each stage's replacement, the hold -- is one
-// net with one driver: a second write of the same point in a tick is the
-// sanitizer's PANIC, as for Reg. With NANOSM_SANITIZER=0 the second write
-// simply replaces the first; correct code never writes twice.
-//
-// N comes from the profile and is fixed when the machine is built (build()).
-// Whether the stages become flip-flops or a shift-register primitive is the
-// implementer's choice: nothing here depends on it. A zero-stage pipeline is
-// a wire: it holds nothing and nothing may be pushed into it.
+// The push, each stage's replace() and the hold are one write point each: one write a tick,
+// as for Reg. N is fixed when the machine is built (build()). A zero-stage pipeline is a
+// wire: it holds nothing and nothing may be pushed into it.
 
 #include "machine/reg.hpp"
 
@@ -86,8 +59,10 @@ public:
         pushed_ = std::move(value);
     }
 
-    // The value at stage `index` carries `value` from the edge on; nothing:
-    // it leaves the pipeline there. At most once per stage per tick.
+    // The value at stage `index` carries `value` from the edge on: in stage index + 1 if the
+    // pipeline moves, in stage `index` if it is held. Nothing as `value`: it leaves the
+    // pipeline there. An empty stage takes `value` the same way. At most once per stage per
+    // tick, and the last stage only in a held tick.
     void replace(std::size_t index, Stage value, const char* tag) {
         auto& slot = replaced_.at(index);
         // (The point's name is only built for the PANIC.)
@@ -97,7 +72,8 @@ public:
         edited_ = true;
     }
 
-    // No stage moves at this edge.
+    // No stage moves at this edge and stage 0 takes nothing: a push in a held tick is an
+    // internal error.
     void hold(const char* tag) {
         note_write(hold_point_, held_ ? name() + " (hold)" : std::string(), tag, held_);
         held_ = true;

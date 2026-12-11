@@ -380,7 +380,7 @@ TEST(Mma, mma_fusion_boundaries) {
     const auto two_fours = nanosm::mma_dot_f16(std::span(a).last(4), std::span(b).last(4), first_four);
     require(eight == 0x3f800000u && first_four == 0x4b800000u && two_fours == 0,
         "the eight-product group and two four-product groups do not differ as derived");
-    require(canonical_profile().mma_core_k == 8, "the canonical MMA core is not 4x4x8");
+    require(canonical_profile().mma_core_k == 8, "the canonical core_k is not the one the products are written for");
     struct Row {
         const char* what;
         nanosm::TileLayout layout;
@@ -563,7 +563,7 @@ TEST(Mma, mma_multi_round_fetch_timing) {
     for (const auto& event : events_named(*machine, "MMA input step")) inputs.push_back(event.start_cycle);
     const auto writes = events_named(*machine, "MMA tmem write");
     const auto rounds = [](std::size_t step) -> uint64_t { return step % 16 == 0 ? 16 : 8; };
-    require(inputs.size() == 256 && !writes.empty(), "one dense m32n64k8 command on a 4x4x4 core is 256 core steps");
+    require(inputs.size() == 256 && !writes.empty(), "the core steps of one dense m32n64k8 command on a 4x4x4 core");
     for (std::size_t i = 1; i < inputs.size(); ++i) {
         require_eq(inputs[i], inputs[i - 1] + rounds(i - 1),
             "step " + std::to_string(i) + "'s start (the fetches serialize the port at one round per cycle)");
@@ -573,7 +573,7 @@ TEST(Mma, mma_multi_round_fetch_timing) {
     require_eq(writes.front().start_cycle, inputs[0] + 15 + d + lb + 12 + profile.tmem_port_depth,
         "the result's landing (core entry: last round + D + Lb; plus the result latency plus Dt)");
     require_eq(machine->trace().summary().mma_recurrence_stalls, 0,
-        "recurrence stalls (a tile is revisited 128 steps, over a thousand rounds, later)");
+        "recurrence stalls (a tile is revisited many rounds later)");
     require_lanes(*machine, 10, nanosm::float_bits(8.0f), "the result under per-round operand capture");
 }
 
@@ -638,7 +638,7 @@ TEST(Mma, halt_with_a_matmul_queued) {
     machine->run(20000);
     require(machine->done(), "the run did not end");
     const auto writes = events_named(*machine, "MMA tmem write");
-    require(issued_at(*machine, halt_pc).size() == 1 && writes.size() == 512, "two commands of 256 steps each");
+    require(issued_at(*machine, halt_pc).size() == 1 && writes.size() == 512, "one halt, and the two commands' steps");
     const auto halt_issue = issued_at(*machine, halt_pc).front();
     require(halt_issue < last_operand_read(*machine, profile),
         "the halt waited for the matmuls (issued c" + std::to_string(halt_issue) + ")");
@@ -672,8 +672,8 @@ TEST(Mma, a_matmul_leaves_the_counters_to_loads) {
         require(loads[j]->control.wait_mask == 0, "load " + std::to_string(j) + " waits");
         counters |= static_cast<uint8_t>(1u << loads[j]->control.set_depbar);
     }
-    require_eq(counters, 0x3f, "the first five loads and their late reads hold all six counters");
-    require(loads[5]->control.wait_mask != 0, "the sixth load found a seventh counter");
+    require_eq(counters, 0x3f, "the first five loads and their late reads hold every counter");
+    require(loads[5]->control.wait_mask != 0, "the sixth load found a counter free");
     auto machine = gmem_debug_machine(profile, compile(source, profile));
     machine->run(20000);
     for (uint32_t lane = 0; lane < 16; ++lane) {
@@ -700,7 +700,7 @@ TEST(Mma, hold_a_stream_b_walker) {
         machine->run(20000);
         const auto inputs = events_named(*machine, "MMA input step");
         const auto writes = events_named(*machine, "MMA tmem write");
-        require(inputs.size() == steps && writes.size() == steps, what + "is not " + std::to_string(steps) + " 4x4x8 steps");
+        require(inputs.size() == steps && writes.size() == steps, what + "is not " + std::to_string(steps) + " core steps");
         const auto d = profile.shmem_port_a_depth;
         const auto lb = profile.shmem_read_latency_cycles;
         for (uint32_t s = 0; s < steps; ++s) {
@@ -872,7 +872,7 @@ TEST(Mma, one_engine_of_each_kind) {
     loads->run(20000);
     std::vector<std::string> owners;
     for (const auto& event : events_named(*loads, "acc.ld beat")) owners.push_back(event.detail.substr(0, event.detail.find(',')));
-    require(owners.size() == 16, "two acc.ld.v8 are sixteen beats");
+    require(owners.size() == 16, "the beats of two acc.ld.v8");
     for (uint32_t i = 0; i < 16; ++i)
         require(owners[i] == owners[i < 8 ? 0 : 8], "the two acc.ld transfers' beats interleaved");
     require(owners[0] != owners[8], "both transfers' beats came from one warp");
@@ -934,7 +934,7 @@ TEST(Mma, tmem_depths) {
 // sanitizer the pair is a tmem race, so the cycles are checked only with it compiled out.
 TEST(Mma, read_first_same_word) {
     const auto& profile = canonical_profile();
-    require(profile.rf_read_latency_cycles == 2, "the derivation needs Lr = 2");
+    require(profile.rf_read_latency_cycles == 2, "the derivation is for another Lr");
     for (const uint32_t gap : {2u, 3u}) {
         auto machine = debug_machine(profile, R"(
             sread r1, LANE_ID
@@ -1018,7 +1018,7 @@ TEST(Mma, mma_opcodes) {
     const auto parsed = qtx_program("mma.async.m64n64k8 [ur8], [ur0, 128], [ur1]\nhalt\n", profile);
     require(nanosm::mma_row_spacing(parsed.instructions.at(0), true) == 128 &&
             nanosm::mma_row_spacing(parsed.instructions.at(0), false) == 16,
-        "[ur0, 128], [ur1] did not parse to spacings 128 and 16");
+        "[ur0, 128], [ur1] did not parse to the spacing named and the default");
     for (const auto& [operand, needle] : {std::pair{"[ur0, 24]", "multiple of 16"},
              std::pair{"[ur0, 2048]", "multiple of 16"}, std::pair{"[ur0, 48]", "a power of two"},
              std::pair{"[ur0, 192]", "a power of two"}, std::pair{"[ur0, 1, 2]", "bad mma operand"}}) {
@@ -1031,7 +1031,7 @@ TEST(Mma, mma_opcodes) {
             !nanosm::is_mma_async(static_cast<nanosm::Opcode>(0x6f)) &&
             !nanosm::is_mma_async(static_cast<nanosm::Opcode>(0x80)) &&
             !nanosm::is_mma_async(nanosm::Opcode::mma_commit),
-        "the mma.async block is 0x70..0x7f, and mma.commit is not in it");
+        "the bounds of the mma.async block, and mma.commit outside it");
     require(!nanosm::mma_shape_of(profile, nanosm::mma_opcode(2, false)).has_value() &&
             !nanosm::mma_shape_of(profile, nanosm::Opcode::mma_commit).has_value(),
         "an opcode past the profile's list, or outside the block, has a shape");
@@ -1071,7 +1071,7 @@ TEST(Mma, profile_shapes_and_refusals) {
     std::ifstream input("profiles/nanosm-v0.json");
     nlohmann::json document;
     input >> document;
-    require(nanosm::mma_min_blocks_per_k(profile) == 14, "the canonical latency bound is 2 + 2 + 8 + 2");
+    require(nanosm::mma_min_blocks_per_k(profile) == 14, "the canonical latency bound");
 
     struct ListRow {
         nlohmann::json shapes; // null: no mma.shapes at all
@@ -1163,7 +1163,7 @@ TEST(Mma, profile_shapes_and_refusals) {
         {"swizzle64 on a 4x2 core",
             [&] { nanosm::validate_device_profile(changed([](auto& p) { p.mma_core_n = 2; })); },
             {"swizzle64 MMA layout needs a 4x4x4 or 4x4x8 core"}},
-        {"a result latency equal to the accumulator read (Dt 2 + Lt 2)", [] { (void)dense_one_bank_profile(4); },
+        {"a result latency equal to the accumulator read (Dt + Lt)", [] { (void)dense_one_bank_profile(4); },
             {"mma result_latency_cycles 4", "tmem port_depth + read_latency_cycles = 4", "at least 5"}},
     };
     for (const auto& row : refused) mentions(error_of<nanosm::ProfileError>(row.validate, row.what), row.needles, row.what);
@@ -1332,7 +1332,7 @@ TEST(Mma, latency_bound) {
     const auto inputs = events_named(*machine, "MMA input step");
     const auto writes = events_named(*machine, "MMA tmem write");
     require(inputs.size() == 32 && writes.size() == 32 && machine->trace().summary().mma_recurrence_stalls == 0,
-        "m16n16k16 is 32 steps with no recurrence stall");
+        "m16n16k16: its count of steps, or a recurrence stall");
     int64_t least = std::numeric_limits<int64_t>::max();
     for (uint32_t s = 0; s < 16; ++s) {
         const auto slack = static_cast<int64_t>(inputs[s + 16].start_cycle) - static_cast<int64_t>(writes[s].start_cycle);
@@ -1399,11 +1399,11 @@ TEST(Mma, tmem_layout_matches_the_rule) {
     }
     require(nanosm::valid_tmem_row_words(4) && nanosm::valid_tmem_row_words(64) && !nanosm::valid_tmem_row_words(2) &&
             !nanosm::valid_tmem_row_words(48) && !nanosm::valid_tmem_row_words(0),
-        "words per row: powers of two from 4");
+        "which counts of words per row are valid");
     require(nanosm::tmem_pointer_aligned(1304, 64, 8) && nanosm::tmem_pointer_aligned(3, 8, 1) &&
             !nanosm::tmem_pointer_aligned(2 * 64, 64, 1) && !nanosm::tmem_pointer_aligned(60, 64, 8) &&
             nanosm::tmem_pointer_aligned(2048, 64, 64) && !nanosm::tmem_pointer_aligned(2048 + 8, 64, 64),
-        "the pointer rule: row a multiple of 4, the columns inside the row");
+        "the pointer rule");
 }
 
 // acc.st / acc.ld through pointers at a non-zero row and column: an acc.st.v8 puts its words
@@ -1447,7 +1447,7 @@ TEST(Mma, mma_three_uniform_reads) {
     mma.src2 = 3;
     require(nanosm::uniform_read_rounds(mma) == std::vector<std::vector<uint8_t>>{{1, 2}, {3}},
         "an mma.async reads urA, urB, then urC");
-    require(nanosm::issue_to_dispatch(profile) == 3, "canonical: an mma.async reaches the MMA at issue + 3");
+    require(nanosm::issue_to_dispatch(profile) == 3, "the cycles below are written for another issue-to-dispatch distance");
     const std::string setup = R"(
         umov ur0, 0
         umov ur1, 2048
@@ -1479,10 +1479,10 @@ TEST(Mma, mma_three_uniform_reads) {
         if (event.category == nanosm::TraceCategory::mma && event.name.starts_with("mma.async"))
             accepts.push_back(event.start_cycle);
     }
-    require(accepts == std::vector<uint64_t>{first + 3, first + 6}, "the matmuls did not reach the MMA at issue + 3");
+    require(accepts == std::vector<uint64_t>{first + 3, first + 6}, "the matmuls reached the MMA at the wrong cycles");
     // Refused for the ports: the reader, and the commit behind the second matmul's later round.
     require(refused->trace().summary().urf_read_ports_held == 2 && refused->read_ureg(0, 5) == 6,
-        "two refused warp-cycles, and the reader's result");
+        "the count of refused warp-cycles, and the reader's result");
     require(result_at(*refused, 0, 64, 5, 7) == product_reference(5, 7), "the matmuls' result");
 
     auto free_ports = machine_for(R"(

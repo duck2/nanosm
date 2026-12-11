@@ -113,7 +113,7 @@ TEST(Machine, lds_is_nonblocking_and_depbar_waits) {
         if (event.category == nanosm::TraceCategory::instruction) load_issue_cycles.push_back(event.start_cycle);
     }
     require(load_issue_cycles.size() == 2, "did not issue two loads");
-    require(load_issue_cycles[1] == load_issue_cycles[0] + 1, "lds blocked the warp instead of retiring");
+    require(load_issue_cycles[1] == load_issue_cycles[0] + 1, "the first lds blocked the warp's next issue");
     require(machine.trace().summary().warp_cycles[static_cast<std::size_t>(nanosm::WarpState::depbar)] != 0,
         "consumer never stalled on its depbar mask");
 }
@@ -127,8 +127,8 @@ TEST(Machine, bank_conflict_serializes) {
         uint32_t stride; // bytes between the lanes' words (0: one word)
     };
     const std::vector<Row> rows = {
-        {"sixteen lanes on one word", "mov r0, 0\nlds r1, [r0]\nhalt\n", 0},
-        {"sixteen words on one bank", "sread r0, LANE_ID\nshli r0, r0, 6\nlds r1, [r0]\nhalt\n", 64},
+        {"every lane on one word", "mov r0, 0\nlds r1, [r0]\nhalt\n", 0},
+        {"a word a lane on one bank", "sread r0, LANE_ID\nshli r0, r0, 6\nlds r1, [r0]\nhalt\n", 64},
     };
     for (const auto& row : rows) {
         auto launch = launch_warps(1);

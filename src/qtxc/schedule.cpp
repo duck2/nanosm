@@ -1,7 +1,7 @@
-// QTX compilation pipeline and instruction scheduler (src/qtxc/):
-//   compile_qtx: parse_qtx -> lower_divergence -> unwritten-read check
-//                -> allocate_and_lower -> CFG depbar & fixed-latency scheduling.
-//   schedule_fixed_stalls: block-local fixed-latency stall pass for hand assembly.
+// The qtx compilation pipeline and the instruction scheduler.
+//   compile_qtx: parse_qtx -> lower_divergence -> unwritten-read check -> allocate_and_lower
+//                -> the depbars, their waits and the stall counts over the CFG.
+//   schedule_fixed_stalls: the stall counts of a hand assembly, block by block.
 
 #include "qtxc/internal.hpp"
 #include "timing.hpp"
@@ -219,16 +219,9 @@ uint8_t needed_wait_mask(const AssemblyProgram& program, std::size_t idx, const 
         wait |= state.acc_store_mask;
         if (inst.opcode == Opcode::acc_st || inst.opcode == Opcode::acc_st_v8) wait |= state.acc_load_mask;
     }
-    // An arrival, with or without expect_tx, is a release unless written
-    // `.relaxed`: it hands what the warp did before it to whoever the barrier
-    // wakes. It waits until the warp's stores (sts, stg, stg.v8, acc.st) are in
-    // memory and its global and accumulator loads (ldg, ldg.v8, ldg.uni, acc.ld)
-    // have their data, so the woken warp may overwrite what they read. Not for
-    // an lds: the machine takes the warp's shared reads before its arrival
-    // (an lds that shares a counter with a global load is waited for with it).
-    // Not for a tma.store's counter: a warp that arms the barrier of its next
-    // tma.load right after a tma.store does not wait for the store to drain;
-    // `fence.g` (or `wait`) before the arrival publishes the store's bytes.
+    // An arrival not written `.relaxed` is a release: it waits for the warp's stores and for its
+    // global and accumulator loads. Not for an lds (the machine takes the warp's shared reads
+    // before its arrival: src/machine/shmem.cpp) and not for a tma.store's counter.
     if ((inst.opcode == Opcode::mbar_arrive || inst.opcode == Opcode::mbar_arrive_expect_tx_i ||
          inst.opcode == Opcode::mbar_arrive_expect_tx_r) &&
         !program.relaxed_arrivals[idx]) {
@@ -237,8 +230,8 @@ uint8_t needed_wait_mask(const AssemblyProgram& program, std::size_t idx, const 
         wait |= state.global_load_barriers;
         wait |= state.acc_load_mask;
     }
-    // `fence.g` is a nop that waits for the store counters (sts, stg, stg.v8)
-    // and the tma.store counter; `wait` is one that waits for every live one.
+    // `fence.g` is a nop that waits for the store counters (sts, stg, stg.v8) and the tma.store
+    // counter. `wait` is one that waits for every live one.
     if (inst.opcode == Opcode::nop && program.global_fences[idx]) {
         wait |= state.store_barriers;
         wait |= state.tma_store_barriers;
@@ -289,18 +282,15 @@ void record_async_effects(const Instruction& inst, AsyncState& state, bool drain
         state.acc_store_mask |= bit;
         for (unsigned j = 0; j < register_span(inst.opcode); ++j) state.pending_async_read_mask[inst.src1 + j] |= bit;
     } else if (is_tma_store(inst.opcode)) {
-        // Down when memory has acknowledged its last write: `fence.g`, `wait`,
-        // `halt` and a sync the kernel wrote wait for it, nothing else.
+        // Down when memory has acknowledged its last write: `fence.g`, `wait`, `halt` and a sync
+        // the kernel wrote wait for it, nothing else.
         state.tma_store_barriers |= set_bit(inst.control.set_depbar);
     }
 }
 
-// Minimum hardware issue interval along an edge u -> v (src/timing.hpp).
-// A conditional branch whose target is the next instruction carries both the
-// fall-through (2) and taken (4) outcomes on one deduplicated CFG edge; the
-// smaller interval governs fixed-latency countdown. A sync whose popped pc is
-// the next instruction continues with the buffered fall-through (2); any other
-// target redirects (4).
+// The least cycles from u's issue to v's along the edge u -> v (src/timing.hpp). A conditional
+// branch to the next instruction is one CFG edge for both outcomes, so the smaller interval
+// counts. A sync that pops the next instruction's pc is not a redirect (src/machine/branch.cpp).
 int32_t min_edge_interval(const Instruction& u, std::size_t u_idx, std::size_t v_idx) {
     if (is_branch(u.opcode)) {
         if (has_write_mask(u) && v_idx == u_idx + 1) return static_cast<int32_t>(branch_not_taken_interval);
@@ -356,10 +346,7 @@ std::vector<uint8_t> known_landed_flags(const Cfg& cfg, const std::vector<uint8_
 }
 
 // ---------------------------------------------------------------------------
-// Pass 1: validate instructions and choose set_depbar / read_depbar numbers.
-// Loads prefer the counter already used by another load of the same physical
-// register so joins stay single-counter, and loop-body roles avoid each
-// other's counters when a free one exists.
+// Pass 1: check the instructions and choose the depbar numbers.
 // ---------------------------------------------------------------------------
 
 std::optional<uint8_t> find_free_bar(
@@ -374,6 +361,8 @@ std::optional<uint8_t> find_free_bar(
     return std::nullopt;
 }
 
+// Checks every instruction (check_instruction) and gives each one that sets a depbar its counter.
+// Returns, per instruction, the counters it took over while they were live and so must wait for.
 std::vector<uint8_t> pin_depbars(
     AssemblyProgram& program, const Cfg& cfg, const BlockLoops& loops,
     const DeviceProfile& profile, uint8_t launch_flags) {
@@ -439,8 +428,8 @@ std::vector<uint8_t> pin_depbars(
                                   std::optional<uint8_t> exclude = std::nullopt, uint8_t avoid = 0) -> uint8_t {
             if (const auto free = allocate_free(preferred, exclude, avoid); free.has_value()) return *free;
             if (const auto reuse = find_free_bar(cur.live, preferred, exclude, avoid); reuse.has_value()) return claim(*reuse);
-            // The oldest counter is waited for and taken over, a tma.store's
-            // last: it comes down only when global memory has acknowledged.
+            // The oldest counter is waited for and taken over, a tma.store's last: it comes down
+            // only when global memory has acknowledged.
             std::optional<uint8_t> chosen;
             for (const bool skip_tma_store : {true, false}) {
                 for (uint8_t bar = 0; bar < 6; ++bar) {
@@ -520,8 +509,8 @@ std::vector<uint8_t> pin_depbars(
                 inst.control.set_depbar = abar;
                 if (lid != 0) loop_bars[lid].acc_store |= static_cast<uint8_t>(1u << abar);
             } else if (is_tma_store(inst.opcode)) {
-                // A class of its own: all of a warp's tma.stores share one
-                // counter, as its sts and stg share one.
+                // A class of its own: all of a warp's tma.stores share one counter, as its sts
+                // and stg share one.
                 if (const auto existing = lowest_bit(cur.tma_store_barriers); existing.has_value()) {
                     inst.control.set_depbar = *existing;
                 } else {
@@ -542,8 +531,7 @@ std::vector<uint8_t> pin_depbars(
 }
 
 // ---------------------------------------------------------------------------
-// Pass 2a: monotone CFG fixpoint for async depbar waits with depbars pinned,
-// followed by verified pruning of wait bits made redundant upstream.
+// Pass 2a: the depbar waits.
 // ---------------------------------------------------------------------------
 
 std::vector<AsyncState> propagate_async(
@@ -568,6 +556,9 @@ std::vector<AsyncState> propagate_async(
     return in;
 }
 
+// Gives every instruction its wait mask: a fixpoint over the CFG with the depbars pinned, then a
+// pruning of the wait bits an earlier wait made redundant, kept only if a second fixpoint
+// confirms it.
 void schedule_async_waits(
     AssemblyProgram& program, const Cfg& cfg, const BlockLoops& loops,
     const std::vector<uint8_t>& pinned_wait, uint8_t launch_flags) {
@@ -639,9 +630,7 @@ void schedule_async_waits(
 }
 
 // ---------------------------------------------------------------------------
-// Pass 2b: fixed-latency CFG scheduling inside loops and across forward edges.
-// Non-entry edges merge remaining times by element-wise max; loop-entry edges
-// stay out of the loop body's state and are settled in the next pass.
+// Pass 2b: the stall counts inside loops and across forward edges.
 // ---------------------------------------------------------------------------
 
 void compute_fixed_states(
@@ -675,6 +664,8 @@ void compute_fixed_states(
     }
 }
 
+// Raises stalls until every fixed-latency dependency is met inside loops and across forward
+// edges. Loop-entry edges stay out of the loop body's state: settle_loop_entries settles them.
 std::vector<FixedState> schedule_fixed_latencies(
     const std::vector<Instruction>& insts, const std::vector<std::vector<std::size_t>>& sync_targets,
     const Cfg& cfg, const BlockLoops& loops, const DeviceProfile& profile, std::vector<uint8_t>& stalls) {
@@ -694,9 +685,9 @@ std::vector<FixedState> schedule_fixed_latencies(
         for (;;) {
             compute_fixed_states(insts, sync_targets, cfg, loops, profile, stalls, include_back_edges, block_out);
             bool grew = false;
-            // When back edges are enabled (in-body stalls already settled),
-            // settle direct predecessor -> block-first stalls before intra-block
-            // ones so a loop head's body sees the back-edge branch's stall first.
+            // With back edges on (the stalls inside bodies are settled by then), settle the
+            // predecessor -> block-first stalls before the ones inside blocks, so that a loop
+            // head's body sees the back-edge branch's stall first.
             if (include_back_edges) {
                 for (const auto bid : loops.rpo) {
                     for (const auto p : cfg.blocks[bid].preds) {
@@ -742,9 +733,9 @@ std::vector<FixedState> schedule_fixed_latencies(
                     }
                 }
                 block_out[bid] = cur;
-                // Once this block's own stalls are settled, raise a branch or exact
-                // sync tail's stall for every direct active successor before visiting
-                // any successor's body, so all outgoing arms see the full stall.
+                // Once this block's own stalls are settled, raise the stall of a branch or of a
+                // sync qtxc placed at its end for every active successor before visiting any
+                // successor's body, so that all outgoing arms see the full stall.
                 if (is_branch(insts[block.last].opcode) || is_exact_sync(insts, sync_targets, block.last)) {
                     for (const auto succ : block.succs) {
                         if (check_edge(bid, succ)) grew = true;
@@ -755,15 +746,15 @@ std::vector<FixedState> schedule_fixed_latencies(
         }
     };
 
-    // Settle forward / intra-block stalls before back edges propagate so loop
-    // bodies reflect their true length before checking wrap-around hazards.
+    // Forward edges and blocks first, back edges after: a loop body must have its true length
+    // before a dependency round its back edge is checked.
     run_pass(false);
     run_pass(true);
     return block_out;
 }
 
 // ---------------------------------------------------------------------------
-// Pass 2c: settle loop-entry edges deepest-loop first, later-predecessor first.
+// Pass 2c: the loop-entry edges, deepest loop first, later predecessor first.
 // ---------------------------------------------------------------------------
 
 void settle_loop_entries(

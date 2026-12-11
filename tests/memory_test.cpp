@@ -62,11 +62,11 @@ TEST(Memory, objects_place_and_compute) {
     const auto& buf = object_of(program.objects, "BUF");
     const auto& acc = object_of(program.objects, "ACC");
     require(tile.address == 0 && tile.count == 2 && tile.size == 256 && tile.stride == 256 && tile.alignment == 64,
-        "a tile is rows x cols x elem bytes on a multiple of its row and of 64");
-    require(pad.address == 512 && pad.alignment == 4 && pad.stride == 100, "align= replaces a plain buffer's 64");
-    require(buf.address == 640 && buf.stride == 64, "a plain buffer starts on the next multiple of 64");
+        "a tile is rows x cols x elem bytes, on its default alignment");
+    require(pad.address == 512 && pad.alignment == 4 && pad.stride == 100, "align= replaces a plain buffer's default alignment");
+    require(buf.address == 640 && buf.stride == 64, "a plain buffer starts on the next multiple of its default alignment");
     require(acc.tmem && acc.address == 0 && acc.size == 48 && acc.stride == 64 && acc.alignment == 32,
-        "a tmem tile is in words, on four of its rows, its stride padded to that");
+        "a tmem tile is in words, on a band of its rows, its stride padded to that");
     // Of an ld.param only the lds.uni waits on the launch flag. Naming an object waits on none.
     for (std::size_t index = 0; index < program.instructions.size(); ++index) {
         const bool reads_param = program.instructions[index].opcode == nanosm::Opcode::lds_uni;
@@ -136,7 +136,7 @@ TEST(Memory, refusals) {
         "a tile without its element size");
     qtx_refused(".tmem T, rows=4, cols=24\nhalt\n", "a tmem row is a power of two of words, 4 or more", "a tmem row of 24 words");
     qtx_refused(".tmem T, rows=4, cols=8, align=8\nhalt\n", "a multiple of four of its rows (32 words)",
-        "a tmem object off its bands of four rows");
+        "a tmem object off its bands of rows");
     qtx_refused(".shmem BIG[3], bytes=32768\nhalt\n",
         ".shmem BIG does not fit: it needs 98304 bytes at 0", "an object larger than shared memory");
     qtx_refused(".param desc D\n.shmem BIG, bytes=65536 - 32\nhalt\n",
@@ -333,7 +333,7 @@ TEST(Memory, mbar_array) {
     require(kernel.sections.size() == 3 && kernel.sections[1].count == 2 &&
             nanosm::section_bytes(kernel.sections[1]) == 16 &&
             kernel.sections[2].address == kernel.sections[1].address + 16,
-        "an mbar array is not one section of 8 bytes per barrier");
+        "an mbar array is not one section of a barrier's bytes per element");
     const auto text = nanosm::emit_hex(kernel);
     require(text.find(".mbar PAIR[2], ") != std::string::npos &&
             nanosm::load_hex(text).sections[1].count == 2, "the hex text lost the array");
@@ -346,7 +346,7 @@ TEST(Memory, mbar_array) {
     const auto pair = kernel.sections[1].address;
     const auto first = mbar_at(machine, pair);
     const auto second = mbar_at(machine, pair + 8);
-    require(first.valid && first.expected == 3 && first.remaining == 3, "element 0 of the array did not start expecting 3");
+    require(first.valid && first.expected == 3 && first.remaining == 3, "element 0 of the array did not start with its count");
     require(second.valid && second.expected == 3 && second.remaining == 2,
         "element 1 of the array is not where NAME[1] says (the arrive went elsewhere)");
     for (const char* bad : {"umov ur1, PAIR[2]\nhalt\n", ".equ P, PAIR[7]\nhalt\n", "umov ur1, ONE[1]\nhalt\n"}) {
