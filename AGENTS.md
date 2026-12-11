@@ -23,13 +23,7 @@ and test both before a change to `src/` is done. A change to a kernel needs only
 script to pass. It builds with GCC and with Clang (`-B build_clang
 -DCMAKE_CXX_COMPILER=clang++`), and the two must give the same cycles.
 
-Not Clang 18: it compiles this code wrongly without a message. A struct or class template
-with default member initializers that is nested in `Machine` and used by one of
-`Machine`'s own members can be marked invalid silently, and every statement that touches
-the member is dropped, with no error under `-Wall -Wextra -Werror`. GCC 13 to 16 and
-Clang 23 are fine. The structs concerned are defined outside `Machine` (the comment above
-the class), but that is not a guarantee; the workflow builds with GCC and with Emscripten
-only.
+Clang 18 is broken and it silently miscompiles the code. Safe to ignore as we don't use it.
 
 The WebAssembly build and its JavaScript launches: `docs/web.md`.
 
@@ -44,6 +38,8 @@ the compiler and everything it builds exit at once without a message.
 - Say plainly when you add a black box (a unit modelled opaquely) or change what one takes
   in, gives out or how long it takes.
 - Comments describe the machine as it is, not how it got there.
-- A kernel whose cycle count moved is a finding: say which and why.
+- A test's comment says what the test covers in three lines or fewer. It quotes no numbers
+  the code already holds and does not explain the machine: that goes in `docs/`.
+- Kernel cycle counts may move after machine edits. That's ok. Just mention when it happens.
 - If the language or the machine gets in your way, or a design looks wrong, say so in your
   report. That is wanted.
