@@ -145,10 +145,6 @@ ROW_MAX:
         mov   %block_sum, 0
         umov  %walk, %s_rows
         addi  %chunk, %p_row, 0
-        addi  %scale_a, %scale, 0
-        addi  %scale_b, %scale, 0
-        addi  %max_a, %new_max, 0
-        addi  %max_b, %new_max, 0
 
 ; Pass 2: 2^(score - max), fp32 row sum, and packed fp16 P in swizzle64.
 MAKE_P:
@@ -160,22 +156,22 @@ MAKE_P:
         xori  %pa2, %pa0, 8
         xori  %pa3, %pa0, 12
         addi  %chunk, %chunk, 16
-        fmul  %col0, %col0, %scale_a
-        fmul  %col1, %col1, %scale_a
-        fmul  %col2, %col2, %scale_b
-        fmul  %col3, %col3, %scale_a
-        fmul  %col4, %col4, %scale_a
-        fmul  %col5, %col5, %scale_b
-        fmul  %col6, %col6, %scale_a
-        fmul  %col7, %col7, %scale_a
-        fsub  %col0, %col0, %max_a
-        fsub  %col1, %col1, %max_a
-        fsub  %col2, %col2, %max_b
-        fsub  %col3, %col3, %max_a
-        fsub  %col4, %col4, %max_a
-        fsub  %col5, %col5, %max_b
-        fsub  %col6, %col6, %max_a
-        fsub  %col7, %col7, %max_a
+        fmul  %col0, %col0, %scale
+        fmul  %col1, %col1, %scale
+        fmul  %col2, %col2, %scale
+        fmul  %col3, %col3, %scale
+        fmul  %col4, %col4, %scale
+        fmul  %col5, %col5, %scale
+        fmul  %col6, %col6, %scale
+        fmul  %col7, %col7, %scale
+        fsub  %col0, %col0, %new_max
+        fsub  %col1, %col1, %new_max
+        fsub  %col2, %col2, %new_max
+        fsub  %col3, %col3, %new_max
+        fsub  %col4, %col4, %new_max
+        fsub  %col5, %col5, %new_max
+        fsub  %col6, %col6, %new_max
+        fsub  %col7, %col7, %new_max
         ex2   %col0, %col0
         ex2   %col1, %col1
         ex2   %col2, %col2
@@ -214,18 +210,16 @@ O_PREVIOUS_WAIT:
         mbar.try_wait p1, [%o_done], %prev_par
 @!p1    bra.uni O_PREVIOUS_WAIT
         umov  %walk, %o_rows
-        addi  %alpha_a, %alpha, 0
-        addi  %alpha_b, %alpha, 0
 CORRECT_O:
         acc.ld.v8 %col0, [%walk, O.row_words]
-        fmul  %col0, %col0, %alpha_a
-        fmul  %col1, %col1, %alpha_a
-        fmul  %col2, %col2, %alpha_b
-        fmul  %col3, %col3, %alpha_a
-        fmul  %col4, %col4, %alpha_a
-        fmul  %col5, %col5, %alpha_b
-        fmul  %col6, %col6, %alpha_a
-        fmul  %col7, %col7, %alpha_a
+        fmul  %col0, %col0, %alpha
+        fmul  %col1, %col1, %alpha
+        fmul  %col2, %col2, %alpha
+        fmul  %col3, %col3, %alpha
+        fmul  %col4, %col4, %alpha
+        fmul  %col5, %col5, %alpha
+        fmul  %col6, %col6, %alpha
+        fmul  %col7, %col7, %alpha
         acc.st.v8 [%walk, O.row_words], %col0
         uaddi %walk, %walk, 8
         usetp.lt.u32 p2, %walk, %o_end
@@ -246,8 +240,6 @@ OUTPUT_WAIT:
         sts   [%stats], %max
         sts   [%stats + STAT_FIELD], %denom
         rcp   %inv, %denom
-        addi  %inv_a, %inv, 0
-        addi  %inv_b, %inv, 0
         umov  %walk, %o_rows
         shli  %out_chunk, %row, log2(OSTAGE.row_bytes)
         addi  %out_chunk, %out_chunk, OSTAGE
@@ -264,14 +256,14 @@ NORMALIZE:
         xori  %oa6, %oa0, 24
         xori  %oa7, %oa0, 28
         addi  %out_chunk, %out_chunk, 32
-        fmul  %col0, %col0, %inv_a
-        fmul  %col1, %col1, %inv_a
-        fmul  %col2, %col2, %inv_b
-        fmul  %col3, %col3, %inv_a
-        fmul  %col4, %col4, %inv_a
-        fmul  %col5, %col5, %inv_b
-        fmul  %col6, %col6, %inv_a
-        fmul  %col7, %col7, %inv_a
+        fmul  %col0, %col0, %inv
+        fmul  %col1, %col1, %inv
+        fmul  %col2, %col2, %inv
+        fmul  %col3, %col3, %inv
+        fmul  %col4, %col4, %inv
+        fmul  %col5, %col5, %inv
+        fmul  %col6, %col6, %inv
+        fmul  %col7, %col7, %inv
         sts   [%oa0], %col0
         sts   [%oa1], %col1
         sts   [%oa2], %col2

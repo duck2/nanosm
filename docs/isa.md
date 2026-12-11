@@ -98,13 +98,13 @@ A worked word, from `fadd r1, r1, r1 {pred=PT, stall=11, set=-, wait=sb0}`:
 | special | `LANE_ID`, `THREAD_ID` (`sread`); `WARP_ID`, `N_WARPS` (`usread`) | the s22 immediate: 0, 2, 1, 3 | |
 
 - A kernel's register count is its highest vector register plus one. Register `r` is in
-  bank `r mod rf.banks` (3). Each warp takes the count over the banks, rounded up, rows of
-  every bank, and that times the warps must fit `rf.rows_per_bank` (352): 66 registers at
+  bank `r mod rf.banks` (2). Each warp takes the count over the banks, rounded up, rows of
+  every bank, and that times the warps must fit `rf.rows_per_bank` (512): 64 registers at
   16 warps.
 - An arithmetic instruction (and `r2ur`) reads its distinct vector sources through the read
   window: one register of a bank a cycle, over the `rf.read_window_cycles` (3) cycles after
-  its issue. So it may have that many in one bank (`add r1, r4, r7`: r4 and r7 are both bank
-  1, read in two cycles). The assembler and kernel load refuse one with more: three in one
+  its issue. So it may have that many in one bank (`add r1, r2, r4`: r2 and r4 are both bank
+  0, read in two cycles). The assembler and kernel load refuse one with more: three in one
   bank at a window of 2. qtxc spreads sources across banks where it can and inserts a copy
   only when an instruction exceeds a bank's read window (`src/qtxc/registers.cpp`). An `sts`
   or `stg` reads its address and data after issue and may have both in one bank.
@@ -334,7 +334,7 @@ fadd r1, r1, r1 {pred=PT, stall=11, set=-, wait=sb0}              0675f040404040
 halt {pred=PT, stall=0, set=-, wait=sb0|sb1}                      ff7070c000000000
 ```
 
-Assembly and hex both start with `.profile nanosm-v0, 0x6754e3abd772302e`: the profile's
+Assembly and hex both start with `.profile nanosm-v0, 0x8486b9f4fa60e78d`: the profile's
 name and its fingerprint, a hash of every profile field and of the instruction set's
 revision. The assembler and kernel load refuse a kernel whose name or fingerprint is not the
 profile's, so a schedule never runs under timings it was not made for, nor in a reader of

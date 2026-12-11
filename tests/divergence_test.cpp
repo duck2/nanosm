@@ -1682,7 +1682,7 @@ TEST(Divergence, manual_ssy_sync_untouched_and_exact_sync_edges) {
 
     // Two if / else in a row on a small register file, plain and with their own ssy / sync.
     auto small_rf = profile;
-    small_rf.rf_rows_per_bank = 6;
+    small_rf.rf_rows_per_bank = 9;
     std::string reuse_lowered = ".warps 1\nsread %l, LANE_ID\nshli %off, %l, 2\nsetp.lt.u32 p0, %l, 8\n";
     std::string reuse_manual = reuse_lowered;
     for (int region = 0; region < 2; ++region) {
@@ -2103,7 +2103,7 @@ DONE:
 // for nothing, and the second arm's writer waits for the first arm's load.
 TEST(Divergence, sync_schedule_forced_reuse_in_arm2_waits_for_arm1_load) {
     auto small = canonical_profile();
-    small.rf_rows_per_bank = 2;
+    small.rf_rows_per_bank = 3;
     const std::string source = R"(
 .warps 1
 .param u32 LIMIT
@@ -2125,9 +2125,7 @@ JOIN:
         add    %s0, %a, %b
         add    %s1, %c, %d
         add    %sum, %s0, %s1
-        sread  %out_lane, LANE_ID
-        shli   %out_addr, %out_lane, 2
-        stg    [%out_addr + 64], %sum
+        stg    [%addr + 64], %sum
         halt
 )";
     const auto program = nanosm::compile_qtx(source, small);

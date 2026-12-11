@@ -71,10 +71,10 @@ uint64_t last_rf_read(const nanosm::Machine& machine, uint8_t reg) {
     return reads.back();
 }
 
-// The canonical profile with this many RF banks (two: of 512 rows) and this read window.
+// The canonical profile with this many RF banks and this read window.
 nanosm::DeviceProfile window_profile(uint32_t banks, uint32_t window) {
     auto profile = canonical_profile();
-    if (banks == 2) profile.rf_rows_per_bank = 512;
+    if (banks == 3) profile.rf_rows_per_bank = 352;
     profile.rf_banks = banks;
     profile.rf_read_window_cycles = window;
     nanosm::validate_device_profile(profile);
@@ -237,7 +237,7 @@ TEST(Rf, lds_issue_ignores_its_rounds) {
         lds.uni r2, [ur4] {pred=PT, stall=0, set=sb1, wait=-}
         and r0, r0, r2 {pred=PT, stall=0, set=-, wait=sb1}
         shli r0, r0, 2
-        fadd r3, r1, r1
+        fadd r12, r1, r1
         lds r6, [r0] {pred=PT, stall=0, set=sb0, wait=-}
         halt {pred=PT, stall=0, set=-, wait=sb0}
     )";
@@ -298,67 +298,67 @@ TEST(Rf, rf_owed_inhibits_after_denial) {
     const std::vector<Case> cases{
         {"owed inhibits after a denial", shifted_fadd_latency(profile, 4), R"(
             mov r61, 0
-            fadd r6, r4, r4
-            fadd r9, r4, r4
-            lds.uni r3, [ur1] {pred=PT, stall=)" + stall + R"(, set=sb0, wait=-}
             fadd r12, r4, r4
-            fadd r15, r4, r4
             fadd r18, r4, r4
+            lds.uni r6, [ur1] {pred=PT, stall=)" + stall + R"(, set=sb0, wait=-}
+            fadd r24, r4, r4
+            fadd r30, r4, r4
+            fadd r36, r4, r4
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )",
-            {{3, {s + 3}}, {5, {s + 5 + x}}, {6, {s + 8 + x}}}, {{3, {s + 7 + x + wd}}}, Slices{{s + 6 + x, 2}},
+            {{3, {s + 3}}, {5, {s + 5 + x}}, {6, {s + 8 + x}}}, {{6, {s + 7 + x + wd}}}, Slices{{s + 6 + x, 2}},
             std::nullopt,
             {{"async waits", &nanosm::TraceSummary::rf_async_waits, 2},
                 {"SIMT inhibited", &nanosm::TraceSummary::rf_simt_inhibited, 2},
                 {"async writes", &nanosm::TraceSummary::rf_async_writes, 1}}},
         {"nothing owed lets one more booking through", shifted_fadd_latency(profile, 5), R"(
             mov r61, 0
-            fadd r6, r4, r4
-            fadd r9, r4, r4
-            lds.uni r3, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
-            lds.uni r12, [ur1] {pred=PT, stall=)" + stall + R"(, set=sb1, wait=-}
-            mov r2, 1
-            fadd r15, r4, r4
+            fadd r12, r4, r4
             fadd r18, r4, r4
-            fadd r21, r4, r4
+            lds.uni r6, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
+            lds.uni r24, [ur1] {pred=PT, stall=)" + stall + R"(, set=sb1, wait=-}
+            mov r5, 1
+            fadd r30, r4, r4
+            fadd r36, r4, r4
+            fadd r42, r4, r4
             halt {pred=PT, stall=0, set=-, wait=sb0|sb1}
         )",
-            {{6, {s + 6 + x}}, {7, {s + 7 + x}}, {8, {s + 9 + x}}}, {{3, {s + 5 + x + wd}}, {12, {s + 8 + x + wd}}},
+            {{6, {s + 6 + x}}, {7, {s + 7 + x}}, {8, {s + 9 + x}}}, {{6, {s + 5 + x + wd}}, {24, {s + 8 + x + wd}}},
             Slices{{s + 8 + x, 1}}, std::nullopt, {}},
         // This fadd latency puts the fadd's write port cycle on the add's.
         {"a booking refused for its port", static_cast<uint32_t>(5 + x), R"(
             mov r61, 0
-            fadd r6, r4, r4
-            lds.uni r3, [ur1] {pred=PT, stall=)" + stall + R"(, set=sb0, wait=-}
-            mov r2, 1
+            fadd r12, r4, r4
+            lds.uni r6, [ur1] {pred=PT, stall=)" + stall + R"(, set=sb0, wait=-}
             mov r5, 1
-            add r9, r4, r4
+            mov r7, 1
+            add r18, r4, r4
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )",
             {}, {}, std::nullopt, Slices{{s + 5 + x, 1}}, {}},
         // The second lds.uni and the bank-1 mov after it issue while bank 0 is inhibited.
         {"inhibition is bank- and booking-local", shifted_fadd_latency(profile, 4), R"(
             mov r61, 0
-            fadd r6, r4, r4
-            fadd r9, r4, r4
-            lds.uni r3, [ur1] {pred=PT, stall=)" + stall + R"(, set=sb0, wait=-}
             fadd r12, r4, r4
+            fadd r18, r4, r4
+            lds.uni r6, [ur1] {pred=PT, stall=)" + stall + R"(, set=sb0, wait=-}
+            fadd r24, r4, r4
             mov r13, 1
-            lds.uni r21, [ur1] {pred=PT, stall=0, set=sb1, wait=-}
-            mov r16, 1
-            fadd r15, r4, r4
+            lds.uni r30, [ur1] {pred=PT, stall=0, set=sb1, wait=-}
+            mov r19, 1
+            fadd r36, r4, r4
             halt {pred=PT, stall=0, set=-, wait=sb0|sb1}
         )",
             {{5, {s + 5 + x}}, {6, {s + 6 + x}}, {7, {s + 7 + x}}, {8, {s + 8 + x}}},
-            {{3, {s + 7 + x + wd}}, {21, {s + 9 + 2 * x + wd}}},
+            {{6, {s + 7 + x + wd}}, {30, {s + 9 + 2 * x + wd}}},
             std::nullopt, std::nullopt, {{"SIMT inhibited", &nanosm::TraceSummary::rf_simt_inhibited, 0}}},
         {"no async writer ready", profile.timing.fadd, R"(
             mov r1, 0
-            fadd r6, r4, r4
-            fadd r9, r4, r4
             fadd r12, r4, r4
-            fadd r15, r4, r4
             fadd r18, r4, r4
+            fadd r24, r4, r4
+            fadd r30, r4, r4
+            fadd r36, r4, r4
             halt
         )",
             {{1, {s + 1}}, {2, {s + 2}}, {3, {s + 3}}, {4, {s + 4}}, {5, {s + 5}}}, {}, std::nullopt, std::nullopt,
@@ -445,12 +445,12 @@ TEST(Rf, acc_ld_pipeline_freeze) {
         umov ur9, 0
         acc.st.v8 [ur8, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
         add r44, r10, r10 {pred=PT, stall=0, set=-, wait=sb0}
-        fadd r25, r10, r10
+        fadd r24, r10, r10
+        fadd r26, r10, r10
         fadd r28, r10, r10
-        fadd r31, r10, r10
+        fadd r30, r10, r10
+        fadd r32, r10, r10
         fadd r34, r10, r10
-        fadd r37, r10, r10
-        fadd r40, r10, r10
         acc.ld.v8 r16, [ur8, 64] {pred=PT, stall=)" + std::to_string(r47_after) + R"(, set=sb1, wait=-}
         add r47, r10, r10 {pred=PT, stall=1, set=-, wait=-}
         add r46, r10, r10
@@ -524,33 +524,33 @@ TEST(Rf, writeback_buffer) {
         mov r21, 7
         shli r20, r20, 2
         fadd r30, r4, r4
-        fadd r33, r4, r4
+        fadd r32, r4, r4
+        fadd r34, r4, r4
         fadd r36, r4, r4
-        fadd r39, r4, r4
+        fadd r38, r4, r4
+        fadd r40, r4, r4
         fadd r42, r4, r4
-        fadd r45, r4, r4
-        fadd r48, r4, r4
-        fadd r51, r4, r4
-        lds.uni r3, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
+        fadd r44, r4, r4
+        lds.uni r2, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
         lds.uni r6, [ur1 + 4] {pred=PT, stall=0, set=sb1, wait=-}
         sts [r20 + 1024], r21 {pred=PT, stall=0, set=sb2, wait=-}
-        lds.uni r9, [ur1 + 8] {pred=PT, stall=0, set=sb3, wait=-}
+        lds.uni r8, [ur1 + 8] {pred=PT, stall=0, set=sb3, wait=-}
         halt {pred=PT, stall=0, set=-, wait=sb0|sb1|sb2|sb3}
     )");
     std::optional<uint64_t> store_cycle; // the cycle whose edge put lane 0's stored word in the RAM
-    const auto written = watch_registers(*machine, {3, 6, 9}, [&](uint64_t cycle) {
+    const auto written = watch_registers(*machine, {2, 6, 8}, [&](uint64_t cycle) {
         if (!store_cycle.has_value() && machine->read_shmem_u32(1024) == 7) store_cycle = cycle;
     });
     const auto log = " | issues" + issue_log(*machine);
     const auto reads = grant_cycles(*machine, "A-read", "simt");
     require_eq(reads.size(), 3, "A-read rounds", log);
-    const auto g0 = written.at(3).at(0) - wd; // entry 0's RF write grant
+    const auto g0 = written.at(2).at(0) - wd; // entry 0's RF write grant
     require_eq(written.at(6).at(0), g0 + 1 + wd, "the second load's landing (the cycle after the first's)", log);
     require_eq(reads[2], g0 + 1, "the third load's round grant (the cycle after entry 0's RF write grant)", log);
     require(reads[2] > issued_at(*machine, 14 * 8).at(0) + issue_to_shmem_grant(profile),
         "the third load did not have to wait for an entry" + log);
     require(store_cycle.has_value() && *store_cycle < g0, "port A did not serve the sts while both entries held words" + log);
-    require(machine->read_reg(0, 7, 9) == 0x102, "the third load's word");
+    require(machine->read_reg(0, 7, 8) == 0x102, "the third load's word");
     require_lanes(shmem_lanes(*machine, 1024), 7, "sts data");
 }
 
@@ -573,10 +573,10 @@ TEST(Rf, helper_contract) {
             add r3, r0, r1
             fadd r4, r2, r2
             ex2 r5, r2
-            shli r6, r0, 2 {pred=PT, stall=16, set=-, wait=-}
+            shli r9, r0, 2 {pred=PT, stall=16, set=-, wait=-}
             acc.ld r11, [ur8, 64] {pred=PT, stall=0, set=sb2, wait=-}
-            lds r7, [r6 + 256] {pred=PT, stall=0, set=sb0, wait=-}
-            sts [r6 + 512], r4 {pred=PT, stall=0, set=sb1, wait=-}
+            lds r7, [r9 + 256] {pred=PT, stall=0, set=sb0, wait=-}
+            sts [r9 + 512], r4 {pred=PT, stall=0, set=sb1, wait=-}
             add r14, r11, r11 {pred=PT, stall=0, set=-, wait=sb2}
             add r12, r7, r7 {pred=PT, stall=0, set=-, wait=sb0}
             halt {pred=PT, stall=0, set=-, wait=sb1}
@@ -618,11 +618,11 @@ TEST(Rf, helper_contract) {
             require_eq(landed.at(dst), std::vector<uint64_t>{port + wd}, name + "landed (port + Wd)");
         }
 
-        // lds r7, [r6 + 256]: one round. Its depbar waiter is the add r12.
+        // lds r7, [r9 + 256]: one round. Its depbar waiter is the add r12.
         {
             const auto i = issue(12);
             const auto name = what + "lds: ";
-            require(sampled_once(6, i + 2), name + "the address was not sampled by the collect stage in its cycle" + log);
+            require(sampled_once(9, i + 2), name + "the address was not sampled by the collect stage in its cycle" + log);
             const auto reads = grants_of(*machine, "A-read");
             require(reads.size() == 1 && reads[0].cycle == i + issue_to_shmem_grant(profile, true),
                 name + "A-read grant:" + describe(reads));
@@ -637,11 +637,11 @@ TEST(Rf, helper_contract) {
             require(port + wd + 1 - i >= floor, name + "visible before the floor");
         }
 
-        // sts [r6 + 512], r4: one round.
+        // sts [r9 + 512], r4: one round.
         {
             const auto i = issue(13);
             const auto name = what + "sts: ";
-            require(sampled_once(4, i + 2) && sampled_once(6, i + 2),
+            require(sampled_once(4, i + 2) && sampled_once(9, i + 2),
                 name + "the address and data were not sampled together by the collect stage in its cycle" + log);
             const auto writes = grants_of(*machine, "A-write");
             require(writes.size() == 1 && writes[0].cycle == i + issue_to_shmem_grant(profile, true),
@@ -766,16 +766,16 @@ TEST(Rf, async_writer_vs_fixed_booking) {
         const auto p = lds_issue + lds_shift(profile) + 2;
         const auto add_issue = p - nanosm::issue_to_port(add, profile);
         auto machine = debug_machine(profile,
-            "lds.uni r3, [ur1] {pred=PT, stall=" + std::to_string(add_issue - lds_issue) + ", set=sb0, wait=-}\n"
+            "lds.uni r0, [ur1] {pred=PT, stall=" + std::to_string(add_issue - lds_issue) + ", set=sb0, wait=-}\n"
             "add r6, r1, r1\n"
             "halt {pred=PT, stall=0, set=-, wait=sb0}\n");
-        const auto landed = watch_registers(*machine, {3});
+        const auto landed = watch_registers(*machine, {0});
         require_eq(issued_at(*machine, 8), std::vector<uint64_t>{add_issue}, what + "the add's issue", issue_log(*machine));
         require_eq(rf_events(*machine, "RF write", 6), std::vector<uint64_t>{p}, what + "the booked add's port cycle (P)");
-        require_eq(rf_events(*machine, "RF write", 3), std::vector<uint64_t>{p + 1}, what + "the lds's port cycle (P + 1)");
-        require_eq(landed.at(3), std::vector<uint64_t>{p + 1 + wd}, what + "the lds's landing (P + 1 + Wd)");
+        require_eq(rf_events(*machine, "RF write", 0), std::vector<uint64_t>{p + 1}, what + "the lds's port cycle (P + 1)");
+        require_eq(landed.at(0), std::vector<uint64_t>{p + 1 + wd}, what + "the lds's landing (P + 1 + Wd)");
         require_eq(machine->trace().summary().rf_async_waits, 1, what + "the lds's waits");
-        require(machine->read_reg(0, 0, 3) == 0x100, what + "lds data");
+        require(machine->read_reg(0, 0, 0) == 0x100, what + "lds data");
     }
 }
 
@@ -854,42 +854,42 @@ TEST(Rf, write_delays_one_apart_are_refused) {
 // sampled the cycle after, among memory instructions that read later. One warp, then several.
 TEST(Rf, back_to_back_same_bank_reads) {
     const std::string setup = R"(
-        sread r9, LANE_ID
+        sread r8, LANE_ID
         usread ur4, WARP_ID
         ur2r r4, ur4
-        shli r9, r9, 2
+        shli r8, r8, 2
         shli r4, r4, 6
-        add r9, r9, r4
+        add r8, r8, r4
         mov r0, 4
         umov ur0, 4
-        mov r3, 8
+        mov r2, 8
         mov r6, 12
         mov r1, 100
-        mov r2, 200
+        mov r3, 200
     )";
     // Each instruction's distinct vector sources, for the run that follows the setup.
     const std::vector<std::vector<uint32_t>> mixed_sources{
-        {0, 1}, {3, 2}, {6}, {9}, {}, {}, {6}, {}, {9}};
+        {0, 1}, {2, 3}, {6}, {8}, {}, {}, {6}, {}, {8}};
     const std::string mixed = setup + R"(
         add r10, r0, r1
-        add r11, r3, r2
+        add r11, r2, r3
         xori r13, r6, 5
-        addi r14, r9, 1
+        addi r14, r8, 1
         lds.uni r16, [ur0 + 512] {pred=PT, stall=0, set=sb0, wait=-}
-        stg [r9 + 4096], r1 {pred=PT, stall=0, set=sb1, wait=-}
+        stg [r8 + 4096], r1 {pred=PT, stall=0, set=sb1, wait=-}
         add r17, r6, r6
-        lds r19, [r9 + 2048] {pred=PT, stall=0, set=sb2, wait=-}
-        setp.ne.u32 p0, r9, 0
+        lds r19, [r8 + 2048] {pred=PT, stall=0, set=sb2, wait=-}
+        setp.ne.u32 p0, r8, 0
         halt {pred=PT, stall=0, set=-, wait=sb0|sb1|sb2}
     )";
-    const std::vector<std::vector<uint32_t>> arithmetic_sources{{0, 1}, {3, 2}, {6}, {9}, {6}, {9}};
+    const std::vector<std::vector<uint32_t>> arithmetic_sources{{0, 1}, {2, 3}, {6}, {8}, {6}, {8}};
     const std::string arithmetic = setup + R"(
         add r10, r0, r1
-        add r11, r3, r2
+        add r11, r2, r3
         xori r13, r6, 5
-        addi r14, r9, 1
+        addi r14, r8, 1
         add r17, r6, r6
-        setp.ne.u32 p0, r9, 0
+        setp.ne.u32 p0, r8, 0
         halt
     )";
     const auto& profile = canonical_profile();
@@ -966,9 +966,9 @@ TEST(Rf, back_to_back_same_bank_reads) {
 TEST(Rf, same_bank_sources) {
     const auto& profile = canonical_profile();
     const std::vector<std::tuple<std::string, std::string, uint32_t>> cases{
-        {"add r2, r0, r3", "r0 and r3", 2},
-        {"fma r1, r2, r5, r8", "r2, r5 and r8", 3},
-        {"setp.eq.u32 p0, r0, r3", "r0 and r3", 2},
+        {"add r1, r0, r2", "r0 and r2", 2},
+        {"fma r1, r0, r2, r4", "r0, r2 and r4", 3},
+        {"setp.eq.u32 p0, r0, r2", "r0 and r2", 2},
     };
     const auto mentions = [](const std::string& message, const std::string& where, const std::string& registers) {
         return message.rfind(where, 0) == 0 && message.find(": malformed instruction '") != std::string::npos &&
@@ -997,7 +997,7 @@ TEST(Rf, same_bank_sources) {
             // The same line compiled for a profile whose banks part its sources, restamped for one
             // whose banks do not, at each read window.
             auto loose = tight;
-            loose.rf_banks = 4;
+            loose.rf_banks = 6;
             auto program = qtx_program(source, loose);
             program.profile_fingerprint = nanosm::device_profile_fingerprint(tight);
             auto kernel = nanosm::assemble_asm(nanosm::emit_asm(qtx_program(source, loose)), loose);
@@ -1017,9 +1017,9 @@ TEST(Rf, same_bank_sources) {
         }
     }
     // Uniform operands are no RF reads: these numbers would share a bank as vector registers.
-    for (const std::string line : {"atom.add.uni r1, [ur3], ur6", "mbar.init [ur3], ur6",
-             "mbar.arrive.expect_tx [ur3], ur6", "mbar.test_wait p0, [ur3], ur6", "mbar.try_wait p0, [ur3], ur6",
-             "mma.async.m64n64k8 [ur0], [ur3], [ur6]", "acc.st [ur0, 64], r3"}) {
+    for (const std::string line : {"atom.add.uni r1, [ur2], ur4", "mbar.init [ur2], ur4",
+             "mbar.arrive.expect_tx [ur2], ur4", "mbar.test_wait p0, [ur2], ur4", "mbar.try_wait p0, [ur2], ur4",
+             "mma.async.m64n64k8 [ur0], [ur2], [ur4]", "acc.st [ur0, 64], r2"}) {
         (void)nanosm::assemble_asm(nanosm::emit_asm(qtx_program(line + "\nhalt\n", profile)), profile);
     }
     // The same register in several operand slots is one read.
@@ -1354,16 +1354,16 @@ TEST(Rf, async_reader_gets_a_bubble) {
     const auto& profile = canonical_profile();
     const uint32_t stream = 12;
     std::string addis;
-    for (uint32_t i = 0; i < stream; ++i) addis += "addi r1, r27, " + std::to_string(i) + "\n";
+    for (uint32_t i = 0; i < stream; ++i) addis += "addi r1, r24, " + std::to_string(i) + "\n";
     auto machine = debug_machine(profile, R"(
         umov ur2, 0
         umov ur3, 0
-        mov r28, 7
+        mov r25, 7
         sread r0, LANE_ID
-        mov r27, 5 {pred=PT, stall=8, set=-, wait=-}
+        mov r24, 5 {pred=PT, stall=8, set=-, wait=-}
         acc.st [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
     )" + addis + R"(
-        add r4, r27, r28
+        add r4, r24, r25
         acc.ld r10, [ur2, 64] {pred=PT, stall=0, set=sb1, wait=sb0}
         halt {pred=PT, stall=0, set=-, wait=sb1}
     )");
@@ -1383,8 +1383,8 @@ TEST(Rf, async_reader_gets_a_bubble) {
         const auto first_cycle = a + 1 + i + nanosm::issue_to_sample;
         stream_reads.push_back(first_cycle < bubble ? first_cycle : first_cycle + 1);
     }
-    require_eq(rf_events(*machine, "RF read", 27), stream_reads, "the stream's reads of its bank (none in the bubble)", log);
-    require_eq(rf_events(*machine, "RF read", 28), std::vector<uint64_t>{a + 1 + stream + nanosm::issue_to_sample},
+    require_eq(rf_events(*machine, "RF read", 24), stream_reads, "the stream's reads of its bank (none in the bubble)", log);
+    require_eq(rf_events(*machine, "RF read", 25), std::vector<uint64_t>{a + 1 + stream + nanosm::issue_to_sample},
         "the add's read of the other bank (its window's first cycle)", log);
     nanosm::Instruction add;
     add.opcode = nanosm::Opcode::add;
@@ -1413,21 +1413,21 @@ TEST(Rf, async_readers_round_robin) {
         profile.lsu_store_group_lanes = 16;
         std::string setup = "sread r0, LANE_ID\naddi r9, r0, 100\n";
         for (uint32_t j = 0; j < 8; ++j) setup += "addi r" + std::to_string(18 + j) + ", r0, " + std::to_string(200 + 10 * j) + "\n";
-        setup += "shli r40, r0, 5\n"; // the stg.v8's per-lane sectors: 32 x lane
+        setup += "shli r43, r0, 5\n"; // the stg.v8's per-lane sectors: 32 x lane
         std::string stream;
         for (uint32_t pass = 0; pass < 2; ++pass) {
             for (const auto& [reg, imm] : std::vector<std::pair<uint32_t, uint32_t>>{{1, 1}, {2, 2}, {4, 3}, {5, 4},
                      {7, 5}, {8, 6}, {10, 7}, {11, 8}, {13, 9}, {14, 10}, {16, 11}, {17, 12}}) {
-                stream += "addi r" + std::to_string(reg) + ", r27, " + std::to_string(imm) + "\n";
+                stream += "addi r" + std::to_string(reg) + ", r30, " + std::to_string(imm) + "\n";
             }
         }
         auto machine = debug_machine(profile, R"(
             umov ur2, 0
             umov ur3, 0
         )" + setup + R"(
-            mov r27, 5 {pred=PT, stall=8, set=-, wait=-}
+            mov r30, 5 {pred=PT, stall=8, set=-, wait=-}
             acc.st [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
-            stg.v8 [r40], r18 {pred=PT, stall=0, set=sb2, wait=-}
+            stg.v8 [r43], r18 {pred=PT, stall=0, set=sb2, wait=-}
         )" + stream + R"(
             acc.ld r50, [ur2, 64] {pred=PT, stall=0, set=sb3, wait=sb0}
             halt {pred=PT, stall=0, set=-, wait=sb2|sb3}
@@ -1443,7 +1443,7 @@ TEST(Rf, async_readers_round_robin) {
         require_eq(last_rf_read(*machine, 18), denied + 2 * lead, "the LSU's read (the next bubble)", log);
         std::vector<uint64_t> issues;
         for (uint32_t i = 0; i < 24; ++i) issues.push_back(issued_at(*machine, (16 + i) * 8).at(0));
-        require_reads_in_windows(*machine, profile, 27, issues, log);
+        require_reads_in_windows(*machine, profile, 30, issues, log);
         require_lanes(*machine, 50, [](uint32_t lane) { return lane; }, "tmem data (acc.st -> acc.ld)");
         stg_data(*machine);
         check_read_capacity(*machine, profile);
@@ -1454,16 +1454,16 @@ TEST(Rf, async_readers_round_robin) {
         for (uint32_t j = 1; j < 8; ++j) setup += "addi r" + std::to_string(j) + ", r0, " + std::to_string(10 * j) + "\n";
         for (uint32_t j = 0; j < 8; ++j) setup += "addi r" + std::to_string(9 + j) + ", r0, " + std::to_string(100 + 10 * j) + "\n";
         for (uint32_t j = 0; j < 8; ++j) setup += "addi r" + std::to_string(18 + j) + ", r0, " + std::to_string(200 + 10 * j) + "\n";
-        setup += "shli r40, r0, 5\n"; // the stg.v8's per-lane sectors: 32 x lane
+        setup += "shli r43, r0, 5\n"; // the stg.v8's per-lane sectors: 32 x lane
         std::string pressure;
-        for (uint32_t i = 0; i < 60; ++i) pressure += "addi r41, r27, " + std::to_string(i) + "\n";
+        for (uint32_t i = 0; i < 60; ++i) pressure += "addi r41, r30, " + std::to_string(i) + "\n";
         auto machine = debug_machine(profile, R"(
             umov ur2, 0
             umov ur3, 0
         )" + setup + R"(
-            mov r27, 5 {pred=PT, stall=8, set=-, wait=-}
+            mov r30, 5 {pred=PT, stall=8, set=-, wait=-}
             acc.st.v8 [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
-            stg.v8 [r40], r18 {pred=PT, stall=0, set=sb2, wait=-}
+            stg.v8 [r43], r18 {pred=PT, stall=0, set=sb2, wait=-}
         )" + pressure + R"(
             acc.ld.v8 r50, [ur2, 64] {pred=PT, stall=0, set=sb3, wait=sb0}
             halt {pred=PT, stall=0, set=-, wait=sb2|sb3}
@@ -1475,7 +1475,7 @@ TEST(Rf, async_readers_round_robin) {
         const auto t = nanosm::issue_to_dispatch(profile);
         std::vector<uint64_t> issues;
         for (uint32_t i = 0; i < 60; ++i) issues.push_back(issued_at(*machine, (acc_st + 2 + i) * 8).at(0));
-        require_reads_in_windows(*machine, profile, 27, issues, log);
+        require_reads_in_windows(*machine, profile, 30, issues, log);
         nanosm::Instruction addi;
         addi.opcode = nanosm::Opcode::addi;
         auto results = issues;
@@ -1515,15 +1515,16 @@ TEST(Rf, async_writer_under_a_booking_stream) {
     nanosm::Instruction mov;
     mov.opcode = nanosm::Opcode::mov;
     const auto d = nanosm::issue_to_port(mov, profile);
+    const auto b = profile.rf_banks;
     std::string stream;
-    for (uint32_t i = 0; i < 40; ++i) stream += "mov r" + std::to_string(6 + 3 * (i % 8)) + ", " + std::to_string(i) + "\n";
+    for (uint32_t i = 0; i < 40; ++i) stream += "mov r" + std::to_string(b * (1 + i % 8)) + ", " + std::to_string(i) + "\n";
     auto machine = debug_machine(profile,
-        "lds.uni r3, [ur1] {pred=PT, stall=0, set=sb0, wait=-}\n" + stream +
+        "lds.uni r0, [ur1] {pred=PT, stall=0, set=sb0, wait=-}\n" + stream +
         "halt {pred=PT, stall=0, set=-, wait=sb0}\n");
     machine->run();
     const auto log = " | issues" + issue_log(*machine);
     const auto p = issued_at(*machine, 0).at(0) + lds_shift(profile) + 2;
-    const auto written = rf_events(*machine, "RF write", 3);
+    const auto written = rf_events(*machine, "RF write", 0);
     require(written.size() == 1 && written[0] > p, "the lds.uni's result was not denied at P" + log);
     require(written[0] <= p + d + 1, "the result waited " + std::to_string(written[0] - p) +
         " cycles under the stream (bound " + std::to_string(d + 1) + ")" + log);
@@ -1532,7 +1533,7 @@ TEST(Rf, async_writer_under_a_booking_stream) {
     const auto inhibited = refusals(*machine, 0, "RF write inhibited");
     require(inhibited.size() == 1 && inhibited[0].first == p + 1 && inhibited[0].first + inhibited[0].second == written[0] + 1,
         "the stream was not refused from P + 1 through the write:" + describe(inhibited) + log);
-    require(machine->read_reg(0, 0, 3) == 0x100 && machine->read_reg(0, 0, 6 + 3 * (39 % 8)) == 39, "data");
+    require(machine->read_reg(0, 0, 0) == 0x100 && machine->read_reg(0, 0, b * (1 + 39 % 8)) == 39, "data");
 }
 
 // An acc.st.v8's beats under a stream of addis that read one of its banks every cycle: a beat's
@@ -1607,7 +1608,7 @@ TEST(Rf, sixteen_warps) {
     wait:
         mbar.try_wait p0, [ur6], 0
         @!p0 bra.uni wait
-        addi r65, r8, 1
+        addi r63, r8, 1
         halt
     )", profile), std::move(launch), {.timeline = true});
     machine.run();
@@ -1620,7 +1621,7 @@ TEST(Rf, sixteen_warps) {
         const auto where = "warp " + std::to_string(warp) + " data";
         require_lanes(machine, 10, [&](uint32_t lane) { return 16 * warp + lane; }, where + ": THREAD_ID", warp);
         require_lanes(machine, 8, warp + 100, where + ": the lds behind its own sts", warp);
-        require_lanes(machine, 65, warp + 101, where + ": the addi after the barrier", warp);
+        require_lanes(machine, 63, warp + 101, where + ": the addi after the barrier", warp);
         require_lanes(shmem_lanes(machine, 1024 + 64 * warp), warp + 100, where + ": the sts");
         require(machine.read_ureg(warp, 0) == warp && machine.read_ureg(warp, 6) == 4096,
             "warp " + std::to_string(warp) + " uniform registers");

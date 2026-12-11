@@ -311,16 +311,19 @@ bool all_equal(const std::vector<int64_t>& values, int64_t expected) {
 // their issue, rotating over that many destination registers of `bank`.
 constexpr uint32_t booking_latency = 24;
 
-constexpr uint32_t booking_horizon = 1 + 2 + booking_latency; // issue register + RF read + latency
-
 void with_long_bookings(nanosm::DeviceProfile& config) {
     config.timing.fadd = booking_latency;
 }
 
-std::string booking_stream(uint32_t bank, uint32_t count) {
+uint32_t booking_horizon(const nanosm::DeviceProfile& config) {
+    return nanosm::issue_to_operands(config) + booking_latency;
+}
+
+std::string booking_stream(const nanosm::DeviceProfile& config, uint32_t bank, uint32_t count) {
+    const auto horizon = booking_horizon(config);
     std::string text;
     for (uint32_t i = 0; i < count; ++i) {
-        text += "fadd r" + std::to_string(bank + 3 * (i % booking_horizon)) + ", r1, r1\n";
+        text += "fadd r" + std::to_string(bank + config.rf_banks * (i % horizon)) + ", r1, r1\n";
     }
     return text;
 }
@@ -732,7 +735,7 @@ TEST(Lsu, lsu_backpressure_chain) {
             mov r32, 0
             addi r32, r32, 0
         )";
-        if (storm) text += booking_stream(0, 500);
+        if (storm) text += booking_stream(config, 0, 500);
         text += "halt\n";
         nanosm::Machine machine(config, compile(text, config), std::move(launch));
         bool linked = false;
@@ -753,10 +756,11 @@ TEST(Lsu, lsu_backpressure_chain) {
         return std::make_tuple(linked, machine.trace().summary());
     };
     const auto [linked, summary] = run(true);
-    require(summary.lsu_rf_write_wait_cycles >= 2 * booking_horizon,
+    const auto horizon = booking_horizon(canonical_profile());
+    require(summary.lsu_rf_write_wait_cycles >= 2 * horizon,
         "the RF write port was never the blocked link (" + std::to_string(summary.lsu_rf_write_wait_cycles) + " wait cycles)");
-    // Twenty-four writes go to bank 0, each waiting out at most one horizon of old bookings.
-    require(summary.lsu_rf_write_wait_cycles <= 24 * (booking_horizon + 1), "a load group waited past the booking horizon");
+    // Each bank-0 write waits out at most one horizon of old bookings.
+    require(summary.lsu_rf_write_wait_cycles <= 33 * (horizon + 1), "a load group waited past the booking horizon");
     require(summary.lsu_ingress_full_cycles != 0, "return-ready never dropped (ingress FIFO never full)");
     require(summary.lsu_request_wait_cycles != 0, "request-ready never dropped");
     require(summary.lsu_no_slot_cycles != 0, "the next ldg never waited at the queue's head for a slot");
@@ -1277,18 +1281,18 @@ TEST(Lsu, writer_of_an_ldg_v8_address_waits_on_the_read_depbar) {
 // data the cycle after.
 TEST(Lsu, stg_registers_in_one_bank) {
     const auto& profile = canonical_profile();
-    const auto program = qtx_program("stg [r3 + 64], r6\nhalt\n", profile);
+    const auto program = qtx_program("stg [r0 + 64], r6\nhalt\n", profile);
     require(program.copies == 0 && program.warnings.empty(), "qtxc copied a stg's register into another bank");
     auto machine = gmem_debug_machine(profile, R"(
-        sread r3, LANE_ID
+        sread r0, LANE_ID
         mov r6, 9
-        shli r3, r3, 2
-        stg [r3 + 64], r6 {pred=PT, stall=0, set=sb0, read=sb1, wait=-}
+        shli r0, r0, 2
+        stg [r0 + 64], r6 {pred=PT, stall=0, set=sb0, read=sb1, wait=-}
         halt {pred=PT, stall=0, set=-, wait=sb0|sb1}
     )");
     machine->run();
     const auto i = issued_at(*machine, 3 * 8).at(0);
-    const auto address = rf_events(*machine, "RF read", 3);
+    const auto address = rf_events(*machine, "RF read", 0);
     const auto data = rf_events(*machine, "RF read", 6);
     require(std::count(address.begin(), address.end(), i + 2) == 1 && std::count(data.begin(), data.end(), i + 3) == 1,
         "the command slot did not read the address first and the data the cycle after" + issue_log(*machine));

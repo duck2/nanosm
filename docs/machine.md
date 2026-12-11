@@ -90,7 +90,7 @@ different cycles of its window, and the unit starts at the same cycle whichever 
 ```
  cycle                  0       1        2      3      4      5
  add r4, r0, r1         issue   r0, r1   .      .      .      operands at the ALU
- fma r5, r0, r3, r6     issue   r0       r3     r6     .      operands at the FPU   (three in bank 0)
+ fma r5, r0, r2, r4     issue   r0       r2     r4     .      operands at the FPU   (three in bank 0)
 ```
 
 Issue books the cycles: each read takes the earliest cycle of the window its bank has free,

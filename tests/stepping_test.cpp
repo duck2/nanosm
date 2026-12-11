@@ -565,7 +565,7 @@ OneToOneRun run_one_to_one_depbar() {
         profile.shmem_read_latency_cycles + 1 + profile.rf_write_depth_cycles;
     const auto pad = completion_cycle - lds_issue - 1;
     std::string body = "umov ur0, 0\nlds.uni r1, [ur0] {pred=PT, stall=0, set=sb0, wait=-}\n";
-    for (uint64_t i = 0; i < pad; ++i) body += "mov r5, 7\n";
+    for (uint64_t i = 0; i < pad; ++i) body += "mov r6, 7\n";
     body += "ldg r3, [r0] {pred=PT, stall=0, set=sb0, wait=-}\nhalt {pred=PT, stall=0, set=-, wait=sb0}\n";
     auto launch = launch_warps(1);
     write_u32(image_bytes(launch.test_shmem, 64), 0, 0xabcd);

@@ -123,10 +123,7 @@
 ; eight neighbours), %max / %denom its running max and denominator.
 ; The loops keep their chains apart (eight running maxima, separate pack
 ; registers, the loop count first) because qtxc issues in the order written
-; and a dependent float op is 9 cycles behind its producer. %scale_b,
-; %max_b, %alpha_b and %inv_b are second copies of a value, made before a
-; loop: where qtxc warned that it would copy inside the loop (two sources
-; in one register-file bank), the loop reads the second copy instead.
+; and a dependent float op is 11 cycles behind its producer.
 ; Uniform registers: %s_rows this warp's 16 score rows in tmem, %o_rows the
 ; same rows of O, %s_end / %o_end their ends; %walk the tmem pointer the
 ; column loops walk, eight columns a step; %block the key block (the block
@@ -218,10 +215,6 @@ ROW_MAX:
         mov   %block_sum, 0
         umov  %walk, %s_rows
         addi  %chunk, %p_row, 0    ; chunk zero of this row, unshuffled
-        addi  %scale_a, %scale, 0
-        addi  %scale_b, %scale, 0
-        addi  %max_a, %new_max, 0
-        addi  %max_b, %new_max, 0
 
 ; Pass 2: 2^(score - max), the fp32 row sum (the reference's order: pairs,
 ; pairs of pairs, then into the block sum), and P as packed halves in the
@@ -236,22 +229,22 @@ MAKE_P:
         xori  %pa2, %pa0, 8
         xori  %pa3, %pa0, 12
         addi  %chunk, %chunk, 16
-        fmul  %col0, %col0, %scale_a
-        fmul  %col1, %col1, %scale_a
-        fmul  %col2, %col2, %scale_b
-        fmul  %col3, %col3, %scale_a
-        fmul  %col4, %col4, %scale_a
-        fmul  %col5, %col5, %scale_b
-        fmul  %col6, %col6, %scale_a
-        fmul  %col7, %col7, %scale_a
-        fsub  %col0, %col0, %max_a
-        fsub  %col1, %col1, %max_a
-        fsub  %col2, %col2, %max_b
-        fsub  %col3, %col3, %max_a
-        fsub  %col4, %col4, %max_a
-        fsub  %col5, %col5, %max_b
-        fsub  %col6, %col6, %max_a
-        fsub  %col7, %col7, %max_a
+        fmul  %col0, %col0, %scale
+        fmul  %col1, %col1, %scale
+        fmul  %col2, %col2, %scale
+        fmul  %col3, %col3, %scale
+        fmul  %col4, %col4, %scale
+        fmul  %col5, %col5, %scale
+        fmul  %col6, %col6, %scale
+        fmul  %col7, %col7, %scale
+        fsub  %col0, %col0, %new_max
+        fsub  %col1, %col1, %new_max
+        fsub  %col2, %col2, %new_max
+        fsub  %col3, %col3, %new_max
+        fsub  %col4, %col4, %new_max
+        fsub  %col5, %col5, %new_max
+        fsub  %col6, %col6, %new_max
+        fsub  %col7, %col7, %new_max
         ex2   %col0, %col0
         ex2   %col1, %col1
         ex2   %col2, %col2
@@ -294,18 +287,16 @@ O_PREVIOUS_WAIT:
         mbar.try_wait p1, [%o_done], %prev_parity
 @!p1    bra.uni O_PREVIOUS_WAIT
         umov  %walk, %o_rows
-        addi  %alpha_a, %alpha, 0
-        addi  %alpha_b, %alpha, 0
 CORRECT_O:
         acc.ld.v8 %col0, [%walk, O.row_words]
-        fmul  %col0, %col0, %alpha_a
-        fmul  %col1, %col1, %alpha_a
-        fmul  %col2, %col2, %alpha_b
-        fmul  %col3, %col3, %alpha_a
-        fmul  %col4, %col4, %alpha_a
-        fmul  %col5, %col5, %alpha_b
-        fmul  %col6, %col6, %alpha_a
-        fmul  %col7, %col7, %alpha_a
+        fmul  %col0, %col0, %alpha
+        fmul  %col1, %col1, %alpha
+        fmul  %col2, %col2, %alpha
+        fmul  %col3, %col3, %alpha
+        fmul  %col4, %col4, %alpha
+        fmul  %col5, %col5, %alpha
+        fmul  %col6, %col6, %alpha
+        fmul  %col7, %col7, %alpha
         acc.st.v8 [%walk, O.row_words], %col0
         uaddi %walk, %walk, 8
         usetp.lt.u32 p2, %walk, %o_end
@@ -328,8 +319,6 @@ OUTPUT_WAIT:
         mbar.try_wait p1, [%o_done], 1 ; the commit after O(t,1)
 @!p1    bra.uni OUTPUT_WAIT
         rcp   %inv, %denom
-        addi  %inv_a, %inv, 0
-        addi  %inv_b, %inv, 0
         umov  %walk, %o_rows
         shli  %out_chunk, %row, log2(OSTAGE.row_bytes)
         addi  %out_chunk, %out_chunk, OSTAGE ; chunk zero of this row, unshuffled
@@ -346,14 +335,14 @@ NORMALIZE:
         xori  %oa6, %oa0, 24       ; col c+6
         xori  %oa7, %oa0, 28       ; col c+7
         addi  %out_chunk, %out_chunk, 32
-        fmul  %col0, %col0, %inv_a
-        fmul  %col1, %col1, %inv_a
-        fmul  %col2, %col2, %inv_b
-        fmul  %col3, %col3, %inv_a
-        fmul  %col4, %col4, %inv_a
-        fmul  %col5, %col5, %inv_b
-        fmul  %col6, %col6, %inv_a
-        fmul  %col7, %col7, %inv_a
+        fmul  %col0, %col0, %inv
+        fmul  %col1, %col1, %inv
+        fmul  %col2, %col2, %inv
+        fmul  %col3, %col3, %inv
+        fmul  %col4, %col4, %inv
+        fmul  %col5, %col5, %inv
+        fmul  %col6, %col6, %inv
+        fmul  %col7, %col7, %inv
         sts   [%oa0], %col0
         sts   [%oa1], %col1
         sts   [%oa2], %col2

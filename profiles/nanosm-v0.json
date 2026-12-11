@@ -2,8 +2,8 @@
   "name": "nanosm-v0",
   "lanes": 16,
   "rf": {
-    "banks": 3,
-    "rows_per_bank": 352,
+    "banks": 2,
+    "rows_per_bank": 512,
     "read_ports_per_bank": 1,
     "write_ports_per_bank": 1,
     "read_latency_cycles": 2,

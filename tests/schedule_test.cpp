@@ -317,7 +317,7 @@ TEST(Schedule, pre_loop_ex2_paid_outside_loop) {
 // sanitizer PANIC.
 TEST(Schedule, forced_register_reuse_across_bra_uni) {
     auto small = canonical_profile();
-    small.rf_rows_per_bank = 2;
+    small.rf_rows_per_bank = 3;
 
     // (a) Load destination reused across bra.uni while load is in flight.
     {

@@ -38,8 +38,7 @@ struct DeviceProfile {
     // Rows of one RF bank. A row holds one lane-wide register (lanes x 4 bytes). A launch fits
     // when its warps x the kernel's rows in each bank fit.
     uint32_t rf_rows_per_bank = 0;
-    // Distinct registers one bank serves per cycle. An instruction's distinct sources in one
-    // bank, read in its one round, may not exceed it.
+    // Distinct registers one bank serves per cycle. Must be 1 with the read window.
     uint32_t rf_read_ports_per_bank = 0;
     uint32_t rf_write_ports_per_bank = 0;
     // Register stages from a read's address sample to its operand at the RF output.

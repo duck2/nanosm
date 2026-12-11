@@ -38,8 +38,8 @@ cycle (`docs/machine.md`, "Issue's loop").
 
 | field | canonical | what it is |
 |---|---|---|
-| `rf.banks` | 3 | banks of the vector register file; register `r` is in bank `r mod rf.banks`, and a bank reads one register a cycle |
-| `rf.rows_per_bank` | 352 | rows per bank, one lane-wide register each. A warp gets `banks x rows_per_bank / warps` registers, at most 256: 66 at sixteen warps, 132 at eight |
+| `rf.banks` | 2 | banks of the vector register file; register `r` is in bank `r mod rf.banks`, and a bank reads one register a cycle |
+| `rf.rows_per_bank` | 512 | rows per bank, one lane-wide register each. A warp gets `banks x rows_per_bank / warps` registers, at most 256: 64 at sixteen warps, 128 at eight |
 | `rf.read_ports_per_bank` | 1 | distinct registers one bank serves per cycle. It must be 1 |
 | `rf.write_ports_per_bank` | 1 | writes one bank takes per cycle |
 | `rf.read_latency_cycles` | 2 | from a read's address to its value |

@@ -279,7 +279,7 @@ class Launch:
     @property
     def warnings(self) -> list[str]:
         """What qtxc said while compiling the kernel (a copy it inserted where
-        two sources share a register-file bank)."""
+        an instruction's sources exceed a bank's read window)."""
         return list(self._info.get("warnings", []))
 
     def register(self, name: str) -> str:

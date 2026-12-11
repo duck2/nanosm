@@ -642,10 +642,10 @@ TEST(Shmem, probe_behind_own_sts) {
             sread r1, LANE_ID
             xori r2, r1, 15
             shli r2, r2, 6
-            mov r6, )" + std::to_string(new_low) + R"(
+            mov r7, )" + std::to_string(new_low) + R"(
             umov ur4, 6144
             mov r9, 0
-            sts [r2 + 6144], r6 {pred=PT, stall=0, set=sb0, wait=-}
+            sts [r2 + 6144], r7 {pred=PT, stall=0, set=sb0, wait=-}
             mbar.test_wait p0, [ur4], 0
             bra.uni done {pred=!p0, stall=0, set=-, wait=-}
             mov r9, 1
@@ -843,8 +843,8 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
             shli r1, r1, 2
             shli r2, r2, 6
             add r1, r1, r2
-            mov r5, 0x222
-            sts [r1 + 3072], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            mov r6, 0x222
+            sts [r1 + 3072], r6 {pred=PT, stall=0, set=sb0, wait=-}
             fence.sh
             mov r9, 1
             halt {pred=PT, stall=0, set=-, wait=sb0}
@@ -1194,18 +1194,18 @@ TEST(Shmem, write_side_keeps_a_warps_order) {
 // the collect stage reads the two one after the other, and the store is granted a cycle later.
 TEST(Shmem, sts_registers_in_one_bank) {
     const auto& profile = canonical_profile();
-    const auto program = qtx_program("sts [r3 + 64], r6\nhalt\n", profile);
+    const auto program = qtx_program("sts [r0 + 64], r6\nhalt\n", profile);
     require(program.copies == 0 && program.warnings.empty(), "qtxc copied an sts's register into another bank");
     auto machine = debug_machine(profile, R"(
-        sread r3, LANE_ID
+        sread r0, LANE_ID
         mov r6, 9
-        shli r3, r3, 2
-        sts [r3 + 64], r6 {pred=PT, stall=0, set=sb0, wait=-}
+        shli r0, r0, 2
+        sts [r0 + 64], r6 {pred=PT, stall=0, set=sb0, wait=-}
         halt {pred=PT, stall=0, set=-, wait=sb0}
     )");
     machine->run();
     const auto i = issued_at(*machine, 3 * 8).at(0);
-    const auto address = rf_events(*machine, "RF read", 3);
+    const auto address = rf_events(*machine, "RF read", 0);
     const auto data = rf_events(*machine, "RF read", 6);
     require(std::count(address.begin(), address.end(), i + 2) == 1 && std::count(data.begin(), data.end(), i + 3) == 1,
         "the collect stage did not read the address and the data one after the other" + issue_log(*machine));

@@ -436,30 +436,32 @@ TEST(Urf, r2ur_reads_through_the_window) {
     nanosm::validate_device_profile(padded);
     for (const auto& profile : {canonical_profile(), padded}) {
         const auto what = "uniform port at " + std::to_string(profile.urf_issue_to_port_cycles) + ": ";
-        // (r2ur's instruction index, its source, its destination, the window cycle it books)
-        const std::vector<std::array<uint32_t, 4>> cases{{5, 0, 1, 1}, {9, 6, 2, 2}, {13, 9, 3, 3}};
-        auto machine = debug_machine(profile, R"(
-            mov r0, 11
-            mov r3, 22
-            mov r6, 33
-            mov r9, 44
-            nop {pred=PT, stall=16, set=-, wait=-}
-            r2ur ur1, r0
-            umov ur5, 1
-            nop {pred=PT, stall=16, set=-, wait=-}
-            add r20, r0, r3
-            r2ur ur2, r6
-            umov ur6, 2
-            nop {pred=PT, stall=16, set=-, wait=-}
-            fma r21, r0, r3, r6
-            r2ur ur3, r9
-            umov ur7, 3
-            halt
-        )");
+        const auto b = profile.rf_banks;
+        const auto reg = [&](uint32_t k) { return "r" + std::to_string(k * b); };
+        // (r2ur's instruction index, its bank-0 source index, its destination, the window cycle it books)
+        const std::vector<std::array<uint32_t, 4>> cases{{5, 0, 1, 1}, {9, 2, 2, 2}, {13, 3, 3, 3}};
+        auto machine = debug_machine(profile,
+            "mov " + reg(0) + ", 11\n"
+            "mov " + reg(1) + ", 22\n"
+            "mov " + reg(2) + ", 33\n"
+            "mov " + reg(3) + ", 44\n"
+            "nop {pred=PT, stall=16, set=-, wait=-}\n"
+            "r2ur ur1, " + reg(0) + "\n"
+            "umov ur5, 1\n"
+            "nop {pred=PT, stall=16, set=-, wait=-}\n"
+            "add r20, " + reg(0) + ", " + reg(1) + "\n"
+            "r2ur ur2, " + reg(2) + "\n"
+            "umov ur6, 2\n"
+            "nop {pred=PT, stall=16, set=-, wait=-}\n"
+            "fma r21, " + reg(0) + ", " + reg(1) + ", " + reg(2) + "\n"
+            "r2ur ur3, " + reg(3) + "\n"
+            "umov ur7, 3\n"
+            "halt\n");
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
         const auto writes = ur_writes(*machine);
-        for (const auto& [index, source, dst, window_cycle] : cases) {
+        for (const auto& [index, k, dst, window_cycle] : cases) {
+            const auto source = k * b;
             const auto issue = issued_at(*machine, 8 * index).at(0);
             const auto of = what + "r2ur ur" + std::to_string(dst) + ": ";
             std::vector<uint64_t> reads;
@@ -469,9 +471,9 @@ TEST(Urf, r2ur_reads_through_the_window) {
             require_eq(reads, std::vector<uint64_t>{issue + window_cycle}, of + "its register's read", log);
             const auto written = std::find_if(writes.begin(), writes.end(), [&](const auto& write) { return write.reg == dst; });
             require(written != writes.end() && written->cycle == issue + nanosm::issue_to_urf_port(profile) &&
-                    written->value == 11 * (source / 3 + 1),
+                    written->value == 11 * (k + 1),
                 of + "its word at the URF write port" + log);
-            require(machine->read_ureg(0, dst) == 11 * (source / 3 + 1), of + "the uniform register");
+            require(machine->read_ureg(0, dst) == 11 * (k + 1), of + "the uniform register");
             require(machine->read_ureg(0, dst + 4) == dst, of + "the umov behind it");
         }
     }
