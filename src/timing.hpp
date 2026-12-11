@@ -183,6 +183,10 @@ inline constexpr uint32_t issue_to_predicate_sample = issue_to_branch_resolve;
 inline constexpr uint32_t branch_not_taken_interval = issue_to_branch_resolve + 1;
 inline constexpr uint32_t branch_taken_interval = issue_to_branch_resolve + 1 + fetch_to_issue;
 
+// A depbar counter zero in Q from z -> an instruction that waits on it issues
+// from z + this (src/machine/issue.cpp drive_depbar). A raise has no delay.
+inline constexpr uint32_t depbar_zero_to_issue = 1;
+
 // Accepted issue -> the sample of every register the instruction reads (its
 // one round). A source read later (acc.st / stg.v8 data beat by beat, the
 // shared and global memory forms' registers by their collect stage or

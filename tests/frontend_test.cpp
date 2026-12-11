@@ -263,7 +263,7 @@ TEST(FrontEnd, prefetch_through_waits) {
         )" + independent_movs(3) + "halt\n");
         const auto release = nanosm::fetch_to_issue + issue_to_shmem_grant(profile) +
             profile.shmem_port_a_depth + profile.shmem_read_latency_cycles + 1 + profile.rf_write_depth_cycles + 1;
-        check(*machine, 8, release, "depbar");
+        check(*machine, 8, release + nanosm::depbar_zero_to_issue, "depbar");
     }
     {   // A refused head: with one read queue entry the second lds.uni waits for the first.
         auto one = profile;

@@ -50,6 +50,13 @@ depbar, until it has read its registers), a
 barrier in shared memory (how warps wait for each other and for the engines), or a unit
 with no room.
 
+A wait on a depbar ends a cycle after its counter is zero. Issue does not read the
+counters: it tests one stored bit per counter (`drive_depbar` in
+`src/machine/issue.cpp`). The instruction that raises a depbar sets the bit as it issues,
+so the warp's next instruction is held from the very next cycle. A completion takes one
+cycle to bring the counter to zero and one more to clear the bit, so an instruction that
+waits for a load issues two cycles after the load's last word is written.
+
 ## From an instruction to the one that reads its result
 
 There is no bypass around the register file: a result is written into it and read back
@@ -191,14 +198,21 @@ follows the warp that issued). So the warp that issued last can run out of instr
 with sixteen warps of straight-line code the round brings a warp one packet of two
 instructions in sixteen cycles, the warp issues the two, and the pick moves on.
 
-Everything issue asks is a register: the warp's own state (stall count, depbars, a probe
-out, asleep, a branch pending), a credit count for the queue or engine it goes to (one
+Everything issue asks is a register: the warp's own state (stall count, one bit per
+depbar, a probe out, asleep, a branch pending), a credit count for the queue or engine it goes to (one
 count per queue and engine, up at issue, down when the unit frees the entry), the write
 calendar's entry for the instruction's kind and bank, and one inhibit bit per
 register-file bank that arrives a cycle after the denial it answers. Issue looks at no other unit's decision of the same
 cycle. A profile in which two of the ALU, FPU and special-function unit's write delays
 differ by exactly one cycle is refused, so that a calendar booking is never looked at in
 the cycle after it is made.
+
+What those registers are made from is part of the loop too. A depbar's bit is made from
+the counter's stored value and from issue's own raise, and from no completion of the same
+cycle (completions come from many places: every write port of the register file, the
+store acknowledgements, the memory queues, the accumulator engines). The price is that a
+clear is seen a cycle late. A raise is never late: the raise itself sets the bit, so a
+clear bit always means a counter at zero.
 
 How deep the loop is has only been mapped, never placed or routed (7-series, LUT6 levels).
 The whole loop was mapped with a round-robin pick, which the machine had before this one:

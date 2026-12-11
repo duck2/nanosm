@@ -1337,8 +1337,8 @@ TEST(Shmem, masked_off_queued_instruction_gives_back) {
         require_eq(bars.at(s + 1), std::pair<uint32_t, uint32_t>{1, 1}, "the masked-off lds's sb0 and sb2 at issue + 1");
         require_eq(bars.at(s + 2), std::pair<uint32_t, uint32_t>{0, 0},
             "the masked-off lds's sb0 and sb2 at issue + 2 (given back at issue + 1)");
-        require_eq(issued_at(*machine, 3 * 8), std::vector<uint64_t>{s + 2},
-            "the issue of the writer of the masked-off lds's address (its issue + 2)", issue_log(*machine));
+        require_eq(issued_at(*machine, 3 * 8), std::vector<uint64_t>{s + 2 + nanosm::depbar_zero_to_issue},
+            "the issue of the writer of the masked-off lds's address (the cycle after sb2 is zero)", issue_log(*machine));
         require(grant_cycles(*machine, "A-read", "simt").empty(), "the masked-off lds made an access");
     }
 }

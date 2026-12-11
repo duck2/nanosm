@@ -76,7 +76,8 @@ not an instruction: a fetch past the kernel's end reads zero words.
   issue. A read depbar is raised at issue and lowered when the last of those registers has
   been read, so a later write to them waits only for that. It must be another counter than
   the set depbar.
-- **Wait mask.** The instruction does not issue while any depbar it names is above zero.
+- **Wait mask.** The instruction does not issue while any depbar it names is above zero,
+  nor in the first cycle it is zero again (`docs/machine.md`).
 
 A worked word, from `fadd r1, r1, r1 {pred=PT, stall=9, set=-, wait=sb0}`:
 

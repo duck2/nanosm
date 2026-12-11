@@ -145,9 +145,10 @@ void Machine::rf_write_port(const FixedRfWrites& fixed, const RfWriteRequests& r
 // The RAM stage: each write port's last stage holds the write at the RAM now.
 // It lands at this cycle's clock edge (land_rf_writes, after every read of
 // the cycle). Its completion is presented now: a cleared depbar counter is 0
-// in Q from the next cycle -- the write's visibility -- so the waiting warp
-// issues then at the earliest; an async result is visible to the sanitizer
-// from the next cycle.
+// in Q from the next cycle -- the write's visibility -- and the waiting warp
+// issues the cycle after that at the earliest (issue tests the nonzero bits,
+// drive_depbar); an async result is visible to the sanitizer from the next
+// cycle.
 void Machine::rf_ram_stage(Wires& w) {
     for (const auto& pipe : rf_write_pipes_) {
         const auto& write = pipe.last();

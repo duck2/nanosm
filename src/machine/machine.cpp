@@ -277,6 +277,7 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         }
         // Per warp slot, launched or not (a slot not launched never counts).
         depbar_.build(config_.core_warps);
+        depbar_nonzero_.build(config_.core_warps);
         credits_.build(credit_kinds);
         stall_left_.build(config_.core_warps);
         // The most one warp can have counted on one depbar. An instruction
@@ -395,9 +396,10 @@ void Machine::set_driver_shuffle_seed(uint64_t seed) {
 //      (a) None through the RF, the URF or the predicate file (src/timing.hpp):
 //          a write lands at the clock edge of its RAM cycle, after every
 //          read of that cycle (READ_FIRST); no same-edge forwarding.
-//      (b) None from a completion to issue: a depbar clear, an mbar wait
-//          slot's completion (wake, immediate success, timeout), a probe's
-//          return reach issue through their registers, the next cycle.
+//      (b) None from a completion to issue: an mbar wait slot's completion
+//          (wake, immediate success, timeout) and a probe's return reach
+//          issue through their registers, the next cycle. A depbar's
+//          completion reaches issue a cycle after that (drive_depbar).
 //      (c) None into issue's admission: every question it asks reads Q
 //          (admission_refusal). A queue entry, an engine, a slot or an order
 //          freed at t is seen from t + 1 -- the credits of the queues and

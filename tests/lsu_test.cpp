@@ -471,14 +471,16 @@ TEST(Lsu, read_depbar_on_global_forms) {
     }
     const auto at = [&](uint32_t index) { return issued_at(machine, 8 * index).at(0); };
     require(bars.at(at(12))[0] == 1, "the writer of the stg.v8's data did not issue before the store completed");
-    require(at(14) == at(13) + 3 && bars.at(at(14))[2] == 1,
-        "the writer of the ldg's address did not issue three cycles after it, before its load landed");
+    const auto zero_to_issue = nanosm::depbar_zero_to_issue;
+    require(at(14) == at(13) + 3 + zero_to_issue && bars.at(at(14))[2] == 1,
+        "the writer of the ldg's address did not issue the cycle after sb3 was zero, before its load landed");
     std::optional<uint64_t> data_read; // the stg's data (r1) into the store buffer
     for (const auto& event : machine.edge_events()) {
         if (event.edge == LsuEdge::rf_read_beat && event.aux == 1) data_read = event.cycle;
     }
-    require(data_read.has_value() && *data_read > at(15) + 2 && at(16) == *data_read + 1 && bars.at(at(16))[4] == 1,
-        "the writer of the stg's data did not issue the cycle after its data read, before its store completed");
+    require(data_read.has_value() && *data_read > at(15) + 2 && at(16) == *data_read + 1 + zero_to_issue &&
+            bars.at(at(16))[4] == 1,
+        "the writer of the stg's data did not issue the cycle after sb5 was zero, before its store completed");
     for (uint8_t bar = 0; bar < 6; ++bar) require(machine.depbar_value(0, bar) == 0, "a counter left raised");
     for (uint32_t j = 0; j < 8; ++j) require_lanes(gmem_lanes(machine, 4 * j, 32), 17 + j, "stg.v8 data");
     require_lanes(gmem_lanes(machine, 2048), [](uint32_t lane) { return lane; }, "stg data");
@@ -1261,8 +1263,8 @@ TEST(Lsu, writer_of_an_ldg_v8_address_waits_on_the_read_depbar) {
     for (const auto& event : machine->edge_events()) {
         if (event.edge == LsuEdge::rf_write_beat) first_write = std::min(first_write, event.cycle);
     }
-    require(writer == loaded + 3 && writer < first_write,
-        "the writer of the address did not issue three cycles after the ldg.v8, before its data came back" +
+    require(writer == loaded + 3 + nanosm::depbar_zero_to_issue && writer < first_write,
+        "the writer of the address did not issue the cycle after the read depbar was zero, before its data came back" +
             issue_log(*machine));
     require_lanes(*machine, 0, [](uint32_t lane) { return 32 * lane + 512; }, "the addi");
     for (uint32_t j = 0; j < 8; ++j) {

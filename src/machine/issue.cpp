@@ -14,10 +14,10 @@ namespace nanosm {
 
 namespace {
 
-// The first depbar in the instruction's wait mask that is still nonzero (Q).
-std::optional<uint8_t> depbar_wait(uint8_t wait_mask, const std::array<uint32_t, 6>& depbar) {
+// The first depbar in the instruction's wait mask whose nonzero bit is set (Q).
+std::optional<uint8_t> depbar_wait(uint8_t wait_mask, uint8_t nonzero) {
     for (uint8_t bar = 0; bar < 6; ++bar) {
-        if ((wait_mask & (1u << bar)) != 0 && depbar[bar] != 0) return bar;
+        if ((wait_mask & nonzero & (1u << bar)) != 0) return bar;
     }
     return std::nullopt;
 }
@@ -102,7 +102,8 @@ std::optional<Refusal> Machine::admission_refusal(const Warp& warp, const IssueP
 // ---- depbar: completions are recorded as they happen (the RF write
 // pipeline's RAM stage, a store's last ack (an stg's, a tma.store's), an
 // acc.st's last tmem write); drive_depbar applies them and the admission.
-// Issue reads the counters' Q: a completion presented at t is seen at t + 1.
+// Issue tests the nonzero bits (depbar_nonzero_), not the counters: a raise
+// at t blocks a waiter at t + 1, a completion at t lets it issue from t + 2.
 // depbar_after_completions is the counter's D so far (underflow and trace). ----
 
 void Machine::record_depbar_completion(
@@ -248,8 +249,8 @@ void Machine::decide_issue(Wires& w) {
 // One warp's issue attempt, on its buffer's head entry (the instruction's
 // fields and its plan -- its path, read round and write booking -- as the
 // decoder left them when its packet landed):
-//   1. metadata panics; the depbar wait, on the counters' Q (a completion
-//      presented at t is seen from t + 1); register ranges and
+//   1. metadata panics; the depbar wait, on the warp's nonzero bits (Q,
+//      drive_depbar); register ranges and
 //      the sanitizer's hazard checks against the cycles the round samples
 //      at (at every attempt: contention must not hide a missing
 //      stall);
@@ -270,8 +271,15 @@ Machine::IssueAttempt Machine::try_issue(Warp& warp, Wires& w) {
     const Instruction inst = head.instruction;
     const auto& plan = head.plan;
     panic_if_malformed(warp, inst);
-    if (const auto bar = depbar_wait(inst.control.wait_mask, depbar_.cur().at(warp.id)); bar.has_value()) {
+    if (const auto bar = depbar_wait(inst.control.wait_mask, depbar_nonzero_.cur().at(warp.id)); bar.has_value()) {
         return {false, WarpState::depbar, "sb" + std::to_string(*bar)};
+    }
+    // A check of the model, not machine logic: a clear bit is a zero counter.
+    for (uint8_t bar = 0; bar < 6; ++bar) {
+        if ((inst.control.wait_mask & (1u << bar)) != 0 && depbar_.cur().at(warp.id)[bar] != 0) {
+            throw SimError("internal: warp " + std::to_string(warp.id) + " passed its wait on sb" + std::to_string(bar) +
+                " with the counter at " + std::to_string(depbar_.cur().at(warp.id)[bar]));
+        }
     }
     check_issue_hazards(warp, inst);
     if (const auto refusal = admission_refusal(warp, plan); refusal.has_value()) {
@@ -711,9 +719,24 @@ void Machine::drive_credits(const Wires& w) {
 // depbar: next = Q - this cycle's completions + issue's admissions (the
 // depbar it sets and its read depbar: two different counters). (The
 // completions were checked for underflow when recorded.)
+// The nonzero bits, what issue tests: next = the counter's Q is nonzero, or
+// issue admits to it now. No completion is in that, so a clear is a cycle
+// late. An admission is, so a bit is never clear over a nonzero counter.
 void Machine::drive_depbar(const Wires& w) {
     const std::array<const std::optional<DepbarEvent>*, 2> admissions{
         &w.issue.depbar_admission, &w.issue.read_depbar_admission};
+    for (uint32_t warp = 0; warp < depbar_.count(); ++warp) {
+        uint8_t nonzero = 0;
+        for (uint8_t bar = 0; bar < 6; ++bar) {
+            if (depbar_.cur()[warp][bar] != 0) nonzero = static_cast<uint8_t>(nonzero | 1u << bar);
+        }
+        for (const auto* admission : admissions) {
+            if (admission->has_value() && (*admission)->warp == warp) {
+                nonzero = static_cast<uint8_t>(nonzero | 1u << (*admission)->bar);
+            }
+        }
+        if (nonzero != depbar_nonzero_.cur()[warp]) depbar_nonzero_.set_next(warp, nonzero, "drive_depbar");
+    }
     if (w.depbar_completions.empty() && !admissions[0]->has_value() && !admissions[1]->has_value()) return;
     // (One calculation per warp: its counters' next values together.)
     std::vector<uint8_t> touched(depbar_.count(), 0);

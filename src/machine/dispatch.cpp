@@ -196,8 +196,9 @@ void Machine::sample_newest(MemoryQueue queue, Wires& w) {
 
 // An lds, sts, ldg, stg, ldg.v8 or stg.v8 whose write mask turned every
 // active lane off: no register read and no access. Its depbar and its read
-// depbar are decremented now (a waiting instruction sees them zero from the
-// next cycle, issue + 2); a load's destination keeps every lane's old value
+// depbar are decremented now (the counters are zero from the next cycle,
+// issue + 2, and a waiting instruction issues from issue + 3); a load's
+// destination keeps every lane's old value
 // and is not in flight from then on; its source registers are no longer read;
 // its queue entry (and a shared-memory access's warp counts,
 // drive_shmem_counts) is given back at this edge. Only a write mask can leave

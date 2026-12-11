@@ -564,7 +564,8 @@ TEST(Rf, helper_contract) {
             require_eq(landed.at(7), std::vector<uint64_t>{port + wd}, name + "landed (port + Wd)");
             require(sb0.at(port + wd) == 1 && sb0.at(port + wd + 1) == 0,
                 name + "the depbar did not clear at the visibility (W + Wd + 1)");
-            require_eq(issue(15), port + wd + 1, name + "the waiting add's issue (at the visibility)", log);
+            require_eq(issue(15), port + wd + 1 + nanosm::depbar_zero_to_issue,
+                name + "the waiting add's issue (the cycle after the visibility)", log);
             require(port + wd + 1 - i >= floor, name + "visible before the floor");
         }
 
@@ -601,7 +602,8 @@ TEST(Rf, helper_contract) {
                 name + "not presented at the RF port after the pipeline stage" + log);
             require(landed.at(11).size() == 2 && landed.at(11).back() == port + wd,
                 name + "did not land at port + Wd (after the mov's 77)");
-            require_eq(issue(14), port + wd + 1, name + "the waiting add's issue (at the visibility)", log);
+            require_eq(issue(14), port + wd + 1 + nanosm::depbar_zero_to_issue,
+                name + "the waiting add's issue (the cycle after the visibility)", log);
             require(port + wd + 1 - i >= floor, name + "visible before the floor");
         }
         require(machine->read_reg(0, 5, 3) == 12 && machine->read_reg(0, 5, 7) == 0x100 + 64 + 5 &&

@@ -127,8 +127,8 @@ uniform register.
 - The machine has one `acc.ld` engine and one `acc.st` engine. Each moves one column of 16
   words a cycle. An `acc.ld.v8` holds its engine for 8 cycles; an `acc.st.v8` holds its
   own until its last column is in tensor memory, 12. In the example, an
-  `acc.ld.v8` issued at cycle 1356 read tensor memory at 1362 .. 1369. Its depbar came
-  down at 1373, and the `stg.v8` that reads its registers issued at 1374.
+  `acc.ld.v8` issued at cycle 1357 read tensor memory at 1363 .. 1370. Its depbar came
+  down at 1374, and the `stg.v8` that reads its registers issued at 1376.
 
 ## Order and waiting
 
@@ -208,7 +208,7 @@ after a batch of commands, not after each. Measured in the example, two `m32n64k
  1186  mma.commit issues (it had waited for that place in the queue)
  1307  second command's last round       1309  its operands read
  1321  last result in tensor memory      1322  the commit's arrival (7 cycles in the barrier engine)
- 1330  the waiting warp wakes            1356  first acc.ld.v8
+ 1330  the waiting warp wakes            1357  first acc.ld.v8
 ```
 
 ## Operands into shared memory
@@ -420,11 +420,11 @@ with launch.run() as result:
 
 ```
 $ python -B -m nanosm docs/examples/tensor-core/matmul.launch.py
-matmul ok in 3542 cycles
+matmul ok in 3545 cycles
 ...                                  (the run summary; its tensor-core line:)
 mma: commands=2 input_steps=256 result_steps=256 shmem_rounds=272 a_block_reads=16 recurrence_stalls=0
 ```
 
-Of the 3,542 cycles, the tensor core is busy from 1036 to 1321. Before that, B's 2 KiB and
+Of the 3,545 cycles, the tensor core is busy from 1036 to 1321. Before that, B's 2 KiB and
 A's 1 KiB come in over the bus: B had landed by cycle 1015. After it, C's 8 KiB
-goes out, and the warp halts at 3541. The bus moves 4 bytes a cycle (`docs/profile.md`).
+goes out, and the warp halts at 3544. The bus moves 4 bytes a cycle (`docs/profile.md`).

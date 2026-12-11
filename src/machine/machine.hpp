@@ -235,10 +235,10 @@ struct BufferedInstruction {
 // stages). It enters when it is PRESENTED at the port -- a fixed result
 // at the cycle it booked, an async writer's at its grant -- and is at the
 // RAM in the last stage, where it lands at the clock edge (src/timing.hpp).
-// A load's last write counts its depbar down there (the waiting warp sees
-// it from the next cycle, the write's visibility); an async result's
-// registers become visible to the sanitizer then too (a fixed result's
-// visibility is known at its issue).
+// A load's last write counts its depbar down there (the counter is zero from
+// the next cycle, the write's visibility, and the waiting warp issues from
+// the cycle after that); an async result's registers become visible to the
+// sanitizer then too (a fixed result's visibility is known at its issue).
 struct RfWrite {
     uint32_t warp = 0;
     uint8_t reg = 0;
@@ -489,8 +489,12 @@ public:
     // Test seams: whether each engine's one-entry mbar event register is full.
     [[nodiscard]] bool tma_mbar_event_held() const { return tma_mbar_event_.cur().has_value(); }
     [[nodiscard]] bool mma_mbar_event_held() const { return mma_mbar_event_.cur().has_value(); }
-    // Test seam (Q, between ticks): a warp's depbar counter.
+    // Test seams (Q, between ticks): a warp's depbar counter, and the bit
+    // issue tests for it.
     [[nodiscard]] uint32_t depbar_value(uint32_t warp, uint8_t bar) const { return depbar_.cur().at(warp).at(bar); }
+    [[nodiscard]] bool depbar_nonzero(uint32_t warp, uint8_t bar) const {
+        return (depbar_nonzero_.cur().at(warp) >> bar & 1u) != 0;
+    }
     // Test seams (Q, between ticks): the owner of the load buffer (0) or the
     // store buffer (1) (an LSU command id: the buffer holds its slot), its
     // valid bits and their count.
@@ -2632,6 +2636,10 @@ private:
     // (Per warp slot, core.warps; sync.mbar_wait_slots slots.)
     Regs<DepbarCounters> depbar_{clocked_,Unit::issue, "depbar counters"};
     uint32_t depbar_counter_max_ = 0;
+    // What issue tests for a wait mask: per warp slot one bit a counter.
+    // Made from the counters' Q and issue's own raise, never from a
+    // completion, so a clear is seen a cycle late (drive_depbar).
+    Regs<uint8_t> depbar_nonzero_{clocked_,Unit::issue, "depbar nonzero bits (what issue tests)"};
     // Issue's credits, one member per Credit: each at most its resource's
     // capacity (credit_capacity; 16 at the most, 5 bits). The TMA's starts
     // at 1 when the launch copy's command is in its queue at reset.
@@ -3185,8 +3193,9 @@ private:
     void reserve_write(uint32_t bank, uint32_t delay, Wires& w);
     [[nodiscard]] std::size_t write_calendar_stage(uint32_t delay) const;
 
-    // depbar: completions recorded as they happen; issue sees the counters'
-    // Q only (a completion presented at t is visible to issue at t + 1).
+    // depbar: completions recorded as they happen; issue tests the nonzero
+    // bits (depbar_nonzero_: a completion presented at t lets a waiting
+    // instruction issue from t + 2).
     void record_depbar_completion(Wires& w, uint32_t warp, uint8_t bar, const std::string& underflow);
     [[nodiscard]] uint32_t depbar_after_completions(const Wires& w, uint32_t warp, uint8_t bar) const;
     void admit_depbar(Wires& w, uint32_t warp, uint8_t bar);

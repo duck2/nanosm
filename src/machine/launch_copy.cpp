@@ -63,8 +63,13 @@ void Machine::start_launch_copy(const LaunchRecord& record) {
     credits_.poke(static_cast<std::size_t>(Credit::tma_queue), 1); // its queue slot, held from reset
     for (uint32_t warp = 0; warp < warps_.size(); ++warp) {
         auto counters = depbar_.cur().at(warp);
-        for (const auto& flag : record.flags) counters.at(flag.bar) = 1;
+        uint8_t nonzero = depbar_nonzero_.cur().at(warp);
+        for (const auto& flag : record.flags) {
+            counters.at(flag.bar) = 1;
+            nonzero = static_cast<uint8_t>(nonzero | 1u << flag.bar);
+        }
         depbar_.poke(warp, counters);
+        depbar_nonzero_.poke(warp, nonzero);
     }
     for (const auto& flag : record.flags) {
         for (uint32_t warp = 0; warp < warps_.size(); ++warp) trace_->depbar(0, warp, flag.bar, 1);
@@ -75,8 +80,9 @@ void Machine::start_launch_copy(const LaunchRecord& record) {
 // A sector of the launch copy has reached the RAM (placements are in order:
 // one sector register, one write transaction): the block's landed bytes
 // grow, and every launch flag whose cut they now reach is decremented in
-// every warp. Issue reads the counters' Q, so a waiting instruction can
-// issue from the next cycle, when the bytes are in the RAM.
+// every warp. The counters are zero in Q from the next cycle, when the bytes
+// are in the RAM, and a waiting instruction can issue from the cycle after
+// that (issue tests the nonzero bits, drive_depbar).
 void Machine::land_launch_bytes(TmaQueue& tma, const PlacementEnd& placed, Wires& w) {
     auto* found = tma.commands.find_in_slot(placed.slot, placed.command);
     if (found == nullptr || !found->launch) return;

@@ -362,8 +362,8 @@ TEST(Divergence, timing_ignores_the_write_mask) {
         const auto ldg = issues_named(machine, "ldg");
         const auto addi = issues_named(machine, "addi");
         require(ldg.size() == 1 && addi.size() == 3, "the ldg and the three addis did not issue once each");
-        require(addi[1] == ldg[0] + 2,
-            "the ldg's consumer issued " + std::to_string(addi[1] - ldg[0]) + " cycles after it (want 2)");
+        require(addi[1] == ldg[0] + 2 + nanosm::depbar_zero_to_issue,
+            "the ldg's consumer issued " + std::to_string(addi[1] - ldg[0]) + " cycles after it");
     }
     // Only the first three are compared: the two addis after them wait for depbars.
     require(issues[0].size() >= 3 && issues[1].size() >= 3 &&
@@ -577,7 +577,7 @@ DONE:   stg    [%out_ptr], %steps
     nanosm::Machine shipped_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(shipped_prog), profile), make_launch());
     shipped_machine.run(1000000);
     check_run(shipped_machine, "shipped diverge.qtx");
-    require_eq(shipped_machine.cycle(), uint64_t{6932}, "shipped kernels/diverge.qtx cycle count moved");
+    require_eq(shipped_machine.cycle(), uint64_t{6935}, "shipped kernels/diverge.qtx cycle count moved");
 
     nanosm::Machine plain_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(plain_prog), profile), make_launch());
     plain_machine.run(1000000);

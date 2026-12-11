@@ -546,10 +546,18 @@ TEST(Stepping, buffer_reuse_load_to_scalar_store) {
     }
 }
 
-// A depbar completion and an admission on one counter in one cycle: the counter takes both.
-// Padding puts an ldg that sets the depbar in the cycle an lds.uni on the same depbar
-// completes.
-TEST(Stepping, simultaneous_depbar_completion_and_admission) {
+namespace {
+
+// An lds.uni on sb0, an ldg on sb0 padded to issue in the cycle the lds.uni completes, and a
+// halt that waits on sb0. `after`: sb0's counter and the bit issue tests, after each cycle.
+struct OneToOneRun {
+    std::unique_ptr<nanosm::Machine> machine;
+    uint64_t ldg_issue = 0;
+    uint64_t halt_issue = 0;
+    std::map<uint64_t, std::pair<uint32_t, bool>> after;
+};
+
+OneToOneRun run_one_to_one_depbar() {
     const auto& profile = canonical_profile();
     const uint64_t lds_issue = nanosm::fetch_to_issue + nanosm::issue_to_urf_visible(profile) -
         nanosm::issue_register_stages;
@@ -562,23 +570,70 @@ TEST(Stepping, simultaneous_depbar_completion_and_admission) {
     auto launch = launch_warps(1);
     write_u32(image_bytes(launch.test_shmem, 64), 0, 0xabcd);
     write_u32(image_bytes(launch.gmem_image, 64), 0, 0x1234);
-    nanosm::Machine machine(profile, hand_assemble(hand_asm(profile, body), profile), std::move(launch), {.timeline = true});
-    const auto sb0_after = after_each_tick(machine, [&] { return machine.depbar_value(0, 0); });
+    OneToOneRun run;
+    run.machine = std::make_unique<nanosm::Machine>(profile, hand_assemble(hand_asm(profile, body), profile),
+        std::move(launch), nanosm::TraceOptions{.timeline = true});
+    auto& machine = *run.machine;
+    run.after = after_each_tick(machine, [&] { return std::pair{machine.depbar_value(0, 0), machine.depbar_nonzero(0, 0)}; });
+    run.ldg_issue = issued_at(machine, static_cast<uint32_t>(8 * (pad + 2))).at(0);
+    run.halt_issue = issued_at(machine, static_cast<uint32_t>(8 * (pad + 3))).at(0);
+    require(run.ldg_issue == completion_cycle, "the ldg did not issue at the lds's completion; re-derive the test");
+    return run;
+}
+
+} // namespace
+
+// A depbar completion and an admission on one counter in one cycle: the counter takes both.
+TEST(Stepping, simultaneous_depbar_completion_and_admission) {
+    const auto run = run_one_to_one_depbar();
+    const auto& machine = *run.machine;
     std::vector<std::pair<uint64_t, std::string>> sb0_events;
     for (const auto& event : events_named(machine, "depbar sb0"))
         if (event.track == 100) sb0_events.emplace_back(event.start_cycle, event.detail);
-    uint64_t ldg_issue = 0;
-    for (const auto& event : events_named(machine, "ldg"))
-        if (event.category == nanosm::TraceCategory::instruction) ldg_issue = event.start_cycle;
-    require(ldg_issue == completion_cycle, "the ldg did not issue at the lds's completion; re-derive the test");
     const auto completion = std::find(sb0_events.begin(), sb0_events.end(),
-        std::make_pair(ldg_issue, std::string("value=0")));
+        std::make_pair(run.ldg_issue, std::string("value=0")));
     require(completion != sb0_events.end(), "the lds did not complete in the ldg's issue cycle");
-    require(completion + 1 != sb0_events.end() && *(completion + 1) == std::make_pair(ldg_issue, std::string("value=1")),
+    require(completion + 1 != sb0_events.end() &&
+            *(completion + 1) == std::make_pair(run.ldg_issue, std::string("value=1")),
         "the admission did not follow the completion in the same cycle");
-    require_eq(sb0_after.at(ldg_issue), 1, "sb0 after the cycle (1 - 1 + 1)");
+    require_eq(run.after.at(run.ldg_issue).first, 1u, "sb0 after the cycle (1 - 1 + 1)");
     require_lanes(machine, 1, 0xabcd, "the first load's value");
     require_lanes(machine, 3, 0x1234, "the second load's value");
+}
+
+// The same cycle seen by a waiter: the halt behind the ldg sleeps until the ldg completes, not
+// the lds.uni, and the bit issue tests is never clear over a counter that is not zero.
+TEST(Stepping, depbar_waiter_sleeps_through_a_one_to_one_count) {
+    const auto run = run_one_to_one_depbar();
+    for (const auto& [cycle, state] : run.after) {
+        require(state.first == 0 || state.second, "sb0's bit is clear over a nonzero counter after cycle " +
+            std::to_string(cycle));
+    }
+    uint64_t zero = run.ldg_issue + 1; // the first cycle sb0's counter is zero in Q
+    while (run.after.at(zero - 1).first != 0) ++zero;
+    require(zero > run.ldg_issue + 2, "the ldg completed at once; re-derive the test");
+    require_eq(run.halt_issue, zero + nanosm::depbar_zero_to_issue, "the halt's issue (after the ldg's completion)",
+        issue_log(*run.machine));
+}
+
+// A raise from zero blocks the warp's next instruction the cycle after it. A clear is seen a
+// cycle after the counter is zero.
+TEST(Stepping, depbar_raise_is_seen_at_once_and_a_clear_a_cycle_later) {
+    const auto& profile = canonical_profile();
+    auto machine = debug_machine(profile, nanosm::assemble_asm(hand_asm(profile, R"(
+        lds.uni r20, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
+        mov r1, 1 {pred=PT, stall=0, set=-, wait=sb0}
+        halt
+    )"), profile));
+    const auto after = after_each_tick(*machine,
+        [&] { return std::pair{machine->depbar_value(0, 0), machine->depbar_nonzero(0, 0)}; });
+    const auto raise = issued_at(*machine, 0).at(0);
+    require(after.at(raise) == std::pair{1u, true}, "the bit is not set the cycle after the raise");
+    uint64_t zero = raise + 1; // the first cycle sb0's counter is zero in Q
+    while (after.at(zero - 1).first != 0) ++zero;
+    require(after.at(zero - 1).second && !after.at(zero).second, "the bit did not clear the cycle after the counter");
+    require_eq(issued_at(*machine, 8), std::vector<uint64_t>{zero + nanosm::depbar_zero_to_issue},
+        "the waiter's issue", issue_log(*machine));
 }
 
 // A full MMA queue: the next mma.async issues the cycle after the head retires.
