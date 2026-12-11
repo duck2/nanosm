@@ -754,9 +754,7 @@ TEST(Lsu, lsu_backpressure_chain) {
         // Warp 1 books RF bank 0 every cycle, booking_horizon cycles ahead
         // (a ready load buffer then waits out up to that many old bookings
         // per denial; a mov storm cannot starve it). Its first instruction
-        // waits for its own result, and in that wait warp 0 issues its
-        // loads: a warp that issues goes on issuing while it can, so a storm
-        // begun sooner would hold the loads back until it had ended.
+        // waits for its own result, so warp 0's loads issue before the storm.
         std::string text = R"(
             usread ur0, WARP_ID
             ur2r r29, ur0

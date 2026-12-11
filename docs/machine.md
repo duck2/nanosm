@@ -171,21 +171,25 @@ pipeline stage there moves a number. Issue is a loop: a warp that issues in one 
 be able to issue again in the next, so this has to close in one cycle:
 
 ```
- stored bits --> ready, per warp --> pick: last warp, else lowest ready --> winner --> next stored bits
+ stored bits --> ready, per warp --> pick: last warp, else highest ready --> winner --> next stored bits
 ```
 
 The pick: the warp that issued last issues again if it is ready. Otherwise the
-lowest-numbered ready warp does, warp 0 first. "Last" is one register, the warp of the
-most recent accepted instruction. It holds through cycles in which nothing issues. A warp
-that has halted stays in it until another warp issues (it is never ready, so the fixed
-order decides). At launch it is warp 0. Nothing ages a waiting warp: a high-numbered warp
-issues only in the cycles every lower one leaves.
+highest-numbered ready warp does. This is the order Huerta et al. ("Dissecting and
+Modeling the Architecture of Modern GPU Cores", MICRO 2025) report for NVIDIA: greedy,
+then the youngest warp, which is the highest-numbered here. "Last" is one register, the
+warp of the most recent accepted instruction. It holds through cycles in which nothing
+issues. A warp that has halted stays in it until another warp issues (it is never ready,
+so the fixed order decides). At launch it holds 0: until something has issued, warp 0 is
+tried first and the fixed order after it. Fetch brings warp 0 the first packet, so warp 0
+issues first in any case unless its first instruction has to wait. Nothing ages a waiting
+warp: a low-numbered warp issues only in the cycles every higher one leaves.
 
 Fetch does not follow the pick. It stays round robin over the warps with room in their
-instruction buffers, whichever warp issue is taking. (Huerta et al., "Dissecting and
-Modeling the Architecture of Modern GPU Cores", MICRO 2025, measure NVIDIA's issue as
-greedy and then the youngest warp, and assume a fetch that follows the warp that issued.
-Ours is greedy and then the lowest number, and its fetch does not follow.)
+instruction buffers, whichever warp issue is taking (Huerta et al. assume a fetch that
+follows the warp that issued). So the warp that issued last can run out of instructions:
+with sixteen warps of straight-line code the round brings a warp one packet of two
+instructions in sixteen cycles, the warp issues the two, and the pick moves on.
 
 Everything issue asks is a register: the warp's own state (stall count, depbars, a probe
 out, asleep, a branch pending), a credit count for the queue or engine it goes to (one
@@ -203,9 +207,10 @@ stages written by hand, each next-state bit depending on about 550 register bits
 mapping could be shallower than 4). Since then only a specimen has been mapped
 (2026-12-09): the pick alone, sixteen warps and fifteen global busy bits, every piece of
 logic written as one LUT, without the logic that prepares a warp's stored bits. It maps at
-6 levels with the round-robin pick and at 5 with this one, for 15 more flip-flops (a copy
-of which global bits the last warp's next instruction tests, so that "the last warp can
-issue" is known early). A specimen is not the machine. The simulator models cycles and
+6 levels with the round-robin pick and at 5 with a greedy one, for 15 more flip-flops (a
+copy of which global bits the last warp's next instruction tests, so that "the last warp
+can issue" is known early). The specimen's fixed order starts at warp 0, the mirror image
+of this pick's. A specimen is not the machine. The simulator models cycles and
 cannot see depth; what a hardware build would add (a registered winner, one stored "own
 ok" bit and one stored calendar bit per warp, the calendar written a cycle late, those 15
 flip-flops) changes no cycle count.

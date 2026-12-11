@@ -2824,9 +2824,9 @@ private:
     // Issue: the scheduler's registers, read only by the scheduler before it
     // accepts and driven from its acceptance (drive_scheduler): fetch never
     // reads them.
-    // The warp whose instruction was accepted last (warp 0 at launch; it
-    // holds while nothing issues): the scheduler tries it first, then the
-    // other warps from warp 0 up. bits_for(core.warps) bits.
+    // The warp whose instruction was accepted last (0 at launch; it holds
+    // while nothing issues): the scheduler tries it first, then the other
+    // warps from the highest-numbered down. bits_for(core.warps) bits.
     Reg<uint32_t> last_issued_{clocked_,Unit::issue, "scheduler last issued warp"};
     // Per warp slot (core.warps), its stall countdown: the cycles before the
     // warp may issue again. An instruction accepted at t loads its stall

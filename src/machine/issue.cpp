@@ -149,12 +149,15 @@ void Machine::lower_read_depbar(Wires& w, uint32_t warp, const Instruction& inst
 
 // The scheduler: at most one warp issues a cycle. The warp that issued last
 // issues again if its next instruction can be accepted; otherwise the
-// lowest-numbered warp whose next instruction can be accepted does (a fixed
-// priority, warp 0 first). "Last" is a register (last_issued_): the warp of
-// the most recent accepted instruction, its halt included. It holds through
-// cycles in which nothing issues, a warp that has halted stays in it until
-// another warp issues (it is never ready, so the fixed priority decides), and
-// at launch it is warp 0, which the fixed priority would try first anyway.
+// highest-numbered warp whose next instruction can be accepted does (a fixed
+// priority, the highest warp first). "Last" is a register (last_issued_):
+// the warp of the most recent accepted instruction, its halt included. It
+// holds through cycles in which nothing issues, and a warp that has halted
+// stays in it until another warp issues (it is never ready, so the fixed
+// priority decides). At launch it holds 0: until something has issued, warp
+// 0 is tried first and the fixed priority after it. (Fetch brings warp 0 the
+// first packet, a cycle before any other warp's, so warp 0 issues first in
+// any case unless its first instruction has to wait.)
 // Fetch does not follow this: it is round-robin over the warps with room
 // (front_end.cpp). The heads are the FIFOs' Q, decoded as they landed: a
 // packet landing now is a candidate from the next cycle.
@@ -183,12 +186,14 @@ void Machine::decide_issue(Wires& w) {
     }
     trace_->instruction_fifo_empty(fifo_empty);
     // The scan tries the warp that issued last, then every other warp from
-    // warp 0 up. It keeps going past the winner (for the trace).
+    // the highest-numbered down. It keeps going past the winner (for the trace).
     const auto last = last_issued_.cur();
     const auto warp_count = static_cast<uint32_t>(warps_.size());
     for (uint32_t step = 0; step < warp_count; ++step) {
-        // Step 0 is the last warp; steps 1.. are warps 0, 1, ... with it left out.
-        const uint32_t index = step == 0 ? last : step <= last ? step - 1 : step;
+        // Step 0 is the last warp; steps 1.. are warps W - 1, W - 2, ... with it left out.
+        const uint32_t index = step == 0                 ? last
+            : step < warp_count - last ? warp_count - step
+                                       : warp_count - 1 - step;
         auto& warp = warps_[index];
         if (front_end[index].halted) {
             states[index].state = WarpState::halted;

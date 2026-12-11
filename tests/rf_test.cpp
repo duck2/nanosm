@@ -842,19 +842,9 @@ TEST(Rf, write_delays_one_apart_are_refused) {
         "an FPU one cycle behind the SFU");
 }
 
-// Back-to-back same-bank reads. Nine independent instructions issue in
-// consecutive cycles: six read RF bank 0 in their issue round (r0, r3, r6,
-// r9: two-source adds, a repeated register, xori, addi, setp), an lds.uni
-// among them reads only its uniform base (ur0, no RF read), a stg reads its
-// r9 and r1 later, in its command slot, and an lds its r9 later, in its
-// collect stage (after the run). No refusal, no bubble; bank 0 is sampled in
-// every cycle of the run but the lds.uni's and the stg's, each instruction's
-// sources at its own issue + issue_to_sample, and the stg's r9 in the lds's
-// round (its command slot is denied bank 0 the cycle before, in the add's
-// round); the data are right. Then four warps run the arithmetic part of
-// it: each warp's six issue back to back (the warp that issued last goes
-// again), one warp's run after another's, and in each run bank 0 is sampled
-// once per cycle.
+// Back-to-back same-bank reads: independent instructions that read RF bank 0
+// issue in consecutive cycles with no refusal, each sampled the cycle after,
+// among memory instructions that read later. One warp, then four.
 TEST(Rf, back_to_back_same_bank_reads) {
     const std::string setup = R"(
         sread r9, LANE_ID
@@ -1047,34 +1037,9 @@ TEST(Rf, same_bank_sources_are_malformed) {
     check_read_capacity(machine, profile);
 }
 
-// One async reader under continuous SIMT reads of its bank: an acc.st's data
-// beat (r0, bank 0) against addis that read r27 (bank 0) every cycle (its
-// tmem pointer is a uniform register: its own read round takes no RF port).
-// The acc.st, accepted at a, reaches its unit at a + issue_to_dispatch and
-// its beat wants bank 0 from a + 4, where the issue register (the addi
-// accepted at a + 3) owns bank 0: the beat is denied while the addi accepted
-// at a + 4 takes bank 0's one read port too, so bank 0's read inhibit bit
-// is set for a + 5 -- the next candidate, an add reading banks 0 AND 1, is
-// refused at a + 5, all or none: nothing of it is read in a + 6, bank 1
-// included. At a + 6 the beat takes bank 0 and the add is accepted in the
-// same cycle. Every accepted instruction samples at its issue + 1; the beat
-// waits two cycles and the stream loses exactly one.
-//
-// Unrelated banks proceed: three warps, warps 0 and 1 with streams that read
-// bank 0 (r27), warp 2 with one that reads only bank 1 (r28); warp 0 issues
-// an acc.st of r0 amid its stream. Warp 0 is the warp that issued last, so it
-// issues every cycle while warps 1 and 2 stand ready at the heads of theirs.
-// The beat wants bank 0 at a + 4 and is denied there (warp 0's addi accepted
-// at a + 3 owns the port, and the one accepted at a + 4 takes it too), so
-// bank 0's read inhibit bit is set for a + 5: warp 0's addi is refused, warp
-// 1's (bank 0 too) is refused, and warp 2's bank-1 addi is accepted in that
-// cycle. The beat takes the hole it leaves at a + 6. The inhibit refuses by
-// bank, and the cycle is not lost. (From a + 5 warp 2 is the warp that issued
-// last and runs its stream to the end; then warp 0's goes on.)
-// Each warp's first instruction after its branch carries a stall count: warp
-// 0's so that warps 1 and 2 get through their branches before its stream
-// starts, theirs so that they do not start their streams in that gap and come
-// ready only once warp 0 is issuing every cycle with its FIFO full.
+// An acc.st beat under SIMT reads of its bank every cycle: the beat is denied,
+// the bank's read inhibit refuses one issue and the beat takes that hole.
+// With three warps the inhibited cycle goes to a warp reading another bank.
 TEST(Rf, async_reader_gets_the_hole) {
     const auto& profile = canonical_profile();
     {
@@ -1121,8 +1086,9 @@ TEST(Rf, async_reader_gets_the_hole) {
         for (uint32_t i = 0; i < 24; ++i) bank0 += "addi r2, r27, 2\n";
         std::string bank1;
         for (uint32_t i = 0; i < 48; ++i) bank1 += "addi r4, r28, 3\n";
-        // Warp 0's bank-0 stream is its own copy: a branch to warp 1's would
-        // drain the acc.st's depbar first.
+        // Warp 2's bank-0 stream is its own copy: a branch to warp 1's would
+        // drain the acc.st's depbar first. The stall counts hold warps 1 and 0
+        // at the heads of their streams until warp 2 issues every cycle.
         auto machine = debug_machine(profile, R"(
             usread ur1, WARP_ID
             ur2r r50, ur1
@@ -1131,7 +1097,7 @@ TEST(Rf, async_reader_gets_the_hole) {
             umov ur2, 0
             umov ur3, 0
             sread r0, LANE_ID
-            setp.eq.u32 p0, r50, 2
+            setp.eq.u32 p0, r50, 0
             @p0 bra.uni other
             setp.eq.u32 p1, r50, 1
             @p1 bra.uni plain
@@ -1140,10 +1106,10 @@ TEST(Rf, async_reader_gets_the_hole) {
             acc.st [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
         )" + bank0 + R"(
             halt {pred=PT, stall=0, set=-, wait=sb0}
-        plain: mov r60, 0 {pred=PT, stall=12, set=-, wait=-}
+        plain: mov r60, 0 {pred=PT, stall=16, set=-, wait=-}
         )" + bank0 + R"(
             halt
-        other: mov r60, 0 {pred=PT, stall=12, set=-, wait=-}
+        other: mov r60, 0 {pred=PT, stall=16, set=-, wait=-}
         )" + bank1 + R"(
             halt
         )", 3);
@@ -1158,16 +1124,21 @@ TEST(Rf, async_reader_gets_the_hole) {
                 [&](const auto& i) { return i.warp == warp && i.cycle == cycle && i.opcode == opcode; });
         };
         for (uint64_t k = 1; k <= 4; ++k) {
-            require(issued_at_by(0, a + k, "addi"), "warp 0 did not issue every cycle after its acc.st" + log);
+            require(issued_at_by(2, a + k, "addi"), "warp 2 did not issue every cycle after its acc.st" + log);
         }
-        require_eq(refusals(*machine, 0, "RF read inhibited"), Slices{{a + 5, 1}}, "warp 0's refusal (start, cycles)", log);
+        require_eq(refusals(*machine, 2, "RF read inhibited"), Slices{{a + 5, 1}}, "warp 2's refusal (start, cycles)", log);
         require_eq(refusals(*machine, 1, "RF read inhibited"), Slices{{a + 5, 1}}, "warp 1's refusal (start, cycles)", log);
-        require(refusals(*machine, 2, "RF read inhibited").empty(), "warp 2, which reads only bank 1, was inhibited" + log);
-        require(issued_at_by(2, a + 5, "addi") && issued_at_by(2, a + 6, "addi"),
-            "warp 2's bank-1 addis did not issue at a + 5 (the inhibited cycle) and a + 6" + log);
-        require_eq(last_rf_read(*machine, 0), a + 6, "the beat's read (the hole at a + 6)", log);
+        require(refusals(*machine, 0, "RF read inhibited").empty(), "warp 0, which reads only bank 1, was inhibited" + log);
+        require(issued_at_by(0, a + 5, "addi") && issued_at_by(0, a + 6, "addi"),
+            "warp 0's bank-1 addis did not issue at a + 5 (the inhibited cycle) and a + 6" + log);
+        // The beat's read: the only sample of warp 2's r0 (its track is 102).
+        std::vector<uint64_t> beat;
+        for (const auto& event : machine->trace().events()) {
+            if (event.name == "RF read" && event.id == 0 && event.track == 102) beat.push_back(event.start_cycle);
+        }
+        require_eq(beat, std::vector<uint64_t>{a + 6}, "the beat's read (the hole at a + 6)", log);
         for (uint32_t warp = 0; warp < 3; ++warp) {
-            require(machine->read_reg(warp, 0, warp == 2 ? 4 : 2) == (warp == 2 ? 10u : 7u), "data");
+            require(machine->read_reg(warp, 0, warp == 0 ? 4 : 2) == (warp == 0 ? 10u : 7u), "data");
         }
         check_read_capacity(*machine, profile);
     }

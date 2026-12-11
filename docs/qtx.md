@@ -396,11 +396,11 @@ tile's leaves the phase open and the waiter waiting.
 - **The warps share one issue slot.** The machine issues one instruction a cycle in all.
   The warp that issued last issues again if it can. When it cannot (a stall count, a
   depbar, a barrier, an unresolved branch, a unit with no room, or its next instruction
-  not fetched yet), the lowest-numbered warp that can issue does. So a warp keeps the slot
-  for as long as its instructions need no wait, and of the warps waiting for the slot
-  warp 0 goes before warp 1, warp 1 before warp 2. Nothing ages a waiting warp: a
-  high-numbered warp issues only in the cycles every lower one leaves, and can wait a
-  long time behind busy ones. A warp with nothing useful to do should sleep on a barrier
+  not fetched yet), the highest-numbered warp that can issue does. So a warp keeps the
+  slot for as long as its instructions need no wait, and of the warps waiting for the slot
+  the highest-numbered goes first: warp 2 before warp 1, warp 1 before warp 0. Nothing
+  ages a waiting warp: a low-numbered warp issues only in the cycles every higher one
+  leaves, and can wait a long time behind busy ones. A warp with nothing useful to do should sleep on a barrier
   (`mbar.try_wait`), which takes it out of the pick; starting fewer warps is the other
   lever.
 - **Nothing loads into a uniform register.** `lds.uni` and `ldg.uni` take a uniform

@@ -460,14 +460,8 @@ TEST(Shmem, stores_back_to_back_and_done) {
 }
 
 // A-read and A-write are independent services: one warp's sixteen-round lds
-// and another warp's sixteen-round sts are granted in the same cycles. The
-// reader (warp 0) issues its bra.uni first and, the warp that issued last
-// going again, its lds as soon as the branch has resolved not taken; the
-// writer's bra.uni issues the cycle after the lds, its mov at the target
-// branch_taken_interval later and its sts alu_distance after the mov
-// (src/timing.hpp). So the sts issues 1 + taken + alu_distance after the lds,
-// each is granted t + 1 after its issue, and both services grant in every one
-// of the cycles the two sixteen-cycle windows share.
+// and another warp's sixteen-round sts are granted in every cycle their two
+// windows share. The distance between the two issues is pinned.
 TEST(Shmem, a_read_and_a_write_same_cycle) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, compile(R"(
@@ -1647,17 +1641,9 @@ TEST(Shmem, try_wait_behind_its_warps_arrive) {
     require(summary.mbar_immediate_successes == 1 && summary.mbar_sleeps == 0, "the try_wait did not succeed at once");
 }
 
-// A full queue refuses issue, and only that warp: warp 0 issues five loads
-// into a short queue and is refused while its unit works through them; warp
-// 1's independent arithmetic issues in a cycle warp 0 is refused in. (Warp
-// 1's first mov carries a stall count, so that warp 0, the lower-numbered
-// warp, gets to its loads meanwhile: a warp that issues goes on issuing while
-// it can, and warp 1's movs can always issue. Warp 1 comes back while warp 0,
-// the warp that issued last, is being refused, and takes that cycle. From
-// then warp 1 is the last to have issued and warp 0 is not asked again until
-// warp 1 has halted.) Shared memory: five sixteen-round lds into a two-entry
-// read queue ("read queue full"). The LSU: five ldg into a one-entry queue in
-// front of two command slots ("LSU queue full").
+// A full queue refuses issue, and only that warp: warp 0's loads fill a short
+// shared-memory read queue or LSU queue, and warp 1's arithmetic (held back
+// by a stall count until then) issues in a cycle warp 0 is refused in.
 namespace {
 
 struct FullQueueCase {

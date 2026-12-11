@@ -538,12 +538,9 @@ TEST(Divergence, early_write_mask_panics) {
 #endif
 }
 
-// Plain kernels/diverge.qtx (no ssy/sync, bra NEXT in odd arm) lowers to exact
-// sync targets that do not drain; on kernels/diverge.launch.py's 4-warp inputs
-// it matches the shipped manual kernel's Collatz answers, and the shipped
-// kernel stays unchanged (7,052 cycles). On one warp, where which warp issues
-// is no part of the count, it takes fewer cycles than the shipped kernel. (On
-// four it takes more, 7,304: the four warps finish in a different order.)
+// Plain diverge (no ssy / sync) lowers to exact sync targets that do not
+// drain and gives the shipped kernel's answers. On one warp it takes fewer
+// cycles than the shipped kernel, whose four-warp count is pinned.
 TEST(Divergence, plain_diverge_skips_sync_drains) {
     const auto& profile = canonical_profile();
     const auto shipped_prog = nanosm::compile_qtx_file("kernels/diverge.qtx", profile);
@@ -619,7 +616,7 @@ DONE:   stg    [%out_ptr], %steps
     nanosm::Machine shipped_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(shipped_prog), profile), make_launch());
     shipped_machine.run(1000000);
     check_run(shipped_machine, "shipped diverge.qtx");
-    require_eq(shipped_machine.cycle(), uint64_t{7052}, "shipped kernels/diverge.qtx cycle count moved");
+    require_eq(shipped_machine.cycle(), uint64_t{6932}, "shipped kernels/diverge.qtx cycle count moved");
 
     nanosm::Machine plain_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(plain_prog), profile), make_launch());
     plain_machine.run(1000000);
