@@ -229,8 +229,8 @@ TEST(Rmw, store_pause_sequence) {
         "two warps: the RMW's read was not granted the cycle after the store's last round, or its write D + Lb + C "
         "later:" + describe(grants));
     require(std::vector<uint64_t>(loads.begin(), loads.begin() + 16) ==
-            sixteen_rounds(read + issue_to_shmem_grant(profile, true)),
-        "two warps: reads did not continue during the RMW: warp 0's lds was not granted from read + "
+            sixteen_rounds(read + nanosm::shmem_count_zero_to_issue + issue_to_shmem_grant(profile, true)),
+        "two warps: reads did not continue during the RMW: warp 0's lds was not granted from its issue + "
         "issue_to_shmem_grant:" + describe(grants));
     require_eq(std::vector<uint64_t>(stores.begin() + 16, stores.end()), sixteen_rounds(write + 1),
         "two warps: warp 1's paused sts's rounds (from the cycle after the RMW's write grant)", ":" + describe(grants));
@@ -432,18 +432,22 @@ TEST(Rmw, simt_rmw_waits_for_own_stores) {
         require_eq(issued_at(*machine, 4 * 8), std::vector<uint64_t>{s}, what + "the sts's issue (s)", ":" + issues);
         require_eq(grant_cycles(*machine, "A-write", "simt"), sixteen_rounds(s + g), what + "sts rounds (from s + g)",
             ":" + describe(grants_of(*machine)) + issues);
-        require_eq(grant_cycles(*machine, "A-read", "simt"), sixteen_rounds(s + 2 * g + 16),
-            what + "lds rounds (from s + 2g + 16)", ":" + describe(grants_of(*machine)) + issues);
-        require_eq(issued_at(*machine, 5 * 8), std::vector<uint64_t>{s + g + 16},
-            what + "the lds's admission (the cycle after the sts's last grant)");
-        require_eq(issued_at(*machine, 6 * 8), std::vector<uint64_t>{s + 2 * g + 32},
-            what + "the arrive's admission (the cycle after the lds's last grant)");
+        // Each waits for the access before it: admitted once that one's count is seen at zero.
+        const auto z = nanosm::shmem_count_zero_to_issue;
+        const auto lds = s + g + 16 + z;
+        const auto arrive = lds + g + 16 + z;
+        require_eq(grant_cycles(*machine, "A-read", "simt"), sixteen_rounds(lds + g),
+            what + "lds rounds (from its admission + g)", ":" + describe(grants_of(*machine)) + issues);
+        require_eq(issued_at(*machine, 5 * 8), std::vector<uint64_t>{lds},
+            what + "the lds's admission (after the sts's last grant)");
+        require_eq(issued_at(*machine, 6 * 8), std::vector<uint64_t>{arrive},
+            what + "the arrive's admission (after the lds's last grant)");
         const auto ordered = refusals(*machine, 0, "ordered behind own access");
-        require_eq(ordered, std::vector<std::pair<uint64_t, uint64_t>>{{s + 1, g + 15}, {s + g + 17, g + 15}},
+        require_eq(ordered, std::vector<std::pair<uint64_t, uint64_t>>{{s + 1, lds - s - 1}, {lds + 1, arrive - lds - 1}},
             what + "ordered refusals (start, cycles)");
-        require_eq(grant_cycles(*machine, "A-read", "rmw"), std::vector<uint64_t>{s + 2 * g + 32 + u},
-            what + "the RMW's read (s + 2g + 32 + u)");
-        require_eq(grant_cycles(*machine, "A-write", "rmw"), std::vector<uint64_t>{s + 2 * g + 32 + u + d + lb + c},
+        require_eq(grant_cycles(*machine, "A-read", "rmw"), std::vector<uint64_t>{arrive + u},
+            what + "the RMW's read (the arrive's admission + u)");
+        require_eq(grant_cycles(*machine, "A-write", "rmw"), std::vector<uint64_t>{arrive + u + d + lb + c},
             what + "the RMW's write (D + Lb + C after its read)");
         require_lanes(*machine, 6, 0x5a, what + "RAW: the lds after the sts");
         require(machine->read_mbar_state(4160).remaining == 1, what + "the arrive was lost");
@@ -701,11 +705,12 @@ TEST(Rmw, one_word_timeline) {
             what + ": rD's landing (its RF write granted at a + 1, landing Wd later)");
         require(a + 1 < w, what + ": rD's RF write grant c" + std::to_string(a + 1) + " was not before the write grant c" +
             std::to_string(w));
-        require_eq(issued_at(*machine, 24), std::vector<uint64_t>{w + 1},
-            what + ": the lds.uni's admission (the cycle after the write grant)");
+        const auto admitted = w + 1 + nanosm::shmem_count_zero_to_issue;
+        require_eq(issued_at(*machine, 24), std::vector<uint64_t>{admitted},
+            what + ": the lds.uni's admission (after the write grant)");
         const auto lds = grants_of(*machine, "A-read");
-        require(lds.size() == 2 && lds[1] == Grant{w + 1 + u, "A-read", "simt", lds[1].slot},
-            what + ": the lds.uni's read was not granted at w + 1 + issue_to_shmem_grant:" + describe(lds));
+        require(lds.size() == 2 && lds[1] == Grant{admitted + u, "A-read", "simt", lds[1].slot},
+            what + ": the lds.uni's read was not granted at its admission + issue_to_shmem_grant:" + describe(lds));
         const uint32_t updated = atomic_result(test.opcode, 0x300, 0x5a5);
         require_eq(machine->read_shmem_u32(2048), updated, what + ": the word (updated once)");
         require_lanes(*machine, 7, 0x300, what + ": rD");
@@ -825,14 +830,16 @@ TEST(Rmw, same_warp_order) {
             atomics[0].reads.at(0) > simt[0].cycle,
         "atom B did not issue right after the sts, reading after the sts's round");
     const auto w_b = atomics[0].writes.at(0);
-    require_eq(issued_at(*machine, 56), std::vector<uint64_t>{w_b + 1},
-        "lds B's admission (the cycle after atom B's write grant)", ":" + describe(atomics[0]));
+    const auto z = nanosm::shmem_count_zero_to_issue;
+    require_eq(issued_at(*machine, 56), std::vector<uint64_t>{w_b + 1 + z},
+        "lds B's admission (after atom B's write grant)", ":" + describe(atomics[0]));
     require(simt[1].cycle > w_b, "lds B was granted before atom B's write grant:" + describe(atomics[0]));
-    require_eq(issued_at(*machine, 72), std::vector<uint64_t>{simt[2].cycle + 1},
-        "atom A's admission (the cycle after lds A's grant)");
+    require_eq(issued_at(*machine, 72), std::vector<uint64_t>{simt[2].cycle + 1 + z},
+        "atom A's admission (after lds A's grant)");
     require(atomics[1].reads.at(0) > simt[2].cycle, "atom A read before lds A's grant");
-    require_eq(issued_at(*machine, 80), std::vector<uint64_t>{atomics[1].writes.at(0) + profile.shmem_port_a_depth + 1},
-        "fence.sh's admission (the cycle after atom A's write reached the RAM)");
+    require_eq(issued_at(*machine, 80),
+        std::vector<uint64_t>{atomics[1].writes.at(0) + profile.shmem_port_a_depth + 1 + z},
+        "fence.sh's admission (after atom A's write reached the RAM)");
     require_eq(machine->read_shmem_u32(1536), 0x1013, "atom B's word");
     require_eq(machine->read_shmem_u32(1024), 0x203, "atom A's word");
     require_lanes(*machine, 11, 0x1010, "atom B's old value");

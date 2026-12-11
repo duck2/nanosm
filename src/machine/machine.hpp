@@ -869,10 +869,16 @@ private:
     // one bit: its probe (mbar.test_wait, mbar.try_wait) is out, from its
     // issue until its words are at the port output (the warp issues nothing
     // meanwhile; a probe is never masked off, so never dropped).
+    // Issue tests the three nonzero bits, not the counts: each is made from
+    // its count's Q and issue's own access, so a count that reaches zero is
+    // seen a cycle late (drive_shmem_counts).
     struct ShmemWarpCounts {
         uint32_t reads = 0;
         uint32_t writes = 0;
         uint32_t not_at_ram = 0;
+        bool reads_nonzero = false;
+        bool writes_nonzero = false;
+        bool not_at_ram_nonzero = false;
         bool probe = false;
         bool operator==(const ShmemWarpCounts&) const = default;
     };
@@ -2671,7 +2677,8 @@ private:
     Regs<std::optional<WritebackEntry>> writeback_{clocked_,Unit::shared_memory, "write-back buffer"}; // shmem.writeback_entries
     Reg<std::optional<AtomicReturn>> atomic_return_{clocked_,Unit::barriers, "atomic old-word register"};
     // Per warp slot (core.warps).
-    Regs<ShmemWarpCounts> shmem_counts_{clocked_,Unit::shared_memory, "per-warp shmem counts and probe bits"};
+    Regs<ShmemWarpCounts> shmem_counts_{clocked_,Unit::shared_memory,
+        "per-warp shmem counts, their nonzero bits and probe bits"};
     Reg<RmwEngine> rmw_{clocked_,Unit::barriers, "RMW engine"};
     // A-read: D stages to the RAM, where the round's words are sampled (stage
     // D - 1), then Lb to the port output (the last stage). A-write and port-B

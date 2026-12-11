@@ -57,6 +57,12 @@ so the warp's next instruction is held from the very next cycle. A completion ta
 cycle to bring the counter to zero and one more to clear the bit, so an instruction that
 waits for a load issues two cycles after the load's last word is written.
 
+A warp's own shared-memory accesses are kept in order the same way. A load waits at issue
+for the warp's stores to be served, a store for its loads, and `fence.sh` for all of them
+to be in the RAM. Each of the three is a count with a stored bit beside it, set by the
+warp's own access as it issues and cleared a cycle after the count is zero
+(`drive_shmem_counts` in `src/machine/shmem.cpp`).
+
 ## From an instruction to the one that reads its result
 
 There is no bypass around the register file: a result is written into it and read back
@@ -199,7 +205,8 @@ with sixteen warps of straight-line code the round brings a warp one packet of t
 instructions in sixteen cycles, the warp issues the two, and the pick moves on.
 
 Everything issue asks is a register: the warp's own state (stall count, one bit per
-depbar, a probe out, asleep, a branch pending), a credit count for the queue or engine it goes to (one
+depbar, three bits for its shared-memory order, a probe out, asleep, a branch pending), a
+credit count for the queue or engine it goes to (one
 count per queue and engine, up at issue, down when the unit frees the entry), the write
 calendar's entry for the instruction's kind and bank, and one inhibit bit per
 register-file bank that arrives a cycle after the denial it answers. Issue looks at no other unit's decision of the same
@@ -212,7 +219,9 @@ the counter's stored value and from issue's own raise, and from no completion of
 cycle (completions come from many places: every write port of the register file, the
 store acknowledgements, the memory queues, the accumulator engines). The price is that a
 clear is seen a cycle late. A raise is never late: the raise itself sets the bit, so a
-clear bit always means a counter at zero.
+clear bit always means a counter at zero. The three bits for shared memory's order are
+made the same way, from their counts' stored values and issue's own access, and from no
+grant of the same cycle.
 
 How deep the loop is has only been mapped, never placed or routed (7-series, LUT6 levels).
 The whole loop was mapped with a round-robin pick, which the machine had before this one:

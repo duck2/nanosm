@@ -452,7 +452,7 @@ TEST(Rf, acc_ld_pipeline_freeze) {
 TEST(Rf, writeback_buffer) {
     auto profile = canonical_profile();
     const auto wd = profile.rf_write_depth_cycles;
-    profile.timing.fadd = shifted_fadd_latency(profile, 8);
+    profile.timing.fadd = shifted_fadd_latency(profile, 10);
     auto machine = debug_machine(profile, R"(
         sread r20, LANE_ID
         mov r21, 7
@@ -481,6 +481,8 @@ TEST(Rf, writeback_buffer) {
     const auto g0 = written.at(3).at(0) - wd; // entry 0's RF write grant
     require_eq(written.at(6).at(0), g0 + 1 + wd, "the second load's landing (the cycle after the first's)", log);
     require_eq(reads[2], g0 + 1, "the third load's round grant (the cycle after entry 0's RF write grant)", log);
+    require(reads[2] > issued_at(*machine, 14 * 8).at(0) + issue_to_shmem_grant(profile),
+        "the third load did not have to wait for an entry" + log);
     require(store_cycle.has_value() && *store_cycle < g0, "port A did not serve the sts while both entries held words" + log);
     require(machine->read_reg(0, 7, 9) == 0x102, "the third load's word");
     require_lanes(shmem_lanes(*machine, 1024), 7, "sts data");

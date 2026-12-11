@@ -656,13 +656,14 @@ TEST(Shmem, probe_behind_own_sts) {
         const auto g = s + issue_to_shmem_grant(profile, true);
         require_eq(issued_at(*machine, 6 * 8), std::vector<uint64_t>{s}, what + "the sts's issue (s)",
             ":" + issue_log(*machine));
-        require_eq(issued_at(*machine, 7 * 8), std::vector<uint64_t>{g + 16},
-            what + "the probe's admission (the cycle after the sts's last grant)");
+        const auto probe = g + 16 + nanosm::shmem_count_zero_to_issue;
+        require_eq(issued_at(*machine, 7 * 8), std::vector<uint64_t>{probe},
+            what + "the probe's admission (after the sts's last grant)");
         require_eq(refusals(*machine, 0, "ordered behind own access"),
-            std::vector<std::pair<uint64_t, uint64_t>>{{s + 1, g + 15 - s}},
-            what + "the probe ordered behind the sts (start, cycles: s + 1 .. g + 15)");
+            std::vector<std::pair<uint64_t, uint64_t>>{{s + 1, probe - s - 1}},
+            what + "the probe ordered behind the sts (start, cycles: from the sts's issue to its own)");
         const auto reads = grants_of(*machine, "A-read");
-        require(reads == std::vector<Grant>{{g + 16 + issue_to_shmem_grant(profile), "A-read", "probe", 0}},
+        require(reads == std::vector<Grant>{{probe + issue_to_shmem_grant(profile), "A-read", "probe", 0}},
             what + "probe grant:" + describe(reads));
         require_lanes(*machine, 9, 1, what + "the probe's view of its own sts's last round");
     }
@@ -799,9 +800,9 @@ TEST(Shmem, rmw_read_behind_a_read_transaction) {
 
 // ---- fence.sh, the sanitizer's missing-fence and race checks, live barriers ----
 
-// fence.sh is admitted the cycle after its warp's last earlier access reaches the RAM: behind
-// an sts of one round and one of more, behind an lds (before its register write), and with a
-// TMA store of the stored words right after the fence. Also at a deeper port A.
+// fence.sh is admitted once its warp's last earlier access has reached the RAM: behind an sts
+// of one round and one of more, behind an lds (before its register write), and with a TMA
+// store of the stored words right after the fence. Also at a deeper port A.
 TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
     for (const uint32_t d : {2u, 3u}) {
         auto profile = canonical_profile();
@@ -811,6 +812,8 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         const uint64_t t = issue_to_shmem_grant(profile, true);
         const uint64_t distance = alu_distance(profile);
         const uint64_t first = nanosm::fetch_to_issue; // the first instruction's issue
+        // From an access's last grant to the fence's admission: at the RAM, then its count seen at zero.
+        const uint64_t fence = d + 1 + nanosm::shmem_count_zero_to_issue;
 
         auto one = gmem_debug_machine(profile, R"(
             sread r0, LANE_ID
@@ -827,11 +830,11 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         require(issued_at(*one, 3 * 8) == std::vector<uint64_t>{s1} &&
                 grants_of(*one) == std::vector<Grant>{{g1, "A-write", "simt", 0}},
             what + "one-round sts:" + describe(grants_of(*one)) + " | issues" + issue_log(*one));
-        require(issued_at(*one, 4 * 8) == std::vector<uint64_t>{g1 + d + 1} &&
-                issued_at(*one, 5 * 8) == std::vector<uint64_t>{g1 + d + 2} &&
-                refusals(*one, 0, fence_wait) == Slices{{s1 + 1, t + d}},
-            what + "one-round sts: fence.sh not admitted exactly at its grant + D + 1 (c" +
-                std::to_string(g1 + d + 1) + "); waits:" + describe(refusals(*one, 0, fence_wait)));
+        require(issued_at(*one, 4 * 8) == std::vector<uint64_t>{g1 + fence} &&
+                issued_at(*one, 5 * 8) == std::vector<uint64_t>{g1 + fence + 1} &&
+                refusals(*one, 0, fence_wait) == Slices{{s1 + 1, t + fence - 1}},
+            what + "one-round sts: fence.sh not admitted exactly at c" +
+                std::to_string(g1 + fence) + "; waits:" + describe(refusals(*one, 0, fence_wait)));
 
         auto two = gmem_debug_machine(profile, R"(
             sread r0, LANE_ID
@@ -853,10 +856,10 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         require(issued_at(*two, 7 * 8) == std::vector<uint64_t>{s2} &&
                 grants_of(*two) == std::vector<Grant>{{g2, "A-write", "simt", 0}, {g2 + 1, "A-write", "simt", 0}},
             what + "two-round sts:" + describe(grants_of(*two)) + " | issues" + issue_log(*two));
-        require(issued_at(*two, 8 * 8) == std::vector<uint64_t>{g2 + 1 + d + 1} &&
-                refusals(*two, 0, fence_wait) == Slices{{s2 + 1, t + 1 + d}},
-            what + "two-round sts: fence.sh not admitted after its LAST round's grant + D (c" +
-                std::to_string(g2 + 1 + d + 1) + "); waits:" + describe(refusals(*two, 0, fence_wait)));
+        require(issued_at(*two, 8 * 8) == std::vector<uint64_t>{g2 + 1 + fence} &&
+                refusals(*two, 0, fence_wait) == Slices{{s2 + 1, t + fence}},
+            what + "two-round sts: fence.sh not admitted after its LAST round reached the RAM (c" +
+                std::to_string(g2 + 1 + fence) + "); waits:" + describe(refusals(*two, 0, fence_wait)));
 
         auto load = gmem_debug_machine(profile, R"(
             sread r0, LANE_ID
@@ -872,9 +875,9 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         require(issued_at(*load, 2 * 8) == std::vector<uint64_t>{l} &&
                 grants_of(*load) == std::vector<Grant>{{gl, "A-read", "simt", 0}},
             what + "lds:" + describe(grants_of(*load)) + " | issues" + issue_log(*load));
-        require(issued_at(*load, 3 * 8) == std::vector<uint64_t>{gl + d + 1} &&
-                refusals(*load, 0, fence_wait) == Slices{{l + 1, t + d}},
-            what + "lds: fence.sh not admitted after its sample (grant + D + 1 = c" + std::to_string(gl + d + 1) + ")");
+        require(issued_at(*load, 3 * 8) == std::vector<uint64_t>{gl + fence} &&
+                refusals(*load, 0, fence_wait) == Slices{{l + 1, t + fence - 1}},
+            what + "lds: fence.sh not admitted after its sample (c" + std::to_string(gl + fence) + ")");
         require(written.at(6).size() == 1 && written.at(6).front() > gl + d && load->read_reg(0, 5, 6) == 0x100 + 64 + 5,
             what + "lds: the fence waited for the RF write, or the lds read the wrong word");
 
@@ -895,9 +898,9 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         const uint64_t ge = first + 4 + 2 * distance + 1 + t; // four umovs, then as in `one`
         const auto engine_stores = grants_of(*engine, "A-write");
         require(!engine_stores.empty() && engine_stores.front().cycle == ge &&
-                issued_at(*engine, 8 * 8) == std::vector<uint64_t>{ge + d + 1} &&
-                issued_at(*engine, 9 * 8) == std::vector<uint64_t>{ge + d + 2},
-            what + "the TMA store did not follow the fence at the sts's grant + D + 2:" + describe(grants_of(*engine)) +
+                issued_at(*engine, 8 * 8) == std::vector<uint64_t>{ge + fence} &&
+                issued_at(*engine, 9 * 8) == std::vector<uint64_t>{ge + fence + 1},
+            what + "the TMA store did not issue right behind the fence:" + describe(grants_of(*engine)) +
                 " | issues" + issue_log(*engine));
         for (uint32_t i = 0; i < 256; ++i) {
             require(engine->read_gmem_u32(4 * i) == (i < 16 ? 0x777u : 0x100 + i), what + "TMA store word " + std::to_string(i));
@@ -1316,8 +1319,8 @@ TEST(Shmem, masked_off_queued_instruction_gives_back) {
         auto machine = debug_machine(canonical_profile(), head + behind + "\nhalt {pred=PT, stall=0, set=-, wait=sb0|sb1|sb2}\n");
         machine->run();
         const auto s = issued_at(*machine, 3 * 8).at(0);
-        require_eq(issued_at(*machine, 4 * 8), std::vector<uint64_t>{s + 2},
-            "the issue of '" + behind + "' (issue + 2 of the masked-off sts)", ":" + issue_log(*machine));
+        require_eq(issued_at(*machine, 4 * 8), std::vector<uint64_t>{s + 2 + nanosm::shmem_count_zero_to_issue},
+            "the issue of '" + behind + "' (once the masked-off sts's counts are seen at zero)", ":" + issue_log(*machine));
         require(grant_cycles(*machine, "A-write", "simt").empty(), "the masked-off sts made an access");
     }
     {
@@ -1441,7 +1444,7 @@ TEST(Shmem, predicate_sampled_at_issue_plus_one) {
 }
 
 // fence.sh behind a store that still waits in the write queue behind a long one: the fence is
-// admitted the cycle after the queued store's round reaches the RAM.
+// admitted once the queued store's round has reached the RAM.
 TEST(Shmem, fence_with_a_queued_store) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, R"(
@@ -1462,14 +1465,44 @@ TEST(Shmem, fence_with_a_queued_store) {
     const auto y = issued_at(*machine, 5 * 8).at(0);
     require(gy == stores.front() + 16 && gy > y + issue_to_shmem_grant(profile, true),
         "Y was not granted after X's last round, or did not wait:" + describe(grants_of(*machine)));
-    require_eq(issued_at(*machine, 6 * 8), std::vector<uint64_t>{gy + profile.shmem_port_a_depth + 1},
-        "fence.sh's admission (the cycle after the queued store reached the RAM)", issue_log(*machine));
+    require_eq(issued_at(*machine, 6 * 8),
+        std::vector<uint64_t>{gy + profile.shmem_port_a_depth + 1 + nanosm::shmem_count_zero_to_issue},
+        "fence.sh's admission (after the queued store reached the RAM)", issue_log(*machine));
     require_lanes(shmem_lanes(*machine, 8, 64), 7, "X's store data");
     require_lanes(shmem_lanes(*machine, 2048), 7, "Y's store data");
 }
 
-// A try_wait behind its own warp's mbar.arrive is admitted the cycle after the arrival's write
-// grant, and its probe sees the completed phase: it succeeds at once, with no sleep.
+// A store serviced in the cycle the warp's next store issues: the load behind the two is held
+// until the second store is serviced.
+TEST(Shmem, load_waits_through_a_one_to_one_write_count) {
+    const auto& profile = canonical_profile();
+    const auto t = issue_to_shmem_grant(profile, true);
+    std::string body = R"(
+        sread r0, LANE_ID
+        mov r5, 7
+        shli r0, r0, 2
+        sts [r0 + 256], r5 {pred=PT, stall=0, set=sb0, wait=-}
+    )";
+    for (uint32_t i = 1; i < t; ++i) body += "mov r" + std::to_string(8 + i) + ", 1\n";
+    body += R"(
+        sts [r0 + 512], r5 {pred=PT, stall=0, set=sb1, wait=-}
+        lds r6, [r0 + 512] {pred=PT, stall=0, set=sb2, wait=-}
+        halt {pred=PT, stall=0, set=-, wait=sb0|sb1|sb2}
+    )";
+    auto machine = debug_machine(profile, body);
+    machine->run();
+    const auto stores = grant_cycles(*machine, "A-write", "simt");
+    const uint32_t second = 8 * (3 + t); // the second sts's pc
+    require(stores.size() == 2 && issued_at(*machine, second) == std::vector<uint64_t>{stores[0]},
+        "the second sts did not issue in the cycle the first was serviced; re-derive the test" + issue_log(*machine));
+    require_eq(issued_at(*machine, second + 8),
+        std::vector<uint64_t>{stores[1] + 1 + nanosm::shmem_count_zero_to_issue},
+        "the lds's admission (after the second sts's grant)", issue_log(*machine));
+    require_lanes(*machine, 6, 7, "the lds after the second sts");
+}
+
+// A try_wait behind its own warp's mbar.arrive is admitted after the arrival's write grant,
+// and its probe sees the completed phase: it succeeds at once, with no sleep.
 TEST(Shmem, try_wait_behind_its_warps_arrive) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, R"(
@@ -1480,8 +1513,9 @@ TEST(Shmem, try_wait_behind_its_warps_arrive) {
     )", 1, {{4160, mbar_state(1, 1)}});
     machine->run();
     const auto rmws = grant_cycles(*machine, "A-write", "rmw");
-    require(rmws.size() == 1 && issued_at(*machine, 2 * 8) == std::vector<uint64_t>{rmws[0] + 1},
-        "the try_wait was not admitted the cycle after the arrive's write grant" + issue_log(*machine));
+    require(rmws.size() == 1 &&
+            issued_at(*machine, 2 * 8) == std::vector<uint64_t>{rmws[0] + 1 + nanosm::shmem_count_zero_to_issue},
+        "the try_wait was not admitted once the arrive's write grant was seen" + issue_log(*machine));
     const auto probes = grant_cycles(*machine, "A-read", "probe");
     require(probes.size() == 1 && probes[0] + profile.shmem_port_a_depth > rmws[0] + profile.shmem_port_a_depth,
         "the probe sampled before the arrive's write reached the RAM");

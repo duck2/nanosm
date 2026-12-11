@@ -58,7 +58,7 @@ namespace nanosm {
 // depbar); when they are at the RF output, it adds the immediate and plans
 // the bank rounds, and the access moves into serve when serve is free or
 // frees now. Issue asks only for its queue's credit and the warp's order
-// (its counts, Q).
+// (its counts' nonzero bits, Q: drive_shmem_counts).
 //
 // The order of one warp's accesses: each side keeps it by construction;
 // between the sides, issue holds a read while the warp has an unserviced
@@ -915,18 +915,27 @@ void Machine::drive_atomic_return(const Wires& w) {
 // not at the RAM; a last round's grant (an RMW's final write) services one;
 // a last round at the RAM takes one off that count; a dropped entry gives
 // back both.
+// The nonzero bits, what issue tests: next = the count's Q is nonzero, or
+// issue's access adds to it now. Nothing that takes one off is in that, so
+// a count that reaches zero is seen a cycle late, and one that rises at once.
 void Machine::drive_shmem_counts(const Wires& w) {
     const auto& cur = shmem_counts_.cur();
     for (uint32_t warp = 0; warp < cur.size(); ++warp) {
         auto next = cur[warp];
+        next.reads_nonzero = cur[warp].reads != 0;
+        next.writes_nonzero = cur[warp].writes != 0;
+        next.not_at_ram_nonzero = cur[warp].not_at_ram != 0;
         if (w.shmem.probe_returned == warp) {
             if (!next.probe) throw SimError("internal: warp " + std::to_string(warp) + "'s probe returned but was not out");
             next.probe = false;
         }
         if (const auto& issued = w.issue.queued;
             issued.has_value() && issued->queue != MemoryQueue::lsu && issued->entry.warp == warp) {
-            ++(issued->queue == MemoryQueue::shmem_write ? next.writes : next.reads);
+            const bool write = issued->queue == MemoryQueue::shmem_write;
+            ++(write ? next.writes : next.reads);
             ++next.not_at_ram;
+            (write ? next.writes_nonzero : next.reads_nonzero) = true;
+            next.not_at_ram_nonzero = true;
             if (is_mbar_predicate_writer(issued->entry.instruction.opcode)) next.probe = true;
         }
         const auto down = [&](uint32_t& count) {

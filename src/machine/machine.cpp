@@ -401,12 +401,12 @@ void Machine::set_driver_shuffle_seed(uint64_t seed) {
 //          issue through their registers, the next cycle. A depbar's
 //          completion reaches issue a cycle after that (drive_depbar).
 //      (c) None into issue's admission: every question it asks reads Q
-//          (admission_refusal). A queue entry, an engine, a slot or an order
-//          freed at t is seen from t + 1 -- the credits of the queues and
-//          engines (a credit is held from the accept, through the dispatch
-//          pipeline or the TMA operand read, until the unit frees the
-//          entry), a warp's shared-memory counts and probe bit, fence.sh's
-//          count.
+//          (admission_refusal). A queue entry, an engine or a slot freed at
+//          t is seen from t + 1 -- the credits of the queues and engines (a
+//          credit is held from the accept, through the dispatch pipeline or
+//          the TMA operand read, until the unit frees the entry), a warp's
+//          probe bit. A warp's shared-memory order and fence.sh's count,
+//          freed at t, are seen from t + 2 (drive_shmem_counts).
 //          A bank's read and write inhibits are bits of the RF policy
 //          registers, set from the RF decisions of the cycle before: an
 //          async writer denied with service owed at t, or a reader denied

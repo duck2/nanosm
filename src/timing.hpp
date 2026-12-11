@@ -187,6 +187,11 @@ inline constexpr uint32_t branch_taken_interval = issue_to_branch_resolve + 1 + 
 // from z + this (src/machine/issue.cpp drive_depbar). A raise has no delay.
 inline constexpr uint32_t depbar_zero_to_issue = 1;
 
+// The same for a warp's shared-memory counts (its unserviced reads and writes,
+// its accesses not at the RAM): zero in Q from z -> an access or a fence.sh
+// they held issues from z + this (src/machine/shmem.cpp drive_shmem_counts).
+inline constexpr uint32_t shmem_count_zero_to_issue = 1;
+
 // Accepted issue -> the sample of every register the instruction reads (its
 // one round). A source read later (acc.st / stg.v8 data beat by beat, the
 // shared and global memory forms' registers by their collect stage or

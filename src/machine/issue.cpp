@@ -41,10 +41,12 @@ std::optional<uint8_t> depbar_wait(uint8_t wait_mask, uint8_t nonzero) {
 //   3. what the kind needs: arithmetic the SFU's occupancy countdown, then
 //      its write booking's calendar entry and its bank's write inhibit bit
 //      (the RF write policy, a cycle late like the read's); fence.sh every
-//      access of its warp at the RAM (its counts); a shared-memory access its
+//      access of its warp at the RAM; a shared-memory access its
 //      warp's order between the two sides (a read waits for the warp's
 //      unserviced writes, a write for its unserviced reads; each side keeps a
-//      warp's accesses in order by itself), then its queue's credit; the
+//      warp's accesses in order by itself), then its queue's credit (the
+//      order and the fence test the counts' nonzero bits, which clear a cycle
+//      after the count is zero: drive_shmem_counts); the
 //      tma, mma, acc.ld / acc.st and global-memory forms their credit (a
 //      tma.store its queue's, then a free store record's). A
 //      uniform-register writer (or usetp) needs nothing more: its write port
@@ -64,6 +66,15 @@ std::optional<Refusal> Machine::admission_refusal(const Warp& warp, const IssueP
         return credit_free(which) ? std::nullopt : std::optional{refusal};
     };
     const auto& counts = shmem_counts_.cur().at(warp.id);
+    // Whether a count's nonzero bit is clear. (The throw is a check of the
+    // model, not machine logic: a clear bit is a zero count.)
+    const auto clear = [&warp](bool nonzero, uint32_t count) {
+        if (!nonzero && count != 0) {
+            throw SimError("internal: warp " + std::to_string(warp.id) + "'s shmem count is " + std::to_string(count) +
+                " under a clear nonzero bit");
+        }
+        return !nonzero;
+    };
     switch (plan.unit) {
     case IssueUnit::alu:
     case IssueUnit::fpu:
@@ -82,12 +93,13 @@ std::optional<Refusal> Machine::admission_refusal(const Warp& warp, const IssueP
     case IssueUnit::mma: return credit(Credit::mma_queue, Refusal::mma_queue_full);
     case IssueUnit::acc_load: return credit(Credit::acc_ld, Refusal::acc_engine_busy);
     case IssueUnit::acc_store: return credit(Credit::acc_st, Refusal::acc_engine_busy);
-    case IssueUnit::fence: return counts.not_at_ram == 0 ? std::nullopt : std::optional{Refusal::shmem_fence};
+    case IssueUnit::fence:
+        return clear(counts.not_at_ram_nonzero, counts.not_at_ram) ? std::nullopt : std::optional{Refusal::shmem_fence};
     case IssueUnit::shared_read:
-        if (counts.writes != 0) return Refusal::shmem_ordered;
+        if (!clear(counts.writes_nonzero, counts.writes)) return Refusal::shmem_ordered;
         return credit(Credit::read_queue, Refusal::read_queue_full);
     case IssueUnit::shared_write:
-        if (counts.reads != 0) return Refusal::shmem_ordered;
+        if (!clear(counts.reads_nonzero, counts.reads)) return Refusal::shmem_ordered;
         return credit(Credit::write_queue, Refusal::write_queue_full);
     case IssueUnit::lsu: return credit(Credit::lsu_queue, Refusal::lsu_queue_full);
     case IssueUnit::uniform:
