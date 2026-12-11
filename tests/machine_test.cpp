@@ -49,7 +49,7 @@ void check_optional_field(const char* section, const char* field, uint32_t canon
     auto base = canonical_profile();
     if (make_valid) make_valid(base);
     auto other = base;
-    other.*member = canonical + 1;
+    other.*member = canonical == high ? canonical - 1 : canonical + 1;
     require(nanosm::device_profile_fingerprint(other) != nanosm::device_profile_fingerprint(base),
         name + " was omitted from the profile fingerprint");
 }
@@ -195,14 +195,15 @@ TEST(Machine, profile_is_validated_before_machine_allocation) {
 TEST(Machine, optional_profile_fields) {
     using P = nanosm::DeviceProfile;
     // A slower RF or URF read, or a slower uniform ALU, needs a later uniform write port.
-    const auto later_uniform_port = [](P& profile) { profile.urf_issue_to_port_cycles = 4; };
+    const auto later_uniform_port = [](P& profile) { profile.urf_issue_to_port_cycles = 6; };
     check_optional_field("rf", "read_latency_cycles", 2, &P::rf_read_latency_cycles, 1, 8, later_uniform_port);
+    check_optional_field("rf", "read_window_cycles", 3, &P::rf_read_window_cycles, 2, 3);
     check_optional_field("rf", "write_depth_cycles", 2, &P::rf_write_depth_cycles, 1, 8);
     check_optional_field("urf", "registers", 32, &P::urf_registers, 1, 64);
     check_optional_field("urf", "read_latency_cycles", 1, &P::urf_read_latency_cycles, 1, 8, later_uniform_port);
     check_optional_field("urf", "write_depth_cycles", 1, &P::urf_write_depth_cycles, 1, 8);
     check_optional_field("urf", "alu_latency_cycles", 1, &P::urf_alu_latency_cycles, 1, 8, later_uniform_port);
-    check_optional_field("urf", "issue_to_port_cycles", 3, &P::urf_issue_to_port_cycles, 1, 30);
+    check_optional_field("urf", "issue_to_port_cycles", 5, &P::urf_issue_to_port_cycles, 1, 30);
     check_optional_field("shmem", "read_queue_entries", 4, &P::shmem_read_queue_entries, 1, 16);
     check_optional_field("shmem", "write_queue_entries", 4, &P::shmem_write_queue_entries, 1, 16);
     check_optional_field("shmem", "writeback_entries", 2, &P::shmem_writeback_entries, 1, 1024);

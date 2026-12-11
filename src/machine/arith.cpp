@@ -203,9 +203,9 @@ bool takes_setp(IssueUnit unit) {
 // ===========================================================================
 
 // The arithmetic pipeline in the RF read stage: the instruction in its last stage has its
-// operands at the RF output and executes. The one in stage 0 (accepted last cycle) samples
-// its round, and its write mask with it: those lanes AND the issue cycle's active mask are
-// the result's lane enables.
+// operands at its unit and executes. The one in stage 0 (accepted last cycle) samples its
+// round, and its write mask with it: those lanes AND the issue cycle's active mask are the
+// result's lane enables.
 void Machine::step_arithmetic_reads(Wires& w) {
     if (const auto& ready = arithmetic_reads_.last(); ready.has_value()) execute_arithmetic(*ready);
     const auto& first = arithmetic_reads_.stage(0);
@@ -506,20 +506,19 @@ void Machine::declare_arithmetic_black_boxes() {
     const auto& c = config_;
     const uint64_t lanes = c.lanes;
     const uint64_t lane_bits = lanes * 32;
+    // Every register is sampled in the read window's first cycle, and waits out the rest of
+    // the window in the operand latches behind the RF's read registers.
     const auto operands = [&](uint64_t words) {
         return BlackBoxPort{std::to_string(words) + " vector operand" + (words == 1 ? "" : "s"), words * lane_bits,
-            "the vector RF's read registers (the memory's)"};
+            "the arithmetic pipeline's operand latches (in the open), behind the vector RF's read registers"};
     };
     const BlackBoxPort control{"instruction, warp, lane enables", 64 + bits_for(c.core_warps) + lanes,
         "the arithmetic pipeline's last stage (in the open)"};
     // The uniform word an instruction read in its round (ur2r's source, or a second source
-    // with the U bit). It waits in the operand latches when the URF's read delay is shorter
-    // than the RF's, else it comes straight from the URF's read registers.
+    // with the U bit). It is sampled with the vector registers and waits in the operand
+    // latches too.
     const auto uniform_operand = [&](const std::string& name) {
-        return BlackBoxPort{name, 32,
-            c.urf_read_latency_cycles < c.rf_read_latency_cycles
-                ? "the arithmetic pipeline's operand latches (in the open)"
-                : "the uniform register file's read registers (the memory's)"};
+        return BlackBoxPort{name, 32, "the arithmetic pipeline's operand latches (in the open)"};
     };
     // Each unit's operations are the opcodes the table gives it. The warp and destination
     // travel with a result because the write port needs them: the write was booked ahead,

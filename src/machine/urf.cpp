@@ -104,20 +104,22 @@ void Machine::check_urf_round_reads(const Wires& w) const {
 // ===========================================================================
 
 // The write in stage urf.issue_to_port_cycles - 1 is presented at the URF write port now. A
-// usetp there presents its predicate to the predicate file instead, the same bit to each
-// active lane. The write in the last stage is at the RAM now (land_urf_write).
+// usetp presents its predicate to the predicate file at the uniform ALU's output
+// (src/timing.hpp issue_to_usetp_port), the same bit to each active lane. The write in the
+// last stage is at the RAM now (land_urf_write).
 void Machine::urf_ram_stage(Wires& w) {
     const auto& pipe = urf_pipe_.cur();
+    if (const auto& usetp = pipe.at(issue_to_usetp_port(config_) - 1);
+        usetp.has_value() && is_usetp(usetp->instruction.opcode)) {
+        if (!usetp->value.has_value()) throw SimError("internal: a usetp left the uniform ALU without its value");
+        w.predicate_writes.push_back(PredicateWrite{usetp->warp, usetp->instruction.dst,
+            *usetp->value != 0 ? full_mask() : 0, usetp->active_mask});
+    }
     if (const auto& presented = pipe.at(config_.urf_issue_to_port_cycles - 1); presented.has_value()) {
         if (!presented->value.has_value()) {
             throw SimError("internal: a uniform write reached the URF write port without its value");
         }
-        if (is_usetp(presented->instruction.opcode)) {
-            w.predicate_writes.push_back(PredicateWrite{presented->warp, presented->instruction.dst,
-                *presented->value != 0 ? full_mask() : 0, presented->active_mask});
-        } else {
-            trace_->urf_write(cycle_, presented->warp, presented->instruction.dst, *presented->value);
-        }
+        trace_->urf_write(cycle_, presented->warp, presented->instruction.dst, *presented->value);
     }
     if (pipe.back().has_value()) w.urf_landing = pipe.back();
 }
@@ -125,12 +127,12 @@ void Machine::urf_ram_stage(Wires& w) {
 // The pipeline's work this cycle, by stage. Stage 0's write latches the operands sampled now.
 // Uniform arithmetic executes at stage urf.read_latency_cycles and carries its result as the
 // write's value from there. An r2ur carries lane 0 as its value from the sample on, standing
-// in for the RF's read stages. A usetp leaves at the write port's stage.
+// in for the RF's read stages. A usetp leaves at the stage it presents its predicate from.
 void Machine::step_urf(Wires& w) {
     const auto& pipe = urf_pipe_.cur();
     for (std::size_t stage = 0; stage + 1 < pipe.size(); ++stage) {
         if (!pipe[stage].has_value()) continue;
-        if (is_usetp(pipe[stage]->instruction.opcode) && stage + 1 == config_.urf_issue_to_port_cycles) {
+        if (is_usetp(pipe[stage]->instruction.opcode) && stage + 1 == issue_to_usetp_port(config_)) {
             w.urf_stage_work.emplace_back(stage, std::nullopt);
             continue;
         }

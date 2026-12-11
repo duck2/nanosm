@@ -85,7 +85,7 @@ struct FixedState {
 
     void record(const Instruction& inst, const DeviceProfile& profile) {
         for (const auto reg : rf_read_round(issue_sources(inst))) {
-            read_rem[reg] = std::max<int32_t>(read_rem[reg], static_cast<int32_t>(issue_to_sample + 1));
+            read_rem[reg] = std::max<int32_t>(read_rem[reg], static_cast<int32_t>(issue_to_last_sample(profile) + 1));
         }
         if (uses_arithmetic_pipeline(inst)) {
             if (const auto dst = vector_destination(inst); dst.has_value()) {

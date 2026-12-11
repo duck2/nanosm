@@ -588,8 +588,8 @@ TEST(Sanitizer, acc_ld_read_ownership) {
             setp.eq.u32 p5, r0, 0
             acc.ld.v8 r16, [ur8, 64] {pred=PT, stall=0, set=sb0, wait=-}
         )";
-        // One filler a cycle: a setp waits for the last write of its predicate, so they rotate.
-        for (uint32_t i = 0; i < gap; ++i) body += "setp.eq.u32 p" + std::to_string(1 + i % 6) + ", r0, 0\n";
+        // One filler a cycle.
+        for (uint32_t i = 0; i < gap; ++i) body += "nop\n";
         body += R"(
             mma.async.init.m64n64k8 [ur9], [ur1], [ur2] {pred=PT, stall=0, set=-, wait=-}
             halt {pred=PT, stall=0, set=-, wait=sb0}

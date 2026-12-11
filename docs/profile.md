@@ -40,15 +40,16 @@ cycle (`docs/machine.md`, "Issue's loop").
 |---|---|---|
 | `rf.banks` | 3 | banks of the vector register file; an instruction's distinct sources sit in different banks |
 | `rf.rows_per_bank` | 352 | rows per bank, one lane-wide register each. A warp gets `banks x rows_per_bank / warps` registers, at most 256: 66 at sixteen warps, 132 at eight |
-| `rf.read_ports_per_bank` | 1 | distinct registers one bank serves per cycle |
+| `rf.read_ports_per_bank` | 1 | distinct registers one bank serves per cycle. It must be 1 |
 | `rf.write_ports_per_bank` | 1 | writes one bank takes per cycle |
 | `rf.read_latency_cycles` | 2 | from a read's address to its value |
+| `rf.read_window_cycles` | 3 | the read window: the cycles after its issue that a fixed-latency instruction's register reads are given. 2 or 3. Its result is that much later (`docs/machine.md`, "From an instruction to the one that reads its result") |
 | `rf.write_depth_cycles` | 2 | from a write at the port to the RAM |
 | `urf.registers` | 32 | uniform registers per warp |
 | `urf.read_latency_cycles` | 1 | from a uniform read's address to its value |
 | `urf.write_depth_cycles` | 1 | from a uniform write at the port to the RAM |
 | `urf.alu_latency_cycles` | 1 | register stages of the uniform ALU |
-| `urf.issue_to_port_cycles` | 3 | every uniform writer presents its result this long after issue |
+| `urf.issue_to_port_cycles` | 5 | every uniform writer presents its result this long after issue. At least the longest of them: `r2ur`, 1 + (`rf.read_window_cycles` - 1) + `rf.read_latency_cycles` |
 
 ## Shared memory and barriers
 

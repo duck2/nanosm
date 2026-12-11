@@ -42,6 +42,7 @@ json profile_json(const DeviceProfile& p) {
             {"read_ports_per_bank", p.rf_read_ports_per_bank},
             {"write_ports_per_bank", p.rf_write_ports_per_bank},
             {"read_latency_cycles", p.rf_read_latency_cycles},
+            {"read_window_cycles", p.rf_read_window_cycles},
             {"write_depth_cycles", p.rf_write_depth_cycles},
         }},
         {"urf", {
@@ -191,12 +192,22 @@ void validate_device_profile(const DeviceProfile& p) {
         throw ProfileError("device profile: rf read_latency_cycles and write_depth_cycles must be in 1..8 "
             "register stages");
     }
+    // The read window. A window of 1 is not built, and the window needs one read port a bank.
+    if (p.rf_read_window_cycles < 2 || p.rf_read_window_cycles > limits::rf_read_window_cycles) {
+        throw ProfileError("device profile: rf read_window_cycles must be in 2.." +
+            std::to_string(limits::rf_read_window_cycles));
+    }
+    if (p.rf_read_ports_per_bank > 1) {
+        throw ProfileError("device profile: rf read_ports_per_bank is " + std::to_string(p.rf_read_ports_per_bank) +
+            "; the read window (rf read_window_cycles) is built for 1 read port a bank");
+    }
     // The stall count of the longest fixed-latency dependency: the distance from a producer's
     // issue to its reader's (src/timing.hpp issue_to_visible, less the reader's own sample).
     const uint32_t longest_execution = std::max({p.timing.alu, p.timing.fadd, p.timing.sfu});
-    if (p.rf_read_latency_cycles + longest_execution + p.rf_write_depth_cycles + 1 > encoding::stall_mask) {
-        throw ProfileError("device profile: the longest fixed-latency dependency (RF depths and execution) "
-            "must fit the five-bit stall field");
+    if (p.rf_read_window_cycles - 1 + p.rf_read_latency_cycles + longest_execution + p.rf_write_depth_cycles + 1 >
+        encoding::stall_mask) {
+        throw ProfileError("device profile: the longest fixed-latency dependency (the read window, RF depths and "
+            "execution) must fit the five-bit stall field");
     }
     // The uniform register file (src/timing.hpp).
     if (p.urf_registers == 0 || p.urf_registers > 64) {
@@ -218,7 +229,7 @@ void validate_device_profile(const DeviceProfile& p) {
         throw ProfileError("device profile: urf issue_to_port_cycles (" + std::to_string(p.urf_issue_to_port_cycles) +
             ") must cover the longest uniform-register writer, " + std::to_string(longest_writer) +
             " (the issue register + the larger of urf read_latency_cycles + alu_latency_cycles and rf "
-            "read_latency_cycles)");
+            "read_window_cycles - 1 + read_latency_cycles)");
     }
     if (p.urf_issue_to_port_cycles + p.urf_write_depth_cycles > encoding::stall_mask) {
         throw ProfileError("device profile: a dependent uniform-register read (urf issue_to_port_cycles + "
@@ -492,6 +503,7 @@ DeviceProfile parse_device_profile(std::string_view source) {
     p.rf_read_ports_per_bank = field<uint32_t>(rf, "read_ports_per_bank");
     p.rf_write_ports_per_bank = field<uint32_t>(rf, "write_ports_per_bank");
     optional_field(rf, "rf", "read_latency_cycles", 1, 8, p.rf_read_latency_cycles);
+    optional_field(rf, "rf", "read_window_cycles", 2, limits::rf_read_window_cycles, p.rf_read_window_cycles);
     optional_field(rf, "rf", "write_depth_cycles", 1, 8, p.rf_write_depth_cycles);
     // The uniform register file: an optional section.
     if (document.contains("urf")) {

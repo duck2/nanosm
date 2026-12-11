@@ -272,7 +272,7 @@ TEST(Rmw, reads_during_an_rmw) {
     auto reads = grants_of(machine, "A-read");
     reads.resize(std::min<std::size_t>(reads.size(), 4));
     require(reads == std::vector<Grant>{{e, "A-read", "rmw", 0}, {e + 1, "A-read", "simt", 0},
-                         {e + 2, "A-read", "tma", 0}, {e + 3, "A-read", "probe", 0}} && reads.back().cycle < w,
+                         {e + 4, "A-read", "tma", 0}, {e + 5, "A-read", "probe", 0}} && reads.back().cycle < w,
         "A-read did not serve an lds, the TMA and a probe between the RMW's read and its write:" + describe(reads) +
             " | issues" + issue_log(machine));
     require_lanes(machine, 3, 0x100 + 16, "lds.uni data");

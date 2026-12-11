@@ -582,8 +582,8 @@ private:
     using FixedRfWrites = Bounded<RfWrite, arithmetic_units>;
 
     // A fixed-latency instruction in the arithmetic pipeline (arithmetic_reads_), from its
-    // accepted issue until its operands are all at the RF output, when it executes: its
-    // operand latches.
+    // accepted issue until a read in the read window's last cycle would be at the RF output,
+    // when it executes: its operand latches.
     struct ArithmeticRead {
         uint32_t warp = 0;
         uint32_t pc = 0;                             // (S) PANIC text: the instruction's own pc
@@ -613,7 +613,7 @@ private:
     };
 
     // One uniform-register write in the URF write pipeline (src/timing.hpp), from its writer's
-    // accepted issue to its landing. A usetp rides it as far as the write port's stage, where
+    // accepted issue to its landing. A usetp rides it as far as the uniform ALU's output, where
     // its predicate goes to the predicate file.
     struct UrfWrite {
         uint32_t warp = 0;
@@ -1935,7 +1935,7 @@ private:
         std::optional<UrfWrite> urf_landing;
         std::optional<Bounded<uint32_t, limits::round_uniform_reads>> urf_sample;
         // The URF write pipeline's work this cycle, by stage: the write at that stage as it goes
-        // on, or nothing for a usetp leaving at the write port's stage.
+        // on, or nothing for a usetp leaving at the uniform ALU's output.
         Bounded<std::pair<std::size_t, std::optional<UrfWrite>>, 3> urf_stage_work;
         // The round counter's tma round sampled now.
         std::optional<TmaReadPair> tma_sampled;
@@ -2250,8 +2250,8 @@ private:
     Reg<uint32_t> sfu_busy_{clocked_,Unit::issue, "SFU occupancy countdown"};
     [[nodiscard]] uint32_t sfu_occupancy() const { return (config_.lanes + config_.sfu_lanes - 1) / config_.sfu_lanes; }
     // The arithmetic pipeline's operand latches: issue_to_operands stages. An instruction
-    // samples its round in stage 0 and executes from the last stage, its operands at the RF
-    // output.
+    // samples its round in stage 0 and executes from the last stage, when a read in the read
+    // window's last cycle would be at the RF output.
     Pipe<ArithmeticRead> arithmetic_reads_{clocked_,Unit::arithmetic, "arithmetic pipeline: operand latches"};
     // The RF write ports' reservation calendar: a count of booked ports per bank in each stage.
     // The last stage is this cycle's port, the stage before it the next cycle's, and so on.

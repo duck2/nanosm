@@ -283,7 +283,7 @@ TEST(FrontEnd, setp_to_branch_distance) {
     const auto& profile = canonical_profile();
     const auto setp = nanosm::decode(nanosm::assemble_asm(hand_asm(profile, "setp.eq.u32 p0, r0, r0\nhalt"), profile).words[0]);
     const auto distance = nanosm::issue_to_predicate_visible(setp, profile) - nanosm::issue_to_predicate_sample;
-    require(distance == 4, "the canonical setp -> bra.uni distance");
+    require(distance == 6, "the canonical setp -> bra.uni distance");
     const auto qtx = qtx_program("setp.eq.u32 p0, r0, r0\n@p0 bra.uni target\nmov r5, 1\ntarget: halt\n", profile);
     require(qtx.instructions[0].control.stall == distance, "qtxc did not place the bra.uni at the distance");
     const auto program = [&](uint32_t stall) {

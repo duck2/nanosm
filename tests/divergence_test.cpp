@@ -490,11 +490,11 @@ TEST(Divergence, early_write_mask_panics) {
         return std::make_unique<nanosm::Machine>(
             profile, nanosm::assemble_asm(hand_asm(profile, program), profile), launch_warps(1));
     };
-    const auto at = machine(4);
+    const auto at = machine(6);
     at->run(20000);
     require(at->read_reg(0, 3, 1) == 5, "at the scheduled distance the write mask did not see the compare's predicate");
 #if NANOSM_SANITIZER
-    const auto early = machine(3);
+    const auto early = machine(5);
     expect_panic(*early, {"predicate RAW hazard: missing stall for p0"}, "a masked instruction one cycle early");
 #endif
 }
@@ -577,7 +577,7 @@ DONE:   stg    [%out_ptr], %steps
     nanosm::Machine shipped_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(shipped_prog), profile), make_launch());
     shipped_machine.run(1000000);
     check_run(shipped_machine, "shipped diverge.qtx");
-    require_eq(shipped_machine.cycle(), uint64_t{6935}, "shipped kernels/diverge.qtx cycle count moved");
+    require_eq(shipped_machine.cycle(), uint64_t{7569}, "shipped kernels/diverge.qtx cycle count moved");
 
     nanosm::Machine plain_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(plain_prog), profile), make_launch());
     plain_machine.run(1000000);

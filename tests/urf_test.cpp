@@ -89,7 +89,7 @@ TEST(Urf, uniform_arithmetic_and_moves) {
 // and each warp's dependent reader at its pinned issue cycle.
 TEST(Urf, write_and_read_timing) {
     const auto& profile = canonical_profile();
-    require(nanosm::issue_to_urf_port(profile) == 3 && nanosm::issue_to_urf_visible(profile) == 5,
+    require(nanosm::issue_to_urf_port(profile) == 5 && nanosm::issue_to_urf_visible(profile) == 7,
         "the canonical URF write port and visibility distances");
     const auto scheduled = qtx_program(R"(
         umov  ur1, 7
@@ -98,19 +98,19 @@ TEST(Urf, write_and_read_timing) {
         addi  r2, r1, 1
         halt
     )", profile);
-    require_eq(scheduled.instructions[0].control.stall, 4, "qtxc: uniform write -> uniform read");
-    require_eq(scheduled.instructions[1].control.stall, 4, "qtxc: uniform write -> ur2r");
-    require_eq(scheduled.instructions[2].control.stall, 6, "qtxc: ur2r -> vector read (like mov)");
+    require_eq(scheduled.instructions[0].control.stall, 6, "qtxc: uniform write -> uniform read");
+    require_eq(scheduled.instructions[1].control.stall, 6, "qtxc: uniform write -> ur2r");
+    require_eq(scheduled.instructions[2].control.stall, 8, "qtxc: ur2r -> vector read (like mov)");
     // A uniform second source of a per-lane instruction.
     const auto uniform_b = qtx_program("umov ur2, 7\nadd r3, r1, ur2\nhalt\n", profile);
-    require_eq(uniform_b.instructions[0].control.stall, 4, "qtxc: uniform write -> add's uniform source");
+    require_eq(uniform_b.instructions[0].control.stall, 6, "qtxc: uniform write -> add's uniform source");
     nanosm::Machine at_distance(profile, compile("umov ur2, 7\nadd r3, r1, ur2\nhalt\n"), launch_warps(1));
     at_distance.run(20000);
     require(at_distance.read_reg(0, 5, 3) == 7, "add read its uniform source wrong");
 #if NANOSM_SANITIZER
     nanosm::Machine early(profile, nanosm::assemble_asm(hand_asm(profile,
-        "umov ur2, 7 {pred=PT, stall=3, set=-, wait=-}\nadd r3, r1, ur2\nhalt"), profile), launch_warps(1));
-    expect_panic(early, {"URF RAW hazard: missing stall for ur2"}, "add three cycles after its uniform source");
+        "umov ur2, 7 {pred=PT, stall=5, set=-, wait=-}\nadd r3, r1, ur2\nhalt"), profile), launch_warps(1));
+    expect_panic(early, {"URF RAW hazard: missing stall for ur2"}, "add one cycle early after its uniform source");
 #endif
 
     nanosm::Machine machine(profile, compile(R"(
@@ -128,7 +128,7 @@ TEST(Urf, write_and_read_timing) {
         require(write_cycles.insert(write.cycle).second, "two UR writes presented in one cycle");
         const auto& issues = write.reg == 0 ? usreads : uaddis;
         const bool matched = std::any_of(issues.begin(), issues.end(), [&](const auto& issue) {
-            return issue.warp == write.warp && issue.cycle + 3 == write.cycle;
+            return issue.warp == write.warp && issue.cycle + nanosm::issue_to_urf_port(profile) == write.cycle;
         });
         require(matched, "a UR write was not presented at its writer's issue + L");
         require(write.value == static_cast<int64_t>(write.reg == 0 ? write.warp : write.warp + 10),
@@ -142,7 +142,7 @@ TEST(Urf, write_and_read_timing) {
         };
         // Cycles each warp's uaddi waits for the issue slot.
         const std::array<uint64_t, 4> late{0, 5, 0, 1};
-        require_eq(of_warp(uaddis), of_warp(usreads) + 4 + late[warp],
+        require_eq(of_warp(uaddis), of_warp(usreads) + 6 + late[warp],
             "warp " + std::to_string(warp) + ": the dependent uniform reader's issue (L + Wu after its writer, "
             "and its wait for the issue slot)",
             issue_log(machine));
@@ -274,41 +274,45 @@ TEST(Urf, toolchain_forms_and_refusals) {
 }
 
 // The rules between the URF's profile fields, and a profile with a longer write delay: qtxc's
-// stall and the cycle of the write follow it.
+// stall and the cycle of the write follow it, and a usetp's distance to its branch does not.
 TEST(Urf, profile_fields) {
     const auto& canonical = canonical_profile();
     require(canonical.urf_registers == 32 && canonical.urf_read_latency_cycles == 1 &&
             canonical.urf_write_depth_cycles == 1 && canonical.urf_alu_latency_cycles == 1 &&
-            canonical.urf_issue_to_port_cycles == 3, "canonical URF fields");
-    require(nanosm::urf_longest_writer_path(canonical) == 3, "the canonical longest uniform writer path");
+            canonical.urf_issue_to_port_cycles == 5, "canonical URF fields");
+    require(nanosm::urf_longest_writer_path(canonical) == 5, "the canonical longest uniform writer path");
     const auto rejected = [](const nanosm::DeviceProfile& profile, const std::string& needle, const std::string& what) {
         expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(profile); }, {needle}, what);
     };
     auto slow_alu = canonical;
-    slow_alu.urf_alu_latency_cycles = 2;
-    rejected(slow_alu, "must cover the longest uniform-register writer, 4", "uniform ALU 2 with L 3");
+    slow_alu.urf_alu_latency_cycles = 4;
+    rejected(slow_alu, "must cover the longest uniform-register writer, 6", "a uniform ALU past the port");
     auto slow_rf = canonical;
     slow_rf.rf_read_latency_cycles = 3;
-    rejected(slow_rf, "must cover the longest uniform-register writer, 4", "rf read latency 3 with L 3");
+    rejected(slow_rf, "must cover the longest uniform-register writer, 6", "r2ur's read past the port");
+    auto short_window = canonical;
+    short_window.rf_read_window_cycles = 2;
+    short_window.urf_issue_to_port_cycles = 4;
+    nanosm::validate_device_profile(short_window);
     auto slow_urf = canonical;
     slow_urf.urf_read_latency_cycles = 3;
-    slow_urf.urf_issue_to_port_cycles = 5;
     rejected(slow_urf, "may not exceed rf read_latency_cycles", "URF read latency 3 above the RF's 2");
-    slow_alu.urf_issue_to_port_cycles = 4;
+    slow_alu.urf_issue_to_port_cycles = 6;
     nanosm::validate_device_profile(slow_alu);
 
     auto padded = canonical;
-    padded.urf_issue_to_port_cycles = 4;
-    const auto source = std::string("umov ur1, 7\nuaddi ur2, ur1, 1\nhalt\n");
-    require(qtx_program(source, padded).instructions[0].control.stall == 5,
-        "L 4: qtxc's stall before a dependent uniform reader");
+    padded.urf_issue_to_port_cycles = 6;
+    const auto source = std::string("umov ur1, 7\nuaddi ur2, ur1, 1\nusetp.eq.u32 p0, ur2, 8\n@p0 bra.uni end\nend: halt\n");
+    const auto scheduled = qtx_program(source, padded);
+    require(scheduled.instructions[0].control.stall == 7, "a later port: qtxc's stall before a dependent uniform reader");
+    require(scheduled.instructions[2].control.stall == 3, "a later port moved the stall from a usetp to its bra.uni");
     nanosm::Machine machine(padded, compile(source, padded), launch_warps(1), {.timeline = true});
     machine.run(20000);
-    require(machine.read_ureg(0, 2) == 8, "L 4: wrong value");
+    require(machine.read_ureg(0, 2) == 8, "a later port: wrong value");
     const auto writes = ur_writes(machine);
     const auto umov = issues_named(machine, "umov");
-    require(writes.size() == 2 && umov.size() == 1 && writes[0].cycle == umov[0].cycle + 4,
-        "L 4: the write was not presented at issue + L");
+    require(writes.size() == 2 && umov.size() == 1 && writes[0].cycle == umov[0].cycle + 6,
+        "a later port: the write was not presented at issue + L");
 }
 
 // The trace: one "UR write" instant per uniform write, with the register and value, and the
@@ -408,7 +412,7 @@ TEST(Urf, uniform_compare_loop_and_timing) {
         halt
     )";
     const auto scheduled = qtx_program(source, profile);
-    require(scheduled.instructions.at(3).control.stall == 4, "qtxc: the stall from a uniform write to a usetp");
+    require(scheduled.instructions.at(3).control.stall == 6, "qtxc: the stall from a uniform write to a usetp");
     require(scheduled.instructions.at(4).control.stall == 3, "qtxc: the stall from a usetp to its bra.uni");
     const auto kernel = compile(source);
     require(kernel.register_count == 0, "the uniform loop allocated vector registers");
@@ -440,13 +444,13 @@ TEST(Urf, early_uniform_compare_or_branch_panics) {
         return std::make_unique<nanosm::Machine>(
             profile, nanosm::assemble_asm(hand_asm(profile, program), profile), launch_warps(1));
     };
-    const auto at = machine(4, 3);
+    const auto at = machine(6, 3);
     at->run(20000);
     require(at->read_ureg(0, 2) == 2, "at the distances the bra.uni did not see the compare's predicate");
 #if NANOSM_SANITIZER
-    const auto early_compare = machine(3, 3);
-    expect_panic(*early_compare, {"URF RAW hazard: missing stall for ur1"}, "usetp three cycles after its source");
-    const auto early_branch = machine(4, 2);
+    const auto early_compare = machine(5, 3);
+    expect_panic(*early_compare, {"URF RAW hazard: missing stall for ur1"}, "usetp one cycle early after its source");
+    const auto early_branch = machine(6, 2);
     expect_panic(*early_branch, {"predicate RAW hazard: missing stall for p0"}, "bra.uni two cycles after usetp");
 #endif
 }

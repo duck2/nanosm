@@ -471,7 +471,7 @@ TEST(Shmem, round_robin_tma_reads_and_loads) {
         const std::string priming = primed ? "lds.uni r5, [ur1 + 8] {pred=PT, stall=0, set=sb3, wait=-}\n"
                                              "lds.uni r6, [ur1 + 12] {pred=PT, stall=0, set=sb4, wait=-}\n"
                                            : "";
-        const std::string stall = "16";
+        const std::string stall = "26";
         // The TMA's operands: its buffer in ur10, its mbar in ur11, its coordinate in ur8.
         auto machine = gmem_debug_machine(profile, with_blocker(priming +
             "umov ur10, 1024\numov ur11, 4104\numov ur8, 0 {pred=PT, stall=" + stall + ", set=-, wait=-}\n" + R"(
@@ -1431,12 +1431,12 @@ TEST(Shmem, predicate_sampled_at_issue_plus_one) {
         mov r5, 7
         andi r2, r1, 1
         shli r1, r1, 2
-        setp.ne.u32 p1, r2, 0 {pred=PT, stall=4, set=-, wait=-}
+        setp.ne.u32 p1, r2, 0 {pred=PT, stall=6, set=-, wait=-}
         sts [r1 + 256], r5 {pred=p1, stall=0, set=sb0, wait=-}
         halt {pred=PT, stall=0, set=-, wait=sb0}
     )");
     machine->run();
-    require_eq(issued_at(*machine, 5 * 8).at(0), issued_at(*machine, 4 * 8).at(0) + 4,
+    require_eq(issued_at(*machine, 5 * 8).at(0), issued_at(*machine, 4 * 8).at(0) + 6,
         "the masked sts's issue (the setp's stall count after the setp)", issue_log(*machine));
     // (the image's word w holds 0x100 + w)
     require_lanes(shmem_lanes(*machine, 256), [](uint32_t lane) { return lane % 2 == 1 ? 7u : 0x100 + 64 + lane; },

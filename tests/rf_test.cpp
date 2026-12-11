@@ -29,25 +29,28 @@ void check_read_capacity(const nanosm::Machine& machine, const nanosm::DevicePro
 // at any shmem depths.
 uint8_t shifted_fadd_latency(const nanosm::DeviceProfile& profile, uint32_t base) {
     return static_cast<uint8_t>(base + profile.shmem_port_a_depth + profile.shmem_read_latency_cycles +
-        issue_to_shmem_grant(profile) - nanosm::issue_to_dispatch(profile) - 1);
+        issue_to_shmem_grant(profile) - nanosm::issue_to_operands(profile) - 1);
 }
 
-// The canonical profile at the given RF read latency and write depth, with a uniform write path
-// long enough for the read latency.
-nanosm::DeviceProfile rf_depth_profile(uint32_t lr, uint32_t wd) {
+// The canonical profile at the given RF read latency, write depth and read window, with a uniform
+// write path long enough for them.
+nanosm::DeviceProfile rf_depth_profile(uint32_t lr, uint32_t wd, uint32_t window) {
     auto profile = canonical_profile();
     profile.rf_read_latency_cycles = lr;
     profile.rf_write_depth_cycles = wd;
-    profile.urf_issue_to_port_cycles = std::max(profile.urf_issue_to_port_cycles, 1 + lr);
+    profile.rf_read_window_cycles = window;
+    profile.urf_issue_to_port_cycles =
+        std::max(profile.urf_issue_to_port_cycles, nanosm::urf_longest_writer_path(profile));
     nanosm::validate_device_profile(profile);
     return profile;
 }
 
-const std::vector<std::pair<uint32_t, uint32_t>> rf_depths = {{1, 1}, {2, 2}, {3, 1}};
+// Read latency, write depth, read window.
+const std::vector<std::array<uint32_t, 3>> rf_depths = {{1, 1, 3}, {2, 2, 3}, {3, 1, 3}, {2, 2, 2}};
 
 std::string depth_what(const nanosm::DeviceProfile& profile) {
-    return "Lr/Wd " + std::to_string(profile.rf_read_latency_cycles) + "/" +
-        std::to_string(profile.rf_write_depth_cycles) + ": ";
+    return "Lr/Wd/window " + std::to_string(profile.rf_read_latency_cycles) + "/" +
+        std::to_string(profile.rf_write_depth_cycles) + "/" + std::to_string(profile.rf_read_window_cycles) + ": ";
 }
 
 // Every debug "RF read" sample of warp 0, by cycle: (register, bank).
@@ -88,7 +91,8 @@ void require_holes_used(const nanosm::Machine& machine, const Slices& refused) {
 // reader gets the old value. A counted loop in several warps ends with the right count.
 TEST(Rf, rf_one_round_war_and_branch) {
     const auto& profile = canonical_profile();
-    require(nanosm::issue_to_sample + 1 < nanosm::earliest_rf_visible(profile), "a younger write could land first");
+    require(nanosm::issue_to_last_sample(profile) + 1 < nanosm::earliest_rf_visible(profile),
+        "a younger write could land first");
     const auto fixed_writer = qtx_program("add r2, r0, r1\nmov r1, 7\nhalt", profile);
     require_eq(fixed_writer.instructions[0].control.stall, 0, "qtxc's WAR stall before a fixed writer (none needed)");
     const auto source = "add r2, r0, r1\nlds r1, [r5]\nhalt";
@@ -164,8 +168,8 @@ TEST(Rf, lds_issue_ignores_its_rounds) {
     const auto one_round_port =
         issue_to_shmem_grant(profile, true) + profile.shmem_port_a_depth + profile.shmem_read_latency_cycles + 1;
     const auto fadd_before_lds = alu_distance(profile) - 1; // shli, fadd, (stall), lds
-    profile.timing.fadd = static_cast<uint8_t>(fadd_before_lds + one_round_port + 1 -
-        nanosm::issue_register_stages - profile.rf_read_latency_cycles);
+    profile.timing.fadd =
+        static_cast<uint8_t>(fadd_before_lds + one_round_port + 1 - nanosm::issue_to_operands(profile));
     const std::string body = R"(
         sread r0, LANE_ID
         umov ur4, 0
@@ -357,15 +361,15 @@ TEST(Rf, round_robin_grant) {
 }
 
 // An acc.ld whose first beat is denied its bank's write port by fixed bookings: the whole transfer
-// pipeline holds and then resumes with no bubble, a later beat is denied once more, and the depbar
-// clears as the last beat lands.
+// pipeline holds and then resumes with no bubble, two later beats are denied once more each, and
+// the depbar clears as the last beat lands.
 TEST(Rf, acc_ld_pipeline_freeze) {
     auto profile = canonical_profile();
     const auto t = nanosm::issue_to_dispatch(profile);
     const auto dt = profile.tmem_port_depth;
     const auto lt = profile.tmem_read_latency_cycles;
-    // The acc.ld's stall: the add r46 issues shortly before beat 0 is at the pipeline's output.
-    const auto r46_after = t + 1 + dt + lt - 3;
+    // The acc.ld's stall: the add r47 issues the cycle after beat 0 is at the pipeline's output.
+    const auto r47_after = t + 1 + dt + lt + 1;
     const std::string body = R"(
         sread r0, LANE_ID
         addi r0, r0, 1
@@ -386,9 +390,9 @@ TEST(Rf, acc_ld_pipeline_freeze) {
         fadd r34, r10, r10
         fadd r37, r10, r10
         fadd r40, r10, r10
-        acc.ld.v8 r16, [ur8, 64] {pred=PT, stall=)" + std::to_string(r46_after) + R"(, set=sb1, wait=-}
-        add r46, r10, r10 {pred=PT, stall=1, set=-, wait=-}
-        add r43, r10, r10
+        acc.ld.v8 r16, [ur8, 64] {pred=PT, stall=)" + std::to_string(r47_after) + R"(, set=sb1, wait=-}
+        add r47, r10, r10 {pred=PT, stall=1, set=-, wait=-}
+        add r46, r10, r10
         halt {pred=PT, stall=0, set=-, wait=sb1}
     )";
     profile.timing.fadd = 1;
@@ -401,8 +405,7 @@ TEST(Rf, acc_ld_pipeline_freeze) {
         first_fadd = issued_at(*calibration, 13 * 8).at(0);
     }
     const auto p = acc_ld_issue + t + 1 + dt + lt;
-    profile.timing.fadd = static_cast<uint8_t>(p - first_fadd - nanosm::issue_register_stages -
-        profile.rf_read_latency_cycles);
+    profile.timing.fadd = static_cast<uint8_t>(p - first_fadd - nanosm::issue_to_operands(profile));
     auto machine = debug_machine(profile, body);
     struct Seen {
         uint64_t tmem_reads = 0;
@@ -429,7 +432,9 @@ TEST(Rf, acc_ld_pipeline_freeze) {
         require(at.sb1 == 1 && !at.done, "the depbar or done() moved while a beat was held");
     }
     const auto wd = profile.rf_write_depth_cycles;
-    const std::vector<uint64_t> port{p + 6, p + 7, p + 8, p + 9, p + 10, p + 11, p + 13, p + 14};
+    // The add r47's booking meets beat 1 in its bank, and the add r46's (issued as its bank's
+    // inhibition ends) meets beat 6.
+    const std::vector<uint64_t> port{p + 6, p + 8, p + 9, p + 10, p + 11, p + 12, p + 14, p + 15};
     for (uint32_t beat = 0; beat < 8; ++beat) {
         const auto reg = 16 + beat;
         require_eq(written.at(reg), std::vector<uint64_t>{port[beat] + wd},
@@ -493,8 +498,8 @@ TEST(Rf, writeback_buffer) {
 // of src/timing.hpp, at several RF depths, with no port or issue slot contested. Then a compare of
 // a register with itself: one read, and the halt behind it waits for the predicate.
 TEST(Rf, helper_contract) {
-    for (const auto& [lr, wd] : rf_depths) {
-        const auto profile = rf_depth_profile(lr, wd);
+    for (const auto& [lr, wd, window] : rf_depths) {
+        const auto profile = rf_depth_profile(lr, wd, window);
         const auto what = depth_what(profile);
         const auto kernel = hand_assemble(hand_asm(profile, R"(
             mov r1, 7
@@ -617,8 +622,7 @@ TEST(Rf, helper_contract) {
     nanosm::Machine predicate(profile, compile("setp.eq.u32 p0, r0, r0\nhalt", profile), launch_warps(1),
         {.timeline = true, .debug = true});
     predicate.run();
-    require(predicate.cycle() == nanosm::fetch_to_issue + nanosm::issue_to_sample + profile.rf_read_latency_cycles +
-                profile.timing.alu + 1,
+    require(predicate.cycle() == nanosm::fetch_to_issue + nanosm::issue_to_operands(profile) + profile.timing.alu + 1,
         "the run did not end as the setp's predicate landed");
     const auto reads = events_named(predicate, "RF read");
     require(reads.size() == 1 && reads[0].start_cycle == nanosm::fetch_to_issue + nanosm::issue_to_sample,
@@ -628,8 +632,8 @@ TEST(Rf, helper_contract) {
 // A dependent add at qtxc's distance from its producer reads the new value, at several RF depths.
 // One cycle earlier the sanitizer panics, and without the sanitizer the add reads the old value.
 TEST(Rf, dependent_add_distance) {
-    for (const auto& [lr, wd] : rf_depths) {
-        const auto profile = rf_depth_profile(lr, wd);
+    for (const auto& [lr, wd, window] : rf_depths) {
+        const auto profile = rf_depth_profile(lr, wd, window);
         const auto what = depth_what(profile);
         const auto scheduled = qtx_program("add r1, r0, r0\nadd r2, r1, r1\nhalt\n", profile);
         const auto distance = nanosm::issue_to_visible(scheduled.instructions[0], profile) - nanosm::issue_register_stages;
@@ -661,8 +665,8 @@ TEST(Rf, dependent_add_distance) {
 // write land last. With a shorter stall the sanitizer panics, and without the sanitizer the older
 // value stays.
 TEST(Rf, waw_order) {
-    for (const auto& [lr, wd] : rf_depths) {
-        const auto profile = rf_depth_profile(lr, wd);
+    for (const auto& [lr, wd, window] : rf_depths) {
+        const auto profile = rf_depth_profile(lr, wd, window);
         const auto what = depth_what(profile);
         const auto scheduled = qtx_program("fadd r3, r1, r1\nadd r3, r2, r2\nhalt\n", profile);
         const uint64_t stall = profile.timing.fadd - profile.timing.alu + 1;
@@ -692,8 +696,8 @@ TEST(Rf, waw_order) {
 // An lds.uni's result and an earlier add's booking meet at one bank's write port, at several RF
 // depths: the booking keeps its cycle and the load's result is written the cycle after.
 TEST(Rf, async_writer_vs_fixed_booking) {
-    for (const auto& [lr, wd] : rf_depths) {
-        const auto profile = rf_depth_profile(lr, wd);
+    for (const auto& [lr, wd, window] : rf_depths) {
+        const auto profile = rf_depth_profile(lr, wd, window);
         const auto what = depth_what(profile);
         nanosm::Instruction add;
         add.opcode = nanosm::Opcode::add;
@@ -720,12 +724,44 @@ TEST(Rf, profile_fields) {
     auto profile = canonical_profile();
     profile.rf_read_latency_cycles = 8;
     profile.rf_write_depth_cycles = 8;
-    profile.urf_issue_to_port_cycles = 1 + 8;
-    profile.timing.sfu = static_cast<uint8_t>(31 - (8 + 8 + 1));
+    profile.urf_issue_to_port_cycles = nanosm::urf_longest_writer_path(profile);
+    profile.timing.sfu = static_cast<uint8_t>(31 - (profile.rf_read_window_cycles - 1 + 8 + 8 + 1));
     nanosm::validate_device_profile(profile);
     ++profile.timing.sfu;
     expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(profile); }, {"five-bit stall field"},
         "a fixed dependency longer than the stall field");
+}
+
+// The read window as timing: each unit's write port and its dependent's distance at the canonical
+// window, a window of 2 one cycle sooner, and the profiles the window refuses.
+TEST(Rf, read_window_distances) {
+    const auto& canonical = canonical_profile();
+    auto narrow = canonical;
+    narrow.rf_read_window_cycles = 2;
+    nanosm::validate_device_profile(narrow);
+    struct Row {
+        std::string line;
+        uint32_t port;   // issue to the write port (a setp: the predicate file's input)
+        uint32_t reader; // issue to a dependent instruction's issue
+    };
+    for (const auto& row : std::vector<Row>{{"add r1, r0, r0", 6, 8}, {"fadd r1, r0, r0", 9, 11},
+             {"ex2 r1, r0", 16, 18}, {"setp.eq.u32 p0, r0, r0", 6, 6}, {"setp.eq.f32 p0, r0, r0", 9, 9}}) {
+        const auto op = nanosm::decode(nanosm::assemble_asm(hand_asm(canonical, row.line + "\nhalt"), canonical).words[0]);
+        const auto reader = nanosm::is_setp(op.opcode)
+            ? nanosm::issue_to_predicate_visible(op, canonical) - nanosm::issue_to_predicate_sample
+            : nanosm::issue_to_visible(op, canonical) - nanosm::issue_to_sample;
+        require(nanosm::issue_to_port(op, canonical) == row.port && reader == row.reader, row.line + ": its distances");
+        require(nanosm::issue_to_port(op, narrow) + 1 == row.port, row.line + ": a narrower window is not a cycle sooner");
+    }
+    const auto refused = [&](const std::function<void(nanosm::DeviceProfile&)>& change, const std::string& needle,
+                             const std::string& what) {
+        auto profile = canonical;
+        change(profile);
+        expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(profile); }, {needle}, what);
+    };
+    refused([](auto& p) { p.rf_read_window_cycles = 1; }, "rf read_window_cycles must be in", "a window of one cycle");
+    refused([](auto& p) { p.rf_read_window_cycles = 4; }, "rf read_window_cycles must be in", "a window past the limit");
+    refused([](auto& p) { p.rf_read_ports_per_bank = 2; }, "1 read port a bank", "two read ports a bank");
 }
 
 // Two of the ALU's, FPU's and SFU's fixed write delays may be equal or two or more apart, never
@@ -741,15 +777,15 @@ TEST(Rf, write_delays_one_apart_are_refused) {
     fpu.timing.fadd = static_cast<uint8_t>(fpu.timing.alu + 1);
     expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(fpu); },
         {"the ALU's and the FPU's fixed RF write delays differ by exactly one cycle",
-            "issue + 4 from core.alu_latency_cycles = 1", "issue + 5 from core.fadd_latency_cycles = 2",
+            "issue + 6 from core.alu_latency_cycles = 1", "issue + 7 from core.fadd_latency_cycles = 2",
             "equal or at least two cycles apart"},
         "an FPU one cycle behind the ALU");
     auto sfu = canonical_profile();
     sfu.timing.fadd = static_cast<uint8_t>(sfu.timing.sfu + 1);
     expect_error<nanosm::ProfileError>([&] { nanosm::validate_device_profile(sfu); },
         {"the FPU's and the special-function unit's fixed RF write delays differ by exactly one cycle",
-            "issue + 15 from core.fadd_latency_cycles = 12",
-            "issue + 14 from sfu.latency_cycles = 8 with sfu.lanes = 4 of 16 lanes (11 cycles)"},
+            "issue + 17 from core.fadd_latency_cycles = 12",
+            "issue + 16 from sfu.latency_cycles = 8 with sfu.lanes = 4 of 16 lanes (11 cycles)"},
         "an FPU one cycle behind the SFU");
 }
 
@@ -890,9 +926,9 @@ TEST(Rf, same_bank_sources_are_malformed) {
             "qtxc's repair of '" + line + "': " +
                 (repaired.warnings.empty() ? std::string("no warning") : repaired.warnings.front()));
         (void)nanosm::assemble_asm(nanosm::emit_asm(repaired), profile);
-        // The same line compiled for a looser profile and restamped for this one.
+        // The same line compiled for a profile whose banks part its sources, restamped for this one.
         auto loose = profile;
-        loose.rf_read_ports_per_bank = 3;
+        loose.rf_banks = 4;
         auto program = qtx_program(source, loose);
         program.profile_fingerprint = nanosm::device_profile_fingerprint(profile);
         const auto assembler = error_of<nanosm::SimError>(

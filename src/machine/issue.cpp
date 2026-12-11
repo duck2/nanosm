@@ -428,7 +428,7 @@ void Machine::accept_arithmetic(Warp& warp, const Instruction& inst, const Issue
         trace_->sfu_accept(sfu_occupancy());
     }
     for (const auto reg : plan.reads) {
-        sanitizer_.record_reg_read_until(warp.id, reg, cycle_ + issue_to_sample + 1);
+        sanitizer_.record_reg_read_until(warp.id, reg, cycle_ + issue_to_last_sample(config_) + 1);
     }
     if (plan.write_reg.has_value()) {
         sanitizer_.record_reg_ready(warp.id, *plan.write_reg, cycle_ + issue_to_visible(inst, config_));
@@ -457,7 +457,9 @@ void Machine::accept_uniform(Warp& warp, const Instruction& inst, const IssuePla
     if (inst.opcode == Opcode::r2ur) sanitizer_.check_uniform_mask(site(warp, inst), active_mask(warp.id), full_mask());
     w.issue.rf_read_banks.assign(config_.rf_banks, 0);
     for (const auto bank : plan.read_banks) ++w.issue.rf_read_banks[bank];
-    for (const auto reg : plan.reads) sanitizer_.record_reg_read_until(warp.id, reg, cycle_ + issue_to_sample + 1);
+    for (const auto reg : plan.reads) {
+        sanitizer_.record_reg_read_until(warp.id, reg, cycle_ + issue_to_last_sample(config_) + 1);
+    }
     if (is_usetp(inst.opcode)) {
         sanitizer_.record_pred_ready(warp.id, inst.dst, cycle_ + issue_to_uniform_predicate_visible(config_));
     } else {

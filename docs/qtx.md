@@ -276,8 +276,8 @@ qtxc makes every instruction wait for what it depends on, in two ways, and the s
 assembly shows both in each instruction's `{...}`.
 
 A result that arrives a fixed number of cycles after its instruction (the ALU's, the
-FPU's, the special-function unit's, a uniform instruction's) is waited for with a **stall**: `stall=9` on an `fadd`
-says the warp's next instruction issues nine cycles after it, because that instruction
+FPU's, the special-function unit's, a uniform instruction's) is waited for with a **stall**: `stall=11` on an `fadd`
+says the warp's next instruction issues eleven cycles after it, because that instruction
 reads its result. `docs/machine.md` ("From an instruction to the one that reads its result")
 has the numbers. An independent instruction written between the two uses those cycles.
 

@@ -65,7 +65,7 @@ WORK:
     nanosm::Machine drained_machine(profile, nanosm::assemble_asm(nanosm::emit_asm(drained), profile), launch);
     drained_machine.run();
     require_lanes(shmem_lanes(drained_machine, 0), [](uint32_t lane) { return 110 + lane; }, "drained stored sums");
-    require_eq(machine.cycle() + 64, drained_machine.cycle(),
+    require_eq(machine.cycle() + nanosm::branch_taken_interval + 10 * alu_distance(profile), drained_machine.cycle(),
         "overlapping the addi chain across bra.uni did not save the expected cycles");
 
 #if NANOSM_SANITIZER
@@ -431,11 +431,13 @@ TEST(Schedule, conditional_bra_uni_to_next_instruction) {
         add    %x, %lane, %lane
         mov    %t0, 1
         mov    %t1, 2
+        mov    %t2, 0
     @p0 bra.uni NEXT
     NEXT:
         add    %y, %x, %x
         add    %y, %y, %t0
         add    %y, %y, %t1
+        add    %y, %y, %t2
         halt
     )";
     const auto program = nanosm::compile_qtx(source, profile);
@@ -443,7 +445,7 @@ TEST(Schedule, conditional_bra_uni_to_next_instruction) {
         [](const nanosm::Instruction& inst) { return inst.opcode == nanosm::Opcode::bra_uni; });
     require(bra != program.instructions.end(), "missing bra.uni in fall-through target test");
     require_eq(bra->imm, 0, "NEXT is not the immediately following instruction");
-    require_eq(bra->control.stall, uint8_t{3},
+    require_eq(bra->control.stall, static_cast<uint8_t>(alu_distance(profile) - 4),
         "conditional bra.uni to NEXT did not count down by branch_not_taken_interval");
 
     const auto kernel = nanosm::assemble_asm(nanosm::emit_asm(program), profile);

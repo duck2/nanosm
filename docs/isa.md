@@ -79,11 +79,11 @@ not an instruction: a fetch past the kernel's end reads zero words.
 - **Wait mask.** The instruction does not issue while any depbar it names is above zero,
   nor in the first cycle it is zero again (`docs/machine.md`).
 
-A worked word, from `fadd r1, r1, r1 {pred=PT, stall=9, set=-, wait=sb0}`:
+A worked word, from `fadd r1, r1, r1 {pred=PT, stall=11, set=-, wait=sb0}`:
 
 ```
-0674f04040404000
-  opcode 0x06 fadd   pred 0111: PT   stall 01001: 9   set 111: none   wait 000001: sb0
+0675f04040404000
+  opcode 0x06 fadd   pred 0111: PT   stall 01011: 11   set 111: none   wait 000001: sb0
   field 0 = 1 (r1)   field 1 = 1 (r1)   field 2 = 1 (r1)   field 3 = 0   U = 0
 ```
 
@@ -325,13 +325,13 @@ build/qtxas profiles/nanosm-v0.json K.asm K.hex     assembly -> hex
 
 ```
 ; assembly                                                        hex
-sread r2, LANE_ID {pred=PT, stall=6, set=-, wait=-}               0173700080000000
+sread r2, LANE_ID {pred=PT, stall=8, set=-, wait=-}               0174700080000000
 lds r1, [r0] {pred=PT, stall=0, set=sb0, read=sb1, wait=-}        1070000040080000
-fadd r1, r1, r1 {pred=PT, stall=9, set=-, wait=sb0}               0674f04040404000
+fadd r1, r1, r1 {pred=PT, stall=11, set=-, wait=sb0}              0675f04040404000
 halt {pred=PT, stall=0, set=-, wait=sb0|sb1}                      ff7070c000000000
 ```
 
-Assembly and hex both start with `.profile nanosm-v0, 0x553fd9ca1a8819ec`: the profile's
+Assembly and hex both start with `.profile nanosm-v0, 0x6754e3abd772302e`: the profile's
 name and its fingerprint, a hash of every profile field and of the instruction set's
 revision. The assembler and kernel load refuse a kernel whose name or fingerprint is not the
 profile's, so a schedule never runs under timings it was not made for, nor in a reader of

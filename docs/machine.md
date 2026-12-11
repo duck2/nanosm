@@ -69,36 +69,43 @@ There is no bypass around the register file: a result is written into it and rea
 out. So an instruction that reads another's register result issues no sooner than
 
 ```
- rf.read_latency_cycles + the unit's latency + rf.write_depth_cycles + 1
+ rf.read_window_cycles - 1 + rf.read_latency_cycles + the unit's latency + rf.write_depth_cycles + 1
 ```
 
-cycles after it. In `nanosm-v0` the read takes 2 and the write 2, so the register file's
-share is 5 whatever the unit:
+cycles after it. In `nanosm-v0` the read window is 3 cycles, the read takes 2 and the write
+2, so the register file's share is 7 whatever the unit:
 
 | unit | its latency | from the profile | cycles to a dependent instruction |
 |---|---:|---|---:|
-| ALU: the integer instructions, `mov`, `sread`, `ur2r` | 1 | `core.alu_latency_cycles` | 6 |
-| FPU: the float instructions, `mul24.u32`, `cvt.pack.f16x2` | 4 | `core.fadd_latency_cycles` | 9 |
-| special-function unit: `ex2`, `rcp`, `lg2`, `rsqrt` | 11 | `sfu.latency_cycles` (8), plus 3 because it serves `sfu.lanes` (4) of the 16 lanes a cycle | 16 |
+| ALU: the integer instructions, `mov`, `sread`, `ur2r` | 1 | `core.alu_latency_cycles` | 8 |
+| FPU: the float instructions, `mul24.u32`, `cvt.pack.f16x2` | 4 | `core.fadd_latency_cycles` | 11 |
+| special-function unit: `ex2`, `rcp`, `lg2`, `rsqrt` | 11 | `sfu.latency_cycles` (8), plus 3 because it serves `sfu.lanes` (4) of the 16 lanes a cycle | 18 |
 
-A predicate and a uniform register do not go through the vector register file and are
-nearer:
+The read window is the cycles after its issue that such an instruction's register reads are
+given, and its unit starts when a read in the last of them is out of the RAM
+(`issue_to_last_sample` and `issue_to_operands` in `src/timing.hpp`). The machine still reads
+every register in the first cycle of the window: the rest of it is delay.
+
+A predicate does not go through the vector register file and is nearer. A uniform
+register's write is at its port `urf.issue_to_port_cycles` (5) after its instruction's
+issue, whichever instruction: the longest of them is `r2ur`, whose vector register is read
+through the window. A `usetp` writes no uniform register and is not held to that.
 
 | from | to | cycles |
 |---|---|---:|
-| an integer `setp` | an instruction masked by its predicate, or a `bra` on it | 4 |
-| a `setp.f32` (the FPU's) | the same | 7 |
-| a uniform instruction (`umov`, `uadd`, `usread`, `r2ur`, ...) | an instruction that reads its uniform register | 4 |
+| an integer `setp` | an instruction masked by its predicate, or a `bra` on it | 6 |
+| a `setp.f32` (the FPU's) | the same | 9 |
+| a uniform instruction (`umov`, `uadd`, `usread`, `r2ur`, ...) | an instruction that reads its uniform register | 6 |
 | a `usetp` | an instruction that uses its predicate (a `bra.uni`, most often) | 3 |
 
-qtxc writes the distance as the stall count of the first instruction (`fadd ... {stall=9}`
+qtxc writes the distance as the stall count of the first instruction (`fadd ... {stall=11}`
 followed by its reader), less whatever independent instructions the kernel puts between
 the two. Other warps issue in those cycles.
 
 Every instruction that writes a vector register on a fixed schedule is one of these three
 delays. `sread`, `mov` and `ur2r` compute nothing and go through the ALU all the same:
-issue's write calendar books a result's write port by its delay from issue (1 + read +
-latency: 4, 7 and 14 here), and each further delay would be one more thing for issue to
+issue's write calendar books a result's write port by its delay from issue (window + read +
+latency: 6, 9 and 16 here), and each further delay would be one more thing for issue to
 check.
 
 ## The special-function unit

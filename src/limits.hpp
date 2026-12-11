@@ -12,6 +12,7 @@ namespace nanosm::limits {
 inline constexpr std::size_t lanes = 64;                      // "lanes": a lane mask is 64 bits
 inline constexpr std::size_t warps = 64;                      // core "warps"
 inline constexpr std::size_t rf_banks = 16;                   // rf "banks"
+inline constexpr std::size_t rf_read_window_cycles = 3;       // rf "read_window_cycles"
 inline constexpr std::size_t shmem_banks = 64;                // shmem "banks"
 inline constexpr std::size_t sector_bytes = 64;               // gmem "sector_bytes"
 inline constexpr std::size_t instruction_buffer_packets = 16; // core "instruction_buffer_packets"

@@ -50,15 +50,22 @@ inline constexpr uint32_t shmem_count_zero_to_issue = 1;
 // conservative answer for a RAW check.
 inline constexpr uint32_t issue_to_sample = issue_register_stages;
 
+// Accepted issue to the last cycle of the read window (rf.read_window_cycles cycles, the
+// first at issue_to_sample). A source of the issue round is read-owned through it.
+inline uint32_t issue_to_last_sample(const DeviceProfile& profile) {
+    return issue_to_sample + profile.rf_read_window_cycles - 1;
+}
+
 // Whether the instruction is fixed-latency ALU, FPU or SFU work, which goes through the
 // arithmetic pipeline. Everything else is dispatched to its unit.
 inline bool uses_arithmetic_pipeline(const Instruction& inst) {
     return is_arithmetic(inst.opcode);
 }
 
-// Accepted issue to every operand at the RF output.
+// Accepted issue to every operand at its unit: a read in the window's last cycle is at the
+// RF output then.
 inline uint32_t issue_to_operands(const DeviceProfile& profile) {
-    return issue_to_sample + profile.rf_read_latency_cycles;
+    return issue_to_last_sample(profile) + profile.rf_read_latency_cycles;
 }
 
 // The most uniform read rounds of an instruction that travels the dispatch pipeline (the
@@ -88,8 +95,8 @@ inline uint32_t issue_to_predicate_visible(const Instruction& inst, const Device
     return issue_to_port(inst, profile) + 1;
 }
 
-// The floor under every RF write's visibility, fixed or not. The fastest fixed result meets
-// it exactly and every asynchronous writer is slower.
+// The floor under every RF write's visibility, fixed or not. No writer is faster: the read
+// window is not in it.
 inline uint32_t earliest_rf_visible(const DeviceProfile& profile) {
     return issue_to_sample + profile.rf_read_latency_cycles + 1 + profile.rf_write_depth_cycles + 1;
 }
@@ -108,11 +115,16 @@ inline constexpr uint32_t urf_write_ports = 1;
 // round (the same cycle as its vector registers).
 inline constexpr uint32_t issue_to_urf_sample = issue_register_stages;
 
+// Accepted issue to the uniform ALU's output.
+inline uint32_t issue_to_uniform_alu_output(const DeviceProfile& profile) {
+    return issue_to_urf_sample + profile.urf_read_latency_cycles + profile.urf_alu_latency_cycles;
+}
+
 // The longest uniform writer's path to the URF write port: the least
-// urf.issue_to_port_cycles the profile may declare.
+// urf.issue_to_port_cycles the profile may declare. r2ur's vector register comes through the
+// read window like any other.
 inline uint32_t urf_longest_writer_path(const DeviceProfile& profile) {
-    return issue_register_stages + std::max(profile.urf_read_latency_cycles + profile.urf_alu_latency_cycles,
-        profile.rf_read_latency_cycles);
+    return std::max(issue_to_uniform_alu_output(profile), issue_to_operands(profile));
 }
 
 // Accepted issue to a uniform writer's presentation at the URF write port (the same for
@@ -126,9 +138,15 @@ inline uint32_t issue_to_urf_visible(const DeviceProfile& profile) {
     return issue_to_urf_port(profile) + profile.urf_write_depth_cycles + 1;
 }
 
+// Accepted issue to a usetp's presentation at the predicate file's input. It writes no
+// uniform register, so it is not padded to the URF write port.
+inline uint32_t issue_to_usetp_port(const DeviceProfile& profile) {
+    return issue_to_uniform_alu_output(profile);
+}
+
 // Accepted issue to the first cycle a usetp's predicate is in the file.
 inline uint32_t issue_to_uniform_predicate_visible(const DeviceProfile& profile) {
-    return issue_to_urf_port(profile) + 1;
+    return issue_to_usetp_port(profile) + 1;
 }
 
 // The read rounds of a tma with this many coordinates: two uniform registers a round, the

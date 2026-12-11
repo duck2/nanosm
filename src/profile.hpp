@@ -44,6 +44,9 @@ struct DeviceProfile {
     uint32_t rf_write_ports_per_bank = 0;
     // Register stages from a read's address sample to its operand at the RF output.
     uint32_t rf_read_latency_cycles = 2;
+    // The read window: the cycles after its issue that a fixed-latency instruction's register
+    // reads are given (src/timing.hpp issue_to_last_sample). 2 or 3.
+    uint32_t rf_read_window_cycles = 3;
     // Register stages from a write's presentation at the RF write port up to and including the
     // RAM. Which edge the write lands at: the convention at the top of src/timing.hpp.
     uint32_t rf_write_depth_cycles = 2;
@@ -58,7 +61,7 @@ struct DeviceProfile {
     // Every uniform-register writer presents its result at the URF write port this many cycles
     // after its issue. It must cover the longest writer (src/timing.hpp
     // urf_longest_writer_path).
-    uint32_t urf_issue_to_port_cycles = 3;
+    uint32_t urf_issue_to_port_cycles = 5;
     uint32_t shmem_bytes = 0;
     uint32_t shmem_banks = 0;
     // Entries of the read queue (lds, lds.uni, the barrier probes) and of the write queue (sts,
