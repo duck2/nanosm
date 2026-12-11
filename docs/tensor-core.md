@@ -289,6 +289,28 @@ core wants. `kernels/fa.launch.py` does this for V.
   `.shmem` tile on a multiple of its row and of 64 bytes. That meets both rules when the
   declared row is the stored row.
 
+For a 3D tensor such as multi-head `V[H, K, D]` (`H = 2`, `K = 128`, `D = 128`, fp16,
+packed), declare a three-register `.ureg` group and pass its first register to
+`tma.load.3d`. With the default `row_dimension=1`, `transposed=True` transposes only the
+2D tile cut along `(d0, d1)` (`D` and `K`) into 64 stored rows of `D` by 64 `K`; `d2`
+is the head index and only chooses which `K x D` slice the tile is cut from
+(`src/tma_descriptor.hpp`, `src/timing.hpp` `tma_operand_rounds`):
+
+```python
+vdesc = tma_desc(base=V, dimensions=(128, 128, 2), tile=(64, 64), element_bytes=2,
+                 layout="swizzle64", transposed=True)  # d0=D, d1=K, d2=head
+```
+
+```
+.shmem VBUF, rows=64, cols=64, elem=2
+.ureg  %vc<3>                                    ; %vc0=d0 (D), %vc1=d1 (K), %vc2=d2 (head)
+        umov  %vc0, 64                           ; channels 64..127 along d0
+        umov  %vc1, 64                           ; rows 64..127 along d1
+        umov  %vc2, 1                            ; head 1 along d2
+        mbar.arrive.expect_tx [%landed], VBUF.bytes
+        tma.load.3d [%vbuf], [VDESC, %vc0], [%landed]
+```
+
 ### By the warps
 
 To build an operand in registers (a converted tile, FlashAttention's P), store it with
