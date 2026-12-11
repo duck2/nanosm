@@ -33,31 +33,31 @@ export const TASKS = {
         id: "l1_7_matmul_small_k",
         module: taskMatmulSmallK,
         baselinePath: join(BENCH_DIR, "tasks", "l1_7_matmul_small_k", "baseline.qtx"),
-        baselineCycles: 43594,
+        baselineCycles: 43611,
     },
     l1_6_matmul_large_k: {
         id: "l1_6_matmul_large_k",
         module: taskMatmulLargeK,
         baselinePath: join(BENCH_DIR, "tasks", "l1_6_matmul_large_k", "baseline.qtx"),
-        baselineCycles: 441380,
+        baselineCycles: 441389,
     },
     l1_97_scaled_dot_product_attention: {
         id: "l1_97_scaled_dot_product_attention",
         module: taskSdpa,
         baselinePath: join(BENCH_DIR, "tasks", "l1_97_scaled_dot_product_attention", "baseline.qtx"),
-        baselineCycles: 272852,
+        baselineCycles: 274355,
     },
     l1_67_conv_1d: {
         id: "l1_67_conv_1d",
         module: taskConv1d,
         baselinePath: join(BENCH_DIR, "tasks", "l1_67_conv_1d", "baseline.qtx"),
-        baselineCycles: 189036,
+        baselineCycles: 189053,
     },
     l1_23_softmax: {
         id: "l1_23_softmax",
         module: taskSoftmax,
         baselinePath: join(BENCH_DIR, "tasks", "l1_23_softmax", "baseline.qtx"),
-        baselineCycles: 49706,
+        baselineCycles: 49851,
     },
 };
 

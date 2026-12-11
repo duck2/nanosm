@@ -50,8 +50,8 @@ Pinned to `ScalingIntelligence/KernelBench@423217d9fda91e0c2d67e4a43bf62f96f6d10
 
 | Task ID | Role | Upstream File | Port Shape & Dtypes | Baseline Cycles | Warps |
 |---|---|---|---|---:|---:|
-| `l1_7_matmul_small_k` | Scored | `level1/7_Matmul_with_small_K_dimension_.py` | `M=128, N=128, K=64` (`A/B` fp16, `C` fp32, `96 KiB`) | `43,594` | `1` |
-| `l1_6_matmul_large_k` | Scored | `level1/6_Matmul_with_large_K_dimension_.py` | `M=128, N=128, K=1024` (`A/B` fp16, `C` fp32, `576 KiB`) | `441,380` | `1` |
-| `l1_97_scaled_dot_product_attention` | Scored | `level1/97_ScaledDotProductAttention.py` | `H=2, S_q=64, S_kv=256, D=128` (`Q/K/V` fp16, `O` fp32, `352 KiB`) | `272,852` | `2` |
-| `l1_67_conv_1d` | Scored | `level1/67_conv_standard_1D.py` | `L_in=258 -> 256, C_in=64, C_out=128, K_w=3` (`X/W` fp16, `OUT` fp32, `~208 KiB`) | `189,036` | `1` |
-| `l1_23_softmax` | Streaming control | `level1/23_Softmax.py` | `(64, 256)` dim=1 (`X/OUT` fp32, `128 KiB`) | `49,706` | `4` |
+| `l1_7_matmul_small_k` | Scored | `level1/7_Matmul_with_small_K_dimension_.py` | `M=128, N=128, K=64` (`A/B` fp16, `C` fp32, `96 KiB`) | `43,611` | `1` |
+| `l1_6_matmul_large_k` | Scored | `level1/6_Matmul_with_large_K_dimension_.py` | `M=128, N=128, K=1024` (`A/B` fp16, `C` fp32, `576 KiB`) | `441,389` | `1` |
+| `l1_97_scaled_dot_product_attention` | Scored | `level1/97_ScaledDotProductAttention.py` | `H=2, S_q=64, S_kv=256, D=128` (`Q/K/V` fp16, `O` fp32, `352 KiB`) | `274,355` | `2` |
+| `l1_67_conv_1d` | Scored | `level1/67_conv_standard_1D.py` | `L_in=258 -> 256, C_in=64, C_out=128, K_w=3` (`X/W` fp16, `OUT` fp32, `~208 KiB`) | `189,053` | `1` |
+| `l1_23_softmax` | Streaming control | `level1/23_Softmax.py` | `(64, 256)` dim=1 (`X/OUT` fp32, `128 KiB`) | `49,851` | `4` |
