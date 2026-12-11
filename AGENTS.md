@@ -37,9 +37,13 @@ the compiler and everything it builds exit at once without a message.
   pipeline, a FIFO, a memory or a black box. Never keep it in a standard-library container.
 - Say plainly when you add a black box (a unit modelled opaquely) or change what one takes
   in, gives out or how long it takes.
-- Comments describe the machine as it is, not how it got there.
+- A comment says what the thing is, as it is now. If there is a big gotcha, it says why. If
+  the gotcha lives in another file, it names that file. No long accounts of mechanisms in
+  comments please. Just bug the human to explain it in design.md.
 - A test's comment says what the test covers in three lines or fewer. It quotes no numbers
-  the code already holds and does not explain the machine: that goes in `docs/`.
+  the code already holds. An assertion's message is held to the same.
+- `docs/` may lag behind the code. That's ok. The code is the source of truth. When writing docs,
+  link to the code where possible instead of paraphrasing the mechanism in detail.
 - Kernel cycle counts may move after machine edits. That's ok. Just mention when it happens.
 - If the language or the machine gets in your way, or a design looks wrong, say so in your
   report. That is wanted.
