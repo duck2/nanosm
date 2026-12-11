@@ -119,7 +119,8 @@ struct IssuePlan {
     // The unit that takes it (src/isa.hpp's opcode table). none: no instruction, a word past
     // the kernel's last.
     IssueUnit unit = IssueUnit::none;
-    // Its one RF read round: the registers, and the bank of each.
+    // The registers it reads through the read window, each distinct one once, and the bank
+    // of each.
     Bounded<uint8_t, limits::round_reads> reads;
     Bounded<uint8_t, limits::round_reads> read_banks;
     // The same round's uniform registers, and whether more rounds follow it (a tma, an
@@ -138,7 +139,7 @@ struct IssuePlan {
 
 // Why admission refused an instruction (Machine::admission_refusal).
 enum class Refusal : uint8_t {
-    rf_read_inhibited,
+    rf_read_window,
     urf_read_ports_held,
     sfu_busy,
     rf_write_booked,
@@ -197,6 +198,24 @@ struct RfWrite {
     std::optional<uint8_t> clear_depbar;                 // the depbar its landing counts down
     Bounded<uint8_t, limits::v8_registers> visible_regs; // (S) the registers visible once it lands
 };
+
+// A read of the read window, booked at its instruction's issue on its bank's read port: an
+// arithmetic instruction's source, or an r2ur's (Machine::rf_read_schedule_).
+struct RfBookedRead {
+    uint32_t warp = 0;
+    uint8_t reg = 0;
+};
+
+// Issue's booking of one source: the read, and the cycle of the window it takes, counted
+// from the issue (1 is the cycle after it).
+struct RfReadBooking {
+    RfBookedRead read;
+    uint8_t cycle = 0;
+};
+
+// A cycle of a bank's read port that no read of the window may book: the inserted bubble for
+// the async readers (Machine::rf_read_bubbles_).
+struct RfReadBubble {};
 
 // A predicate at the predicate file's input now. The file is flip-flops and has it from the
 // next cycle, in its enabled lanes.
@@ -581,18 +600,27 @@ private:
     // The fixed results at the write port now (RfWrite): one per arithmetic unit at most.
     using FixedRfWrites = Bounded<RfWrite, arithmetic_units>;
 
+    // A register's words on their way from a bank's read port to the unit that takes them
+    // (rf_read_pipes_).
+    struct RfReadWord {
+        LaneWords values;
+        uint32_t warp = 0; // whose read it is: a check of the model, not hardware
+        uint8_t reg = 0;
+    };
+
     // A fixed-latency instruction in the arithmetic pipeline (arithmetic_reads_), from its
-    // accepted issue until a read in the read window's last cycle would be at the RF output,
-    // when it executes: its operand latches.
+    // accepted issue until a read in the read window's last cycle is at the RF output, when
+    // it executes. It carries no vector operand: each is in its bank's read pipeline
+    // (booked_operand).
     struct ArithmeticRead {
         uint32_t warp = 0;
         uint32_t pc = 0;                             // (S) PANIC text: the instruction's own pc
         uint64_t active_mask = 0;                    // ANDed with the write mask at the sample
         DecodedInstruction instruction;
-        Bounded<uint8_t, limits::round_reads> reads;                  // the round's registers
-        Bounded<LaneWords, limits::round_reads> operands; // by read, latched at the sample
-        // The round's uniform registers (ur2r's source, or an ALU / FPU instruction's uniform
-        // second source), and their values by uniform read, latched at the sample.
+        Bounded<uint8_t, limits::round_reads> reads;       // its distinct source registers
+        Bounded<uint8_t, limits::round_reads> read_cycles; // by read: the window cycle it booked
+        // Its uniform registers (ur2r's source, or an ALU / FPU instruction's uniform second
+        // source), and their values by uniform read, latched in the cycle after issue.
         Bounded<uint8_t, limits::round_uniform_reads> uniform_reads;
         Bounded<uint32_t, limits::round_uniform_reads> uniform_operands;
     };
@@ -620,9 +648,12 @@ private:
         uint32_t pc = 0;                  // (S) PANIC text: the instruction's own pc
         uint64_t active_mask = 0;         // the issue cycle's: a usetp's lane enables
         DecodedInstruction instruction;          // the opcode, its registers and immediate
-        // From the sample: the uniform sources in operand order, or r2ur's lane 0.
+        // From the sample: the uniform sources in operand order.
         Bounded<uint32_t, limits::round_uniform_reads> operands;
-        std::optional<uint32_t> value;    // the result, from its execution on
+        uint8_t read_cycle = 0;           // an r2ur: the window cycle its vector read booked
+        // The result, from its execution on. An r2ur's: lane 0 of its register, from the cycle
+        // after the read is at its unit (issue_to_operands).
+        std::optional<uint32_t> value;
     };
 
     // A SIMT shmem access in its side's serve register: the lanes that access (an lds.uni's one
@@ -1368,10 +1399,11 @@ private:
         bool operator==(const ShmemArbiters&) const = default;
     };
 
-    // The RF read decision's state, per RF bank: the inhibit bit issue reads and the round-robin
-    // cursor over the async readers (drive_rf_read_policy).
+    // The RF read decision's state, per RF bank: whether a ready async reader got no port
+    // last cycle (that asks for a bubble), and the round-robin cursor over the async readers
+    // (drive_rf_read_policy).
     struct RfReadPolicy {
-        uint8_t inhibit = 0;
+        uint8_t denied = 0;
         uint32_t cursor = 0;
         bool operator==(const RfReadPolicy&) const = default;
     };
@@ -1462,13 +1494,14 @@ private:
     // decides from the requests and gives each one a grant.
 
     // One bank's part of the RF write or read decision: the ports fixed issue holds now (the
-    // calendar's bookings, or the issue register's round), whether a request is ready for the
+    // calendar's bookings, or the read schedule's), whether a request is ready for the
     // bank, whether one was granted, how many ports the grants take, and the bank's round-robin
     // cursor after this cycle.
     struct RfBankDecision {
         uint32_t fixed = 0;
         bool ready = false;
         bool granted = false;
+        bool denied = false; // the read decision's: a ready reader got no port
         uint32_t ports = 0;
         uint32_t cursor_after = 0;
     };
@@ -1502,7 +1535,7 @@ private:
         std::optional<LaneWords> pair_words;
     };
 
-    // The RF read decision of this cycle, from the requests and the issue register's bank use.
+    // The RF read decision of this cycle, from the requests and the read schedule's reads now.
     struct RfReadDecision {
         RfReaderLines<RfReadGrant> granted;
         std::array<RfBankDecision, limits::rf_banks> banks{};
@@ -1765,7 +1798,7 @@ private:
         std::optional<uint32_t> rf_write_bank;            // a fixed RF-write booking to this bank
         std::optional<std::size_t> rf_write_stage;        // ... at this stage of the write calendar
         std::optional<ArithmeticRead> arithmetic;         // into the arithmetic pipeline
-        Bounded<uint8_t, limits::rf_banks> rf_read_banks; // per bank: its round's reads
+        Bounded<RfReadBooking, limits::round_reads> rf_reads; // its bookings in the read schedule
         std::optional<DispatchEntry> dispatch;            // into the dispatch pipeline
         struct QueuePush {
             MemoryQueue queue = MemoryQueue::shmem_read;
@@ -1887,8 +1920,11 @@ private:
         std::optional<TmaStoreWalk> tma_store_walk;
         // The load / store unit's queue and command slots' front end.
         LsuFrontEnd lsu;
-        // The arithmetic pipeline's stage 0: its instruction with the round it sampled now.
+        // The arithmetic pipeline's stage 0: its instruction with the uniform registers and the
+        // write mask it sampled now.
         std::optional<ArithmeticRead> arithmetic_sampled;
+        // Per RF bank: the read schedule's read sampled now, entering the bank's read pipeline.
+        std::vector<std::optional<RfReadWord>> rf_window_reads;
         DispatchDecision dispatch;
         // The async RF readers' grants and words, decided before issue.
         RfReadDecision rf_read;
@@ -1923,8 +1959,8 @@ private:
         // The RF read stage: the dispatch entries' uniform operands latched now (stage 0's issue
         // round, or a later round of an mma.async).
         Bounded<DispatchSample, 2> dispatch_samples;
-        // The read stage's port uses, counted for its checks (not hardware): the round's RF
-        // samples by bank, the URF samples.
+        // The read stage's port uses, counted for its checks (not hardware): the read
+        // schedule's RF samples by bank, the URF samples.
         struct RoundReads {
             std::array<uint32_t, limits::rf_banks> rf{};
             uint32_t urf = 0;
@@ -1936,7 +1972,7 @@ private:
         std::optional<Bounded<uint32_t, limits::round_uniform_reads>> urf_sample;
         // The URF write pipeline's work this cycle, by stage: the write at that stage as it goes
         // on, or nothing for a usetp leaving at the uniform ALU's output.
-        Bounded<std::pair<std::size_t, std::optional<UrfWrite>>, 3> urf_stage_work;
+        Bounded<std::pair<std::size_t, std::optional<UrfWrite>>, 4> urf_stage_work;
         // The round counter's tma round sampled now.
         std::optional<TmaReadPair> tma_sampled;
     };
@@ -1970,7 +2006,7 @@ private:
     }
     [[nodiscard]] BlackBoxDeclaration rf_black_box() const {
         return memory_blackbox(rf_, "rf.read_latency_cycles",
-            "the issue register's round; the shared-memory collect stages, the load / store unit's command-slot "
+            "the read schedule's booked reads; the shared-memory collect stages, the load / store unit's command-slot "
             "reads and store-data beats, the acc.st beats (the async readers, in the open)",
             "the RF write pipelines' last stages (in the open)");
     }
@@ -2216,11 +2252,20 @@ private:
         return std::size_t{warp} * predicates_per_warp + predicate;
     }
     Regs<RfWritePolicy> rf_write_policy_{clocked_,Unit::register_file, "RF write policy (async_owed, inhibit, cursor), per bank"};
-    Regs<RfReadPolicy> rf_read_policy_{clocked_,Unit::register_file, "RF read policy (inhibit, cursor), per bank"};
-    // The issue register's RF bank use: per bank, how many registers the instruction accepted
-    // last cycle samples now. It owns those read ports this cycle, and the async readers take
-    // the rest (decide_rf_reads).
-    Regs<uint8_t> issue_read_banks_{clocked_,Unit::issue, "issue register: RF read bank use"};
+    Regs<RfReadPolicy> rf_read_policy_{clocked_,Unit::register_file, "RF read policy (denied, cursor), per bank"};
+    // The read window, one of each per bank (built in the constructor, src/machine/rf.cpp).
+    // The read schedule: the bank's read port's coming cycles, each free or booked for one
+    // read. The last stage is this cycle's read, the stage before it the next cycle's
+    // (read_schedule_stage). Issue books the cycles after its own, rf.read_window_cycles of
+    // them, and the async readers take a cycle whose last stage is empty.
+    std::deque<Pipe<RfBookedRead>> rf_read_schedule_;
+    // The bubbles: cycles of the same port that issue may not book, in the same stages. One
+    // enters at stage 0 (the window's last cycle) and none while another is in the pipeline.
+    std::deque<Pipe<RfReadBubble>> rf_read_bubbles_;
+    // The read pipeline behind the port: a booked read's words through the RAM's read stages
+    // (rf.read_latency_cycles) and then the holding stages (rf.read_window_cycles - 1), where
+    // a read of an early cycle waits for its instruction's last. Nothing else holds them.
+    std::deque<Pipe<RfReadWord>> rf_read_pipes_;
     // Issue -> units: the dispatch pipeline (issue_to_dispatch stages), carrying engine
     // instructions (DispatchEntry). An instruction dispatches from the last stage.
     Pipe<DispatchEntry> dispatch_pipe_{clocked_,Unit::dispatch, "dispatch pipeline"};
@@ -2249,14 +2294,14 @@ private:
     // accept, and an SFU op may be accepted when it is 0.
     Reg<uint32_t> sfu_busy_{clocked_,Unit::issue, "SFU occupancy countdown"};
     [[nodiscard]] uint32_t sfu_occupancy() const { return (config_.lanes + config_.sfu_lanes - 1) / config_.sfu_lanes; }
-    // The arithmetic pipeline's operand latches: issue_to_operands stages. An instruction
-    // samples its round in stage 0 and executes from the last stage, when a read in the read
-    // window's last cycle would be at the RF output.
-    Pipe<ArithmeticRead> arithmetic_reads_{clocked_,Unit::arithmetic, "arithmetic pipeline: operand latches"};
+    // The arithmetic pipeline: issue_to_operands stages, an instruction beside its reads. It
+    // samples its uniform registers and its write mask in stage 0 and executes from the last
+    // stage, when a read in the read window's last cycle is at the RF output.
+    Pipe<ArithmeticRead> arithmetic_reads_{clocked_,Unit::arithmetic, "arithmetic pipeline: issue to operands"};
     // The RF write ports' reservation calendar: a count of booked ports per bank in each stage.
     // The last stage is this cycle's port, the stage before it the next cycle's, and so on.
     // Fixed issue books a future cycle only (write_calendar_stage), and the async writers take
-    // what the current cycle has free. There is no read calendar.
+    // what the current cycle has free.
     Pipe<Bounded<uint32_t, limits::rf_banks>> write_calendar_{clocked_,Unit::register_file, "RF write calendar"};
     // The gmem controller (outside the SM): its queue, its bus entry and its B channel
     // (pending_write_acks_: an acknowledgement per write whose last beat has left and whose
@@ -2449,7 +2494,7 @@ private:
     [[nodiscard]] std::optional<RfReadRequest> acc_st_rf_read() const;
     [[nodiscard]] std::optional<LsuStoreRead> lsu_store_read(const EgressWrite& egress) const;
     [[nodiscard]] std::optional<RfReadRequest> lsu_store_rf_read(const EgressWrite& egress) const;
-    RfReadDecision decide_rf_reads(const RfReadRequests& requests, const std::vector<uint8_t>& round_banks);
+    RfReadDecision decide_rf_reads(const RfReadRequests& requests);
     void take_acc_st_read(Wires& w);
     void take_lsu_store_read(Wires& w);
     // ---- issue (the scheduler): admission, then acceptance ----
@@ -2467,7 +2512,7 @@ private:
     void accept(Warp& warp, const Instruction& inst, const IssuePlan& plan, Wires& w);
     void accept_arithmetic(Warp& warp, const Instruction& inst, const IssuePlan& plan, Wires& w);
     // An accepted uniform-register writer (uniform arithmetic, usetp, r2ur): its write enters the
-    // URF write pipeline. r2ur's vector read joins the round.
+    // URF write pipeline. r2ur's vector read is booked in the read schedule.
     void accept_uniform(Warp& warp, const Instruction& inst, const IssuePlan& plan, Wires& w);
     // An accepted engine instruction: its metadata work now (depbar, the sanitizer's destination
     // and reader records), its entry into the dispatch pipeline.
@@ -2479,9 +2524,9 @@ private:
     void load_urf_rounds(Warp& warp, const Instruction& inst, Wires& w);
     void panic_if_malformed(const Warp& warp, const Instruction& inst) const;
     void check_issue_hazards(const Warp& warp, const Instruction& inst) const;
-    // ---- the RF read stage: the issue register's round and the round counter's, each unit's
-    // stage 0 sampling its own operands ----
-    std::vector<uint32_t> read_rf_round(Wires& w, uint32_t warp, uint8_t reg);
+    // ---- the RF read stage: the read schedule's reads, the issue register's uniform round and
+    // the round counter's, each unit's stage 0 sampling its own uniform operands ----
+    void step_rf_window_reads(Wires& w);
     std::vector<uint32_t> read_urf_round(Wires& w, uint32_t warp, const std::vector<uint8_t>& regs, const char* tag);
     void step_arithmetic_reads(Wires& w);
     void sample_dispatch_round(Wires& w);
@@ -2493,6 +2538,7 @@ private:
     // after the read stage (the ALU, r2ur, issue's entry) ----
     void urf_ram_stage(Wires& w);
     void step_urf(Wires& w);
+    [[nodiscard]] std::optional<uint32_t> urf_value_at(std::size_t stage, const UrfWrite& write) const;
     [[nodiscard]] uint32_t execute_uniform(const UrfWrite& write) const;
     void land_urf_write(const Wires& w);
 
@@ -2541,7 +2587,8 @@ private:
     void drive_acc_ld_pipe(const Wires& w);
     void drive_rf_write_policy(const Wires& w);
     void drive_rf_read_policy(const Wires& w);
-    void drive_issue_read_banks(const Wires& w);
+    void drive_rf_read_schedule(const Wires& w);
+    void drive_rf_read_pipes(const Wires& w);
     void drive_dispatch_pipe(const Wires& w);
     void drive_arithmetic_reads(const Wires& w);
     void drive_write_calendar(const Wires& w);
@@ -2574,6 +2621,15 @@ private:
     [[nodiscard]] bool write_slot_free(uint32_t bank, uint32_t delay) const;
     void reserve_write(uint32_t bank, uint32_t delay, Wires& w);
     [[nodiscard]] std::size_t write_calendar_stage(uint32_t delay) const;
+
+    // The read window (src/machine/rf.cpp): issue tests that an instruction's reads fit the
+    // cycles its banks have free, books them, and its unit takes each from its bank's read
+    // pipeline when it starts.
+    [[nodiscard]] std::size_t read_schedule_stage(uint32_t delay) const;
+    [[nodiscard]] bool read_cycle_free(uint32_t bank, uint32_t delay) const;
+    [[nodiscard]] bool reads_fit_window(const IssuePlan& plan) const;
+    Bounded<uint8_t, limits::round_reads> book_reads(uint32_t warp, const IssuePlan& plan, Wires& w);
+    [[nodiscard]] const LaneWords& booked_operand(uint32_t warp, uint8_t reg, uint8_t cycle) const;
 
     // Depbars: completions are recorded as they happen. Issue tests the nonzero bits
     // (depbar_nonzero_), which clear a cycle after the counter is zero.

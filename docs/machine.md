@@ -83,8 +83,30 @@ cycles after it. In `nanosm-v0` the read window is 3 cycles, the read takes 2 an
 
 The read window is the cycles after its issue that such an instruction's register reads are
 given, and its unit starts when a read in the last of them is out of the RAM
-(`issue_to_last_sample` and `issue_to_operands` in `src/timing.hpp`). The machine still reads
-every register in the first cycle of the window: the rest of it is delay.
+(`issue_to_last_sample` and `issue_to_operands` in `src/timing.hpp`). A bank reads one
+register a cycle, so an instruction with two or three sources in one bank reads them in
+different cycles of its window, and the unit starts at the same cycle whichever they were:
+
+```
+ cycle                  0       1        2      3      4      5
+ add r4, r0, r1         issue   r0, r1   .      .      .      operands at the ALU
+ fma r5, r0, r3, r6     issue   r0       r3     r6     .      operands at the FPU   (three in bank 0)
+```
+
+Issue books the cycles: each read takes the earliest cycle of the window its bank has free,
+and an instruction whose reads do not fit the cycles left is refused, it alone, until they
+do (`reads_fit_window` and `book_reads` in `src/machine/rf.cpp`, the summary's
+`window_refused`). Nothing is held after issue. The words wait for their instruction in the
+bank's read pipeline: the RAM's stages, then `rf.read_window_cycles - 1` holding stages
+(`booked_operand`). `r2ur` reads its register the same way.
+
+The units that read registers after issue (the shared-memory collect stages, the load /
+store unit, `acc.st`) take any cycle of their bank that no read of a window has booked.
+One that is denied gets a bubble: `rf.read_window_cycles + 2` cycles after the denial, one
+cycle of that bank that issue may not book, one such bubble a bank at a time
+(`drive_rf_read_policy`, the summary's `read_bubbles`). An arithmetic instruction is not
+refused for a bubble in its window unless its reads no longer fit beside it: it reads a
+cycle later in the window.
 
 A predicate does not go through the vector register file and is nearer. A uniform
 register's write is at its port `urf.issue_to_port_cycles` (5) after its instruction's
@@ -215,8 +237,10 @@ Everything issue asks is a register: the warp's own state (stall count, one bit 
 depbar, three bits for its shared-memory order, a probe out, asleep, a branch pending), a
 credit count for the queue or engine it goes to (one
 count per queue and engine, up at issue, down when the unit frees the entry), the write
-calendar's entry for the instruction's kind and bank, and one inhibit bit per
-register-file bank that arrives a cycle after the denial it answers. Issue looks at no other unit's decision of the same
+calendar's entry for the instruction's kind and bank, one write inhibit bit per
+register-file bank that arrives a cycle after the denial it answers, and per bank the read
+window's cycles already taken (booked by earlier instructions, or a bubble, which enters
+from a register). Issue looks at no other unit's decision of the same
 cycle. A profile in which two of the ALU, FPU and special-function unit's write delays
 differ by exactly one cycle is refused, so that a calendar booking is never looked at in
 the cycle after it is made.

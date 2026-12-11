@@ -1,6 +1,7 @@
-// The arithmetic pipeline: its operand read in the RF read stage, the ALU, the FPU and the
-// special-function unit (black boxes), and their results at the RF write port (the writes
-// booked for this cycle) and the predicate file (a setp's).
+// The arithmetic pipeline: an instruction from its issue to its operands (taken from the RF
+// banks' read pipelines, src/machine/rf.cpp), the ALU, the FPU and the special-function unit
+// (black boxes), and their results at the RF write port (the writes booked for this cycle)
+// and the predicate file (a setp's).
 // (Machine is one class, src/machine/machine.hpp. The map of its files is at the top of
 // src/machine/machine.cpp.)
 
@@ -204,14 +205,13 @@ bool takes_setp(IssueUnit unit) {
 
 // The arithmetic pipeline in the RF read stage: the instruction in its last stage has its
 // operands at its unit and executes. The one in stage 0 (accepted last cycle) samples its
-// round, and its write mask with it: those lanes AND the issue cycle's active mask are the
-// result's lane enables.
+// uniform registers, and its write mask with them: those lanes AND the issue cycle's active
+// mask are the result's lane enables. Its vector registers are the read schedule's to read.
 void Machine::step_arithmetic_reads(Wires& w) {
     if (const auto& ready = arithmetic_reads_.last(); ready.has_value()) execute_arithmetic(*ready);
     const auto& first = arithmetic_reads_.stage(0);
     if (!first.has_value()) return;
     auto sampled = *first;
-    for (std::size_t i = 0; i < sampled.reads.size(); ++i) sampled.operands[i] = read_rf_round(w, sampled.warp, sampled.reads[i]);
     sampled.uniform_operands =
         read_urf_round(w, sampled.warp, sampled.uniform_reads, "URF read: the issue register's round");
     if (has_write_mask(sampled.instruction)) {
@@ -220,8 +220,8 @@ void Machine::step_arithmetic_reads(Wires& w) {
     w.arithmetic_sampled = std::move(sampled);
 }
 
-// The arithmetic pipeline's operand latches after this cycle: the instruction in stage 0
-// goes on with the round it sampled now, and issue's accepted instruction enters stage 0.
+// The arithmetic pipeline after this cycle: the instruction in stage 0 goes on with what it
+// sampled now, and issue's accepted instruction enters stage 0.
 void Machine::drive_arithmetic_reads(const Wires& w) {
     if (w.arithmetic_sampled.has_value()) {
         arithmetic_reads_.replace(0, w.arithmetic_sampled, "drive_arithmetic_reads: the sample");
@@ -237,14 +237,19 @@ void Machine::execute_arithmetic(const ArithmeticRead& pending) {
         throw_issue_panic(IssueSite{cycle_, pending.warp, pending.pc, inst, &config_.mma_shapes}, reason);
     };
     LaneWords result(config_.lanes, 0);
-    // The round holds each source register once: an operand named twice reads one latch.
+    // Each distinct source register was read once and is in its bank's read pipeline now,
+    // at the stage its booked cycle implies: an operand named twice is one read.
+    Bounded<const LaneWords*, limits::round_reads> operands;
+    for (std::size_t i = 0; i < pending.reads.size(); ++i) {
+        operands.push_back(&booked_operand(pending.warp, pending.reads[i], pending.read_cycles.at(i)));
+    }
     const auto operand = [&](uint8_t reg, uint32_t lane) {
         for (std::size_t i = 0; i < pending.reads.size(); ++i) {
-            if (pending.reads[i] == reg) return pending.operands[i][lane];
+            if (pending.reads[i] == reg) return (*operands[i])[lane];
         }
-        throw SimError("internal arithmetic operand was not in its read round");
+        throw SimError("internal arithmetic operand was not among its reads");
     };
-    // The second source: a vector register's lane or, with the U bit, the round's one
+    // The second source: a vector register's lane or, with the U bit, the instruction's one
     // uniform register, the same word in every lane.
     const auto source_b = [&](uint32_t lane) {
         return inst.src1_uniform ? pending.uniform_operands.at(0) : operand(inst.src1, lane);
@@ -506,19 +511,18 @@ void Machine::declare_arithmetic_black_boxes() {
     const auto& c = config_;
     const uint64_t lanes = c.lanes;
     const uint64_t lane_bits = lanes * 32;
-    // Every register is sampled in the read window's first cycle, and waits out the rest of
-    // the window in the operand latches behind the RF's read registers.
+    // Each register is read in the cycle of the read window its instruction booked, and is
+    // in its bank's read pipeline when the unit starts: at the RF output or a holding stage.
     const auto operands = [&](uint64_t words) {
         return BlackBoxPort{std::to_string(words) + " vector operand" + (words == 1 ? "" : "s"), words * lane_bits,
-            "the arithmetic pipeline's operand latches (in the open), behind the vector RF's read registers"};
+            "the RF banks' read pipelines (in the open): the RF output or a holding stage, by each read's booked cycle"};
     };
     const BlackBoxPort control{"instruction, warp, lane enables", 64 + bits_for(c.core_warps) + lanes,
         "the arithmetic pipeline's last stage (in the open)"};
-    // The uniform word an instruction read in its round (ur2r's source, or a second source
-    // with the U bit). It is sampled with the vector registers and waits in the operand
-    // latches too.
+    // The uniform word an instruction read (ur2r's source, or a second source with the U
+    // bit). It is sampled in the cycle after issue and travels the arithmetic pipeline.
     const auto uniform_operand = [&](const std::string& name) {
-        return BlackBoxPort{name, 32, "the arithmetic pipeline's operand latches (in the open)"};
+        return BlackBoxPort{name, 32, "the arithmetic pipeline's last stage (in the open)"};
     };
     // Each unit's operations are the opcodes the table gives it. The warp and destination
     // travel with a result because the write port needs them: the write was booked ahead,

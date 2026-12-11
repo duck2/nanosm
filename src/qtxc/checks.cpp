@@ -12,8 +12,8 @@
 namespace nanosm {
 namespace qtxc_internal {
 
-// Refuses an instruction whose distinct sources need more of a bank's read ports than it has
-// (src/timing.hpp rf_read_port_conflict). `where` is "line N" or "pc N".
+// Refuses an instruction whose distinct sources in one bank are more than a read window
+// reads there (src/timing.hpp rf_read_port_conflict). `where` is "line N" or "pc N".
 void check_rf_read_round(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (const auto conflict = rf_read_port_conflict(inst, profile, issue_sources(inst)); conflict.has_value()) {
         throw SimError(where + ": " + *conflict);

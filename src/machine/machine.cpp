@@ -9,7 +9,7 @@
 //   branch.cpp         branch resolution (bra, bra.uni, ssy, sync) and the divergence stack.
 //   issue.cpp          issue: admission, the scheduler, depbar counters, accept, checks at issue.
 //   dispatch.cpp       dispatch: the pipeline to the engines, and the three memory queues.
-//   rf.cpp             the vector register file: write calendar, port decisions, predicate files.
+//   rf.cpp             the vector register file: write calendar, read window, port decisions, predicates.
 //   urf.cpp            the uniform register file: its read rounds and its write pipeline.
 //   arith.cpp          the arithmetic pipeline: ALU, FPU, special-function unit (black boxes).
 //   sfu.cpp            the special-function unit's arithmetic (sfu.hpp, tables in sfu_tables.inc).
@@ -128,7 +128,18 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         rf_write_policy_.build(config_.rf_banks);
         mbar_wait_slots_.build(config_.mbar_wait_slots);
         rf_read_policy_.build(config_.rf_banks);
-        issue_read_banks_.build(config_.rf_banks);
+        // The read window, per bank. The schedule and the bubbles: a stage for each cycle of
+        // the window and one for the current cycle. The read pipeline: the RAM's read stages,
+        // then the holding stages.
+        for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
+            const auto of_bank = ", bank " + std::to_string(bank);
+            rf_read_schedule_.emplace_back(clocked_, Unit::register_file, "RF read schedule" + of_bank);
+            rf_read_schedule_.back().build(config_.rf_read_window_cycles + 1);
+            rf_read_bubbles_.emplace_back(clocked_, Unit::register_file, "RF read bubbles" + of_bank);
+            rf_read_bubbles_.back().build(config_.rf_read_window_cycles + 1);
+            rf_read_pipes_.emplace_back(clocked_, Unit::register_file, "RF read pipeline" + of_bank);
+            rf_read_pipes_.back().build(config_.rf_read_latency_cycles + config_.rf_read_window_cycles - 1);
+        }
         // The load buffer: 8 words per lane of a group. The store buffer the same, and at least
         // a word per lane (a scatter's data).
         const uint32_t load_words = 8 * config_.lsu_load_group_lanes;
@@ -351,14 +362,14 @@ void Machine::tick() {
     dispatch_issued(w);
     step_lsu_queue(w);
     // The async RF readers present their reads, the one decision grants them the read ports
-    // the issue register's round leaves free and samples them, and each reader takes its grant.
+    // the read schedule leaves free now and samples them, and each reader takes its grant.
     RfReadRequests rf_reads;
     rf_reads[RfReader::acc_st] = acc_st_rf_read();
     rf_reads[RfReader::lsu_store] = lsu_store_rf_read(w.egress);
     rf_reads[RfReader::read_collect] = collect_rf_read(MemoryQueue::shmem_read);
     rf_reads[RfReader::write_collect] = collect_rf_read(MemoryQueue::shmem_write);
     rf_reads[RfReader::lsu_collect] = lsu_collect_rf_read();
-    w.rf_read = decide_rf_reads(rf_reads, issue_read_banks_.cur());
+    w.rf_read = decide_rf_reads(rf_reads);
     take_acc_st_read(w);
     take_lsu_store_read(w);
     take_collect_reads(w);
@@ -371,9 +382,12 @@ void Machine::tick() {
     // redirect, the fetch grant.
     step_front_end(w);
 
-    // The RF read stage: the issue register's round samples now, vector and uniform registers,
-    // each unit's stage 0 its own operands, and the round counter its round. Then the read
-    // ports used are checked, and the URF write pipeline does its work by stage.
+    // The RF read stage: each bank's read schedule makes its read of this cycle, the
+    // instruction in the arithmetic pipeline's last stage takes its operands and executes,
+    // the issue register's uniform round samples, each unit's stage 0 its own uniform
+    // operands, and the round counter its round. Then the read ports used are checked, and
+    // the URF write pipeline does its work by stage.
+    step_rf_window_reads(w);
     step_arithmetic_reads(w);
     sample_newest(MemoryQueue::shmem_read, w);
     sample_newest(MemoryQueue::shmem_write, w);
@@ -536,7 +550,7 @@ uint32_t Machine::read_ureg(uint32_t warp, uint32_t reg) const {
 // wires and writes it once. None reads another register's D or state another driver writes,
 // so they run in any order: set_driver_shuffle_seed() permutes them every cycle.
 void Machine::run_drivers(const Wires& w) {
-    static constexpr std::array<Driver, 50> canonical = {
+    static constexpr std::array<Driver, 51> canonical = {
         &Machine::drive_front_end,
         &Machine::drive_fetch,
         &Machine::drive_issue_branch,
@@ -581,7 +595,8 @@ void Machine::run_drivers(const Wires& w) {
         &Machine::drive_predicates,
         &Machine::drive_rf_write_policy,
         &Machine::drive_rf_read_policy,
-        &Machine::drive_issue_read_banks,
+        &Machine::drive_rf_read_schedule,
+        &Machine::drive_rf_read_pipes,
         &Machine::drive_dispatch_pipe,
         &Machine::drive_arithmetic_reads,
         &Machine::drive_write_calendar,

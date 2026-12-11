@@ -46,16 +46,13 @@ std::vector<uint32_t> Machine::read_urf_round(Wires& w, uint32_t warp, const std
 }
 
 // The URF write pipeline's stage 0 samples its operands: uniform arithmetic its uniform
-// sources in operand order (a register named twice is one read), an r2ur lane 0 of its vector
-// source through the RF round's read port. They latch in step_urf.
+// sources in operand order (a register named twice is one read). They latch in step_urf. An
+// r2ur samples nothing here: its vector register is the RF read schedule's to read.
 void Machine::sample_urf_pipe(Wires& w) {
     const auto& write = urf_pipe_.cur().front();
     if (!write.has_value()) return;
     const auto& inst = write->instruction;
-    if (inst.opcode == Opcode::r2ur) {
-        w.urf_sample = std::vector<uint32_t>{read_rf_round(w, write->warp, inst.src0).at(0)};
-        return;
-    }
+    if (inst.opcode == Opcode::r2ur) return;
     const auto sources = uniform_sources(inst);
     w.round_reads.urf += static_cast<uint32_t>(rf_read_round(sources).size());
     std::vector<uint32_t> values;
@@ -115,19 +112,28 @@ void Machine::urf_ram_stage(Wires& w) {
         w.predicate_writes.push_back(PredicateWrite{usetp->warp, usetp->instruction.dst,
             *usetp->value != 0 ? full_mask() : 0, usetp->active_mask});
     }
-    if (const auto& presented = pipe.at(config_.urf_issue_to_port_cycles - 1); presented.has_value()) {
-        if (!presented->value.has_value()) {
-            throw SimError("internal: a uniform write reached the URF write port without its value");
-        }
-        trace_->urf_write(cycle_, presented->warp, presented->instruction.dst, *presented->value);
+    const std::size_t port_stage = config_.urf_issue_to_port_cycles - 1;
+    if (const auto& presented = pipe.at(port_stage); presented.has_value() && !is_usetp(presented->instruction.opcode)) {
+        const auto value = urf_value_at(port_stage, *presented);
+        if (!value.has_value()) throw SimError("internal: a uniform write reached the URF write port without its value");
+        trace_->urf_write(cycle_, presented->warp, presented->instruction.dst, *value);
     }
     if (pipe.back().has_value()) w.urf_landing = pipe.back();
 }
 
+// The value of the write in `stage` now: the one it carries or, for an r2ur in the stage its
+// read is at its unit (src/timing.hpp issue_to_operands), lane 0 of its register, taken from
+// its bank's read pipeline (src/machine/rf.cpp booked_operand).
+std::optional<uint32_t> Machine::urf_value_at(std::size_t stage, const UrfWrite& write) const {
+    if (write.value.has_value()) return write.value;
+    if (write.instruction.opcode != Opcode::r2ur || stage + 1 != issue_to_operands(config_)) return std::nullopt;
+    return booked_operand(write.warp, write.instruction.src0, write.read_cycle).at(0);
+}
+
 // The pipeline's work this cycle, by stage. Stage 0's write latches the operands sampled now.
 // Uniform arithmetic executes at stage urf.read_latency_cycles and carries its result as the
-// write's value from there. An r2ur carries lane 0 as its value from the sample on, standing
-// in for the RF's read stages. A usetp leaves at the stage it presents its predicate from.
+// write's value from there. An r2ur takes its value in the one stage its read is at its unit
+// and carries it from there. A usetp leaves at the stage it presents its predicate from.
 void Machine::step_urf(Wires& w) {
     const auto& pipe = urf_pipe_.cur();
     for (std::size_t stage = 0; stage + 1 < pipe.size(); ++stage) {
@@ -137,15 +143,14 @@ void Machine::step_urf(Wires& w) {
             continue;
         }
         const bool r2ur = pipe[stage]->instruction.opcode == Opcode::r2ur;
-        const bool latches = stage == 0;
+        const bool latches = !r2ur && stage == 0;
         const bool executes = !r2ur && stage == config_.urf_read_latency_cycles;
-        if (!latches && !executes) continue;
+        const bool takes = r2ur && stage + 1 == issue_to_operands(config_);
+        if (!latches && !executes && !takes) continue;
         auto write = *pipe[stage];
-        if (latches) {
-            write.operands = w.urf_sample.value();
-            if (r2ur) write.value = write.operands.at(0);
-        }
+        if (latches) write.operands = w.urf_sample.value();
         if (executes) write.value = execute_uniform(write);
+        if (takes) write.value = urf_value_at(stage, write);
         w.urf_stage_work.emplace_back(stage, std::move(write));
     }
 }

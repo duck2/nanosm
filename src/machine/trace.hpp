@@ -111,12 +111,14 @@ struct TraceSummary {
     uint64_t shmem_a_write_rmw = 0;
     uint64_t shmem_b_write_tma = 0;
     // The register file: vector beats written by the asynchronous writers, writer-cycles such a
-    // writer's request was not granted, and warp-cycles a SIMT instruction was refused because
-    // its result bank was inhibited, or because a bank its reads use was.
+    // writer's request was not granted, warp-cycles a SIMT instruction was refused because its
+    // result bank was inhibited, warp-cycles one was refused because its reads did not fit
+    // the read window, and the bubbles inserted for the asynchronous readers.
     uint64_t rf_async_writes = 0;
     uint64_t rf_async_waits = 0;
     uint64_t rf_simt_inhibited = 0;
-    uint64_t rf_simt_read_inhibited = 0;
+    uint64_t rf_window_refusals = 0;
+    uint64_t rf_read_bubbles = 0;
     // Uniform-register writes presented at the URF write port, and warp-cycles a uniform reader
     // was refused because another instruction's later operand rounds held the URF read ports.
     uint64_t urf_writes = 0;
@@ -264,7 +266,8 @@ public:
     void rf_async_write() { ++summary_.rf_async_writes; }
     void rf_async_wait() { ++summary_.rf_async_waits; }
     void rf_simt_inhibited() { ++summary_.rf_simt_inhibited; }
-    void rf_simt_read_inhibited() { ++summary_.rf_simt_read_inhibited; }
+    void rf_window_refusal() { ++summary_.rf_window_refusals; }
+    void rf_read_bubble() { ++summary_.rf_read_bubbles; }
     void urf_read_ports_held() { ++summary_.urf_read_ports_held; }
     // One event per LSU command (gmem commands track), from admit to completion, its phases and
     // stall reasons in the detail. No per-word events.

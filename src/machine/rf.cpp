@@ -1,6 +1,7 @@
-// The vector register file: the write calendar, the read and write port decisions, the
-// write ports' pipelines, the RAM stage, the issue register's read port and the predicate
-// files. Its cycle numbers and its edge convention are src/timing.hpp's.
+// The vector register file: the write calendar, the read window (each bank's read schedule,
+// bubbles and read pipeline), the read and write port decisions, the write ports' pipelines,
+// the RAM stage and the predicate files. Its cycle numbers and its edge convention are
+// src/timing.hpp's.
 // (Machine is one class, src/machine/machine.hpp. The list of its files is at the top of
 // src/machine/machine.cpp.)
 
@@ -15,10 +16,10 @@ namespace nanosm {
 // The RF ports
 // ===========================================================================
 
-// The issue register's round and the calendar's bookings own their ports. The async writers
+// The read schedule's and the write calendar's bookings own their ports. The async writers
 // and readers share the ports those leave free in each bank, round-robin from the bank's
-// cursor. A denied one can set its bank's inhibit bit, a register: issue sees it a cycle
-// after the denial.
+// cursor. A denied writer can set its bank's inhibit bit, a denied reader asks for a bubble:
+// both through a register, a cycle after the denial.
 
 // The calendar's stage that holds the bookings for the cycle `delay` cycles from now. The
 // last stage is this cycle's.
@@ -147,12 +148,96 @@ void Machine::drive_predicates(const Wires& w) {
     }
 }
 
-// The async RF readers' decision, per bank: their requests share the read ports the issue
-// register's round (`round_banks`) leaves free, round-robin from the bank's cursor. A granted
-// read samples the RF now. A pair's second register is outside the round-robin: it takes a
-// port of its bank only if one is left. The inhibit bit and the cursor: drive_rf_read_policy.
-Machine::RfReadDecision Machine::decide_rf_reads(const RfReadRequests& requests,
-    const std::vector<uint8_t>& round_banks) {
+// ---- the read window ----
+
+// The stage of a bank's read schedule (and of its bubbles) for the cycle `delay` cycles from
+// now. The last stage is this cycle's.
+std::size_t Machine::read_schedule_stage(uint32_t delay) const {
+    if (delay > config_.rf_read_window_cycles) throw SimError("internal RF read booking beyond the read window");
+    return config_.rf_read_window_cycles - delay;
+}
+
+// Whether `bank`'s read port is free for a booking `delay` cycles from now: no read booked
+// there and no bubble.
+bool Machine::read_cycle_free(uint32_t bank, uint32_t delay) const {
+    const auto stage = read_schedule_stage(delay);
+    return !rf_read_schedule_[bank].stage(stage).has_value() && !rf_read_bubbles_[bank].stage(stage).has_value();
+}
+
+// Issue's test of the read window, per bank the instruction reads: its distinct registers
+// there and the window's cycles already taken (booked, or a bubble) are no more than the
+// window. (Hardware keeps the taken count in a register beside the positions.)
+bool Machine::reads_fit_window(const IssuePlan& plan) const {
+    for (std::size_t i = 0; i < plan.reads.size(); ++i) {
+        const auto bank = plan.read_banks[i];
+        // Each bank once, at its first read.
+        if (std::find(plan.read_banks.begin(), plan.read_banks.begin() + i, bank) != plan.read_banks.begin() + i) continue;
+        auto needed = static_cast<uint32_t>(std::count(plan.read_banks.begin(), plan.read_banks.end(), bank));
+        for (uint32_t delay = 1; delay <= config_.rf_read_window_cycles; ++delay) {
+            if (!read_cycle_free(bank, delay)) ++needed;
+        }
+        if (needed > config_.rf_read_window_cycles) return false;
+    }
+    return true;
+}
+
+// Issue's bookings for the instruction accepted now: each read takes the earliest free cycle
+// of its bank's window, in the order of its sources. They enter the schedule at this edge
+// (drive_rf_read_schedule). Returns each read's cycle, counted from the issue.
+Bounded<uint8_t, limits::round_reads> Machine::book_reads(uint32_t warp, const IssuePlan& plan, Wires& w) {
+    Bounded<uint8_t, limits::round_reads> cycles;
+    for (std::size_t i = 0; i < plan.reads.size(); ++i) {
+        const auto bank = plan.read_banks[i];
+        uint8_t cycle = 0;
+        for (uint32_t delay = 1; delay <= config_.rf_read_window_cycles && cycle == 0; ++delay) {
+            const bool taken_now = std::any_of(w.issue.rf_reads.begin(), w.issue.rf_reads.end(),
+                [&](const RfReadBooking& booking) {
+                    return booking.read.reg % config_.rf_banks == bank && booking.cycle == delay;
+                });
+            if (!taken_now && read_cycle_free(bank, delay)) cycle = static_cast<uint8_t>(delay);
+        }
+        if (cycle == 0) throw SimError("internal RF read booking with the bank's window full");
+        w.issue.rf_reads.push_back(RfReadBooking{RfBookedRead{warp, plan.reads[i]}, cycle});
+        cycles.push_back(cycle);
+    }
+    return cycles;
+}
+
+// The read schedule's reads now: each bank's booked read samples the RF through the bank's
+// read port, whatever unit it is for. Its words enter the bank's read pipeline at this edge
+// (drive_rf_read_pipes). Counted for check_round_reads.
+void Machine::step_rf_window_reads(Wires& w) {
+    w.rf_window_reads.assign(config_.rf_banks, std::nullopt);
+    for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
+        const auto& booked = rf_read_schedule_[bank].last();
+        if (!booked.has_value()) continue;
+        ++w.round_reads.rf.at(bank);
+        trace_->rf_read(cycle_, booked->warp, booked->reg, bank);
+        w.rf_window_reads[bank] = RfReadWord{LaneWords(read_rf(booked->warp, booked->reg, "RF read: the read schedule")),
+            booked->warp, booked->reg};
+    }
+}
+
+// A booked read's words at its instruction's unit now, issue_to_operands after the issue:
+// the stage of its bank's read pipeline that its cycle of the window implies. The last
+// cycle's read is at the RF output, an earlier one in a holding stage.
+const LaneWords& Machine::booked_operand(uint32_t warp, uint8_t reg, uint8_t cycle) const {
+    if (cycle == 0 || cycle > config_.rf_read_window_cycles) throw SimError("internal: an RF read with no window cycle");
+    const std::size_t stage = config_.rf_read_latency_cycles - 1 + (config_.rf_read_window_cycles - cycle);
+    const auto& word = rf_read_pipes_[reg % config_.rf_banks].stage(stage);
+    if (!word.has_value() || word->warp != warp || word->reg != reg) {
+        throw SimError("internal: warp " + std::to_string(warp) + "'s read of r" + std::to_string(reg) +
+            " is not in its bank's read pipeline at stage " + std::to_string(stage) + " at cycle " + std::to_string(cycle_));
+    }
+    return word->values;
+}
+
+// The async RF readers' decision, per bank: their requests share the read ports the read
+// schedule leaves free now (a bubble is a free cycle), round-robin from the bank's cursor. A
+// granted read samples the RF now. A pair's second register is outside the round-robin: it
+// takes a port of its bank only if one is left, and asks for no bubble. The denied bit and
+// the cursor: drive_rf_read_policy.
+Machine::RfReadDecision Machine::decide_rf_reads(const RfReadRequests& requests) {
     static constexpr std::array<const char*, rf_readers> tags{"RF read: acc.st beat", "RF read: store data",
         "RF read: a shared-memory collect stage", "RF read: a shared-memory collect stage",
         "RF read: a load / store unit command slot"};
@@ -168,12 +253,13 @@ Machine::RfReadDecision Machine::decide_rf_reads(const RfReadRequests& requests,
             ready[line] = read.has_value() && read->reg % config_.rf_banks == bank ? 1 : 0;
         }
         auto& state = decision.banks[bank];
-        state.fixed = round_banks.at(bank);
+        state.fixed = rf_read_schedule_[bank].last().has_value() ? 1 : 0;
         const auto choice = round_robin_grant(ready, policy.at(bank).cursor, config_.rf_read_ports_per_bank - state.fixed);
         for (const auto line : choice.granted) granted[line] = true;
         ports_used[bank] = state.fixed + static_cast<uint32_t>(choice.granted.size());
         state.ready = std::find(ready.begin(), ready.end(), 1) != ready.end();
         state.granted = !choice.granted.empty();
+        state.denied = static_cast<std::size_t>(std::count(ready.begin(), ready.end(), 1)) > choice.granted.size();
         state.cursor_after = choice.cursor_after;
     }
     for (std::size_t line = 0; line < rf_readers; ++line) {
@@ -201,23 +287,15 @@ Machine::RfReadDecision Machine::decide_rf_reads(const RfReadRequests& requests,
     return decision;
 }
 
-// One register of the issue register's round, sampled now through a read port the round
-// owns. Counted for check_round_reads.
-std::vector<uint32_t> Machine::read_rf_round(Wires& w, uint32_t warp, uint8_t reg) {
-    ++w.round_reads.rf.at(reg % config_.rf_banks);
-    trace_->rf_read(cycle_, warp, reg, reg % config_.rf_banks);
-    return read_rf(warp, reg, "RF read: the issue register's round");
-}
-
-// After the read stage: each bank's samples, the round's and the async readers', fit its
-// read ports, and the round's are exactly the issue register's bank use.
+// After the read stage: each bank's samples, the read schedule's and the async readers', fit
+// its read ports, and the schedule's are what the read decision kept from the async readers.
 void Machine::check_round_reads(const Wires& w) const {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         const auto round = w.round_reads.rf[bank];
         const auto& decision = w.rf_read.banks[bank];
         if (round != decision.fixed || round + decision.ports > config_.rf_read_ports_per_bank) {
             throw SimError("internal: RF bank " + std::to_string(bank) + " sampled " + std::to_string(round) +
-                " issued and " + std::to_string(decision.ports) + " async reads (issue register: " +
+                " booked and " + std::to_string(decision.ports) + " async reads (read schedule: " +
                 std::to_string(decision.fixed) + ") at cycle " + std::to_string(cycle_));
         }
     }
@@ -239,19 +317,38 @@ void Machine::drive_rf_write_policy(const Wires& w) {
     }
 }
 
-// The RF read decision's state, per bank. inhibit: a reader is ready, not granted, and the
-// instruction accepted now takes every read port of the bank too (if it leaves one free the
-// reader gets it next cycle anyway). Issue accepts no read of the bank while it is set.
+// The RF read decision's state, per bank. denied: a ready reader got no port (a booked read
+// had it, or another reader). The cycle after, a bubble enters the bank's bubbles at the
+// window's last cycle, rf.read_window_cycles + 2 cycles after the denial, unless one is
+// already in them: whether the reader was served meanwhile is not looked at.
 void Machine::drive_rf_read_policy(const Wires& w) {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         const auto& cur = rf_read_policy_.cur()[bank];
         const auto& decision = w.rf_read.banks[bank];
-        const bool takes_every_port =
-            !w.issue.rf_read_banks.empty() && w.issue.rf_read_banks[bank] >= config_.rf_read_ports_per_bank;
         RfReadPolicy next;
-        next.inhibit = decision.ready && !decision.granted && takes_every_port ? 1 : 0;
+        next.denied = decision.denied ? 1 : 0;
         next.cursor = decision.cursor_after;
         if (next != cur) rf_read_policy_.set_next(bank, next, "drive_rf_read_policy");
+        if (cur.denied != 0 && rf_read_bubbles_[bank].empty()) {
+            rf_read_bubbles_[bank].push(RfReadBubble{}, "drive_rf_read_policy: a bubble");
+            trace_->rf_read_bubble();
+        }
+    }
+}
+
+// The read schedules: each of issue's bookings enters its bank's schedule at the stage of
+// its cycle.
+void Machine::drive_rf_read_schedule(const Wires& w) {
+    for (const auto& booking : w.issue.rf_reads) {
+        rf_read_schedule_[booking.read.reg % config_.rf_banks].replace(
+            read_schedule_stage(booking.cycle), booking.read, "drive_rf_read_schedule");
+    }
+}
+
+// The read pipelines: each takes the read its bank's schedule sampled now.
+void Machine::drive_rf_read_pipes(const Wires& w) {
+    for (std::size_t bank = 0; bank < w.rf_window_reads.size(); ++bank) {
+        if (w.rf_window_reads[bank].has_value()) rf_read_pipes_[bank].push(*w.rf_window_reads[bank], "drive_rf_read_pipes");
     }
 }
 

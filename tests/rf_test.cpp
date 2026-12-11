@@ -1,4 +1,4 @@
-// The register file: one-round reads, the write decision, read and write depths, async readers and
+// The register file: the read window, the write decision, read and write depths, async readers and
 // writers under contention, and a launch that fills every warp slot.
 #include "test_support.hpp"
 
@@ -71,17 +71,43 @@ uint64_t last_rf_read(const nanosm::Machine& machine, uint8_t reg) {
     return reads.back();
 }
 
-// Every refusal lasts one cycle and leaves a hole that an async reader takes the next cycle: a read
-// of the stream's bank that is not the stream's own register.
-void require_holes_used(const nanosm::Machine& machine, const Slices& refused) {
-    const auto reads = warp0_reads(machine);
-    for (const auto& [start, length] : refused) {
-        require(length == 1, "an inhibition lasted more than one cycle:" + describe(refused));
-        bool hole_used = false;
-        if (const auto at = reads.find(start + 1); at != reads.end()) {
-            for (const auto& [reg, bank] : at->second) hole_used = hole_used || (bank == 0 && reg != 27);
-        }
-        require(hole_used, "the hole after the refusal at c" + std::to_string(start) + " went unused");
+// The canonical profile with this many RF banks (two: of 512 rows) and this read window.
+nanosm::DeviceProfile window_profile(uint32_t banks, uint32_t window) {
+    auto profile = canonical_profile();
+    if (banks == 2) profile.rf_rows_per_bank = 512;
+    profile.rf_banks = banks;
+    profile.rf_read_window_cycles = window;
+    nanosm::validate_device_profile(profile);
+    return profile;
+}
+
+// Hand assembly that puts a float whose low bits are zero into every lane of a register.
+std::string float_reg(uint32_t reg, float value) {
+    const auto bits = nanosm::float_bits(value);
+    require((bits & 0xfffffu) == 0, "float_reg: a float with low bits");
+    const auto r = "r" + std::to_string(reg);
+    return "mov " + r + ", " + std::to_string(bits >> 20) + "\nshli " + r + ", " + r + ", 20\n";
+}
+
+// One warp's debug RF events of one register: the cycles of its "RF read" or "RF write".
+std::vector<uint64_t> warp_rf_events(const nanosm::Machine& machine, uint32_t warp, const std::string& name, uint32_t reg) {
+    std::vector<uint64_t> cycles;
+    for (const auto& event : machine.trace().events()) {
+        if (event.name == name && event.id == reg && event.track == 100 + warp) cycles.push_back(event.start_cycle);
+    }
+    return cycles;
+}
+
+// A stream of instructions that each read `reg` once, issued at `issues`: every one's read is
+// in its own read window, none is missing and none is made twice.
+void require_reads_in_windows(const nanosm::Machine& machine, const nanosm::DeviceProfile& profile, uint8_t reg,
+    const std::vector<uint64_t>& issues, const std::string& log) {
+    const auto reads = rf_events(machine, "RF read", reg);
+    require_eq(reads.size(), issues.size(), "reads of r" + std::to_string(reg), log);
+    for (std::size_t i = 0; i < issues.size(); ++i) {
+        require(reads[i] >= issues[i] + nanosm::issue_to_sample && reads[i] <= issues[i] + nanosm::issue_to_last_sample(profile),
+            "read " + std::to_string(i) + " of r" + std::to_string(reg) + " at c" + std::to_string(reads[i]) +
+                " is outside the window of its issue at c" + std::to_string(issues[i]) + log);
     }
 }
 
@@ -159,6 +185,41 @@ TEST(RfSlow, rf_seeded_competing_warps) {
         }
     }
     check_read_capacity(machine, profile);
+}
+
+// Seeded random adds in every warp at once, their two sources from any bank and often from one:
+// each warp ends with the sequential result, the window refused some, and no cycle samples a
+// bank more than its read port allows. On two banks and on three.
+TEST(RfSlow, read_window_seeded_same_bank_sources) {
+    for (const uint32_t banks : {2u, 3u}) {
+        const auto profile = window_profile(banks, 3);
+        const uint32_t warps = 16;
+        std::string source;
+        std::array<uint32_t, 12> expected{};
+        for (uint32_t r = 0; r < expected.size(); ++r) {
+            expected[r] = r + 1;
+            source += "mov r" + std::to_string(r) + ", " + std::to_string(r + 1) + "\n";
+        }
+        uint32_t seed = banks * 1000 + warps;
+        const auto random = [&]() { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+        for (uint32_t i = 0; i < 400; ++i) {
+            const auto dst = random() % expected.size();
+            const auto a = random() % expected.size();
+            const auto b = random() % expected.size();
+            source += "add r" + std::to_string(dst) + ", r" + std::to_string(a) + ", r" + std::to_string(b) + "\n";
+            expected[dst] = expected[a] + expected[b];
+        }
+        auto machine = debug_machine(profile, source + "halt\n", warps);
+        machine->run(50000);
+        const auto what = std::to_string(banks) + " banks: ";
+        for (uint32_t warp = 0; warp < warps; ++warp) {
+            for (uint32_t r = 0; r < expected.size(); ++r) {
+                require_lanes(*machine, r, expected[r], what + "the sequential result under seeded RF contention", warp);
+            }
+        }
+        require(machine->trace().summary().rf_window_refusals > 0, what + "the window never refused an instruction");
+        check_read_capacity(*machine, profile);
+    }
 }
 
 // An lds issues in the same cycle whether its addresses take one bank round or two: only its result
@@ -838,7 +899,7 @@ TEST(Rf, back_to_back_same_bank_reads) {
         auto machine = debug_machine(profile, body, warps);
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
-        require_eq(machine->trace().summary().rf_simt_read_inhibited, 0, what + "reads inhibited");
+        require_eq(machine->trace().summary().rf_window_refusals, 0, what + "window refusals");
         std::set<uint64_t> bank0_rounds;            // read rounds of instructions that read bank 0
         std::map<uint64_t, uint32_t> bank0_samples; // SIMT samples of bank 0 by cycle
         for (const auto& event : machine->trace().events()) {
@@ -899,23 +960,23 @@ TEST(Rf, back_to_back_same_bank_reads) {
     }
 }
 
-// Distinct sources of one instruction in one RF bank: qtxc repairs it with a copy and a warning,
-// the assembler and kernel load refuse it and name the instruction and the registers. Uniform
-// operands and one register in several operand slots are accepted.
-TEST(Rf, same_bank_sources_are_malformed) {
+// Distinct sources of one instruction in one RF bank: qtxc parts them with a copy and a warning.
+// The assembler and kernel load take as many as a read window reads there and refuse more, naming
+// the instruction and the registers. Uniform operands and a register named twice are no more reads.
+TEST(Rf, same_bank_sources) {
     const auto& profile = canonical_profile();
-    const std::vector<std::pair<std::string, std::string>> cases{
-        {"add r2, r0, r3", "r0 and r3"},
-        {"fma r1, r2, r5, r8", "r2, r5 and r8"},
-        {"setp.eq.u32 p0, r0, r3", "r0 and r3"},
+    const std::vector<std::tuple<std::string, std::string, uint32_t>> cases{
+        {"add r2, r0, r3", "r0 and r3", 2},
+        {"fma r1, r2, r5, r8", "r2, r5 and r8", 3},
+        {"setp.eq.u32 p0, r0, r3", "r0 and r3", 2},
     };
     const auto mentions = [](const std::string& message, const std::string& where, const std::string& registers) {
         return message.rfind(where, 0) == 0 && message.find(": malformed instruction '") != std::string::npos &&
             message.find("its distinct sources " + registers + " are in one RF bank") != std::string::npos;
     };
-    for (const auto& [line, registers] : cases) {
+    for (const auto& [line, registers, in_one_bank] : cases) {
         const auto source = line + "\nhalt\n";
-        // qtxc's repair passes the assembler.
+        // qtxc's copy passes the assembler.
         const auto repaired = qtx_program(source, profile);
         require(repaired.copies >= 1 && repaired.warnings.size() == repaired.copies &&
                 repaired.warnings.front().rfind("line 1: '", 0) == 0 &&
@@ -926,19 +987,30 @@ TEST(Rf, same_bank_sources_are_malformed) {
             "qtxc's repair of '" + line + "': " +
                 (repaired.warnings.empty() ? std::string("no warning") : repaired.warnings.front()));
         (void)nanosm::assemble_asm(nanosm::emit_asm(repaired), profile);
-        // The same line compiled for a profile whose banks part its sources, restamped for this one.
-        auto loose = profile;
-        loose.rf_banks = 4;
-        auto program = qtx_program(source, loose);
-        program.profile_fingerprint = nanosm::device_profile_fingerprint(profile);
-        const auto assembler = error_of<nanosm::SimError>(
-            [&] { (void)nanosm::assemble_asm(nanosm::emit_asm(program), profile); }, "the assembler on '" + line + "'");
-        require(mentions(assembler, "line ", registers), "the assembler's refusal of '" + line + "': " + assembler);
-        auto kernel = nanosm::assemble_asm(nanosm::emit_asm(qtx_program(source, loose)), loose);
-        kernel.profile_fingerprint = nanosm::device_profile_fingerprint(profile);
-        const auto load = error_of<nanosm::SimError>(
-            [&] { nanosm::Machine machine(profile, kernel, launch_warps(1)); }, "kernel load of '" + line + "'");
-        require(mentions(load, "kernel pc 0", registers), "kernel load's refusal of '" + line + "': " + load);
+        // The same line compiled for a profile whose banks part its sources, restamped for one
+        // whose banks do not, at each read window.
+        for (const uint32_t window : {3u, 2u}) {
+            const auto what = "'" + line + "' at a window of " + std::to_string(window);
+            const auto tight = window_profile(profile.rf_banks, window);
+            auto loose = tight;
+            loose.rf_banks = 4;
+            auto program = qtx_program(source, loose);
+            program.profile_fingerprint = nanosm::device_profile_fingerprint(tight);
+            auto kernel = nanosm::assemble_asm(nanosm::emit_asm(qtx_program(source, loose)), loose);
+            kernel.profile_fingerprint = nanosm::device_profile_fingerprint(tight);
+            if (in_one_bank <= window) {
+                (void)nanosm::assemble_asm(nanosm::emit_asm(program), tight);
+                nanosm::Machine machine(tight, kernel, launch_warps(1));
+                machine.run();
+                continue;
+            }
+            const auto assembler = error_of<nanosm::SimError>(
+                [&] { (void)nanosm::assemble_asm(nanosm::emit_asm(program), tight); }, "the assembler on " + what);
+            require(mentions(assembler, "line ", registers), "the assembler's refusal of " + what + ": " + assembler);
+            const auto load = error_of<nanosm::SimError>(
+                [&] { nanosm::Machine machine(tight, kernel, launch_warps(1)); }, "kernel load of " + what);
+            require(mentions(load, "kernel pc 0", registers), "kernel load's refusal of " + what + ": " + load);
+        }
     }
     // Uniform operands are no RF reads: these numbers would share a bank as vector registers.
     for (const std::string line : {"atom.add.uni r1, [ur3], ur6", "mbar.init [ur3], ur6",
@@ -967,114 +1039,227 @@ TEST(Rf, same_bank_sources_are_malformed) {
     check_read_capacity(machine, profile);
 }
 
-// An acc.st beat under a warp's reads of its bank every cycle: the beat is denied, the bank's read
-// inhibit refuses one issue and the beat takes that hole. With several warps the inhibited cycle
-// goes to a warp that reads another bank.
-TEST(Rf, async_reader_gets_the_hole) {
-    const auto& profile = canonical_profile();
-    {
-        auto machine = debug_machine(profile, R"(
-            umov ur2, 0
-            umov ur3, 0
-            mov r28, 7
-            sread r0, LANE_ID
-            mov r27, 5 {pred=PT, stall=8, set=-, wait=-}
-            acc.st [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
-            addi r1, r27, 1
-            addi r2, r27, 2
-            addi r5, r27, 3
-            addi r7, r27, 4
-            add r4, r27, r28
-            acc.ld r10, [ur2, 64] {pred=PT, stall=0, set=sb1, wait=sb0}
-            halt {pred=PT, stall=0, set=-, wait=sb1}
-        )");
-        machine->run();
-        const auto log = " | issues" + issue_log(*machine);
-        const auto a = issued_at(*machine, 5 * 8).at(0);
-        const std::vector<uint64_t> expected{a + 1, a + 2, a + 3, a + 4, a + 6};
-        for (uint32_t i = 0; i < expected.size(); ++i) {
-            require_eq(issued_at(*machine, (6 + i) * 8), std::vector<uint64_t>{expected[i]},
-                "SIMT instruction " + std::to_string(i) + "'s issue", log);
+// RFC21's picture of one instruction alone: its sources of one bank are read in the window's
+// cycles from the first, and its result is at the write port its unit's distance after its
+// issue, however many it reads there. On two and three banks, and at a window of 2.
+TEST(Rf, read_window_one_instruction) {
+    struct Case {
+        std::string name;
+        nanosm::Opcode opcode;
+        std::vector<uint32_t> sources; // 0, 1, 2: the registers of bank 0. 3: the one of bank 1
+        uint32_t value = 0;
+    };
+    const auto f = [](float value) { return nanosm::float_bits(value); };
+    const std::vector<Case> cases{
+        {"add", nanosm::Opcode::add, {0, 3}, f(2.0f) + f(5.0f)},
+        {"fmul", nanosm::Opcode::fmul, {0, 1}, f(6.0f)},
+        {"fma", nanosm::Opcode::fma, {0, 1, 2}, f(10.0f)},
+        {"fma", nanosm::Opcode::fma, {0, 0, 0}, f(6.0f)},
+    };
+    for (const auto& [banks, window] : std::vector<std::pair<uint32_t, uint32_t>>{{2, 3}, {3, 3}, {2, 2}, {3, 2}}) {
+        const auto profile = window_profile(banks, window);
+        const std::array<uint32_t, 4> regs{0, banks, 2 * banks, 1};
+        std::string text = float_reg(regs[0], 2.0f) + float_reg(regs[1], 3.0f) + float_reg(regs[2], 4.0f) +
+            float_reg(regs[3], 5.0f);
+        const uint32_t setup = 8; // instructions before the first case
+        std::vector<const Case*> run;
+        for (const auto& c : cases) {
+            if (std::set<uint32_t>(c.sources.begin(), c.sources.end()).size() > window) continue; // malformed here
+            text += "nop {pred=PT, stall=16, set=-, wait=-}\n" + c.name + " r" + std::to_string(40 + run.size());
+            for (const auto source : c.sources) text += ", r" + std::to_string(regs[source]);
+            text += "\n";
+            run.push_back(&c);
         }
-        require_eq(refusals(*machine, 0, "RF read inhibited"), Slices{{a + 5, 1}}, "the refusal (start, cycles)", log);
+        auto machine = debug_machine(profile, text + "halt\n");
+        machine->run();
         const auto reads = warp0_reads(*machine);
-        require(reads.contains(a + 6) && reads.at(a + 6) == std::vector<std::pair<uint32_t, uint32_t>>{{0, 0}},
-            "in the hole cycle the beat was not the only read (a refused instruction read a register?)");
-        require_eq(rf_events(*machine, "RF read", 27), std::vector<uint64_t>{a + 2, a + 3, a + 4, a + 5, a + 7},
-            "samples of r27 (each accepted instruction's at its issue + issue_to_sample)");
-        require_eq(rf_events(*machine, "RF read", 28), std::vector<uint64_t>{a + 7},
-            "samples of r28 (each accepted instruction's at its issue + issue_to_sample)");
-        require_eq(machine->trace().summary().rf_simt_read_inhibited, 1, "inhibited cycles");
-        require_lanes(*machine, 4, 12, "the add");
-        require_lanes(*machine, 10, [](uint32_t lane) { return lane; }, "the acc.st -> acc.ld round trip");
-        check_read_capacity(*machine, profile);
-    }
-    {
-        std::string pad;
-        for (uint32_t i = 0; i < 12; ++i) pad += "addi r1, r27, 1\n";
-        std::string bank0;
-        for (uint32_t i = 0; i < 24; ++i) bank0 += "addi r2, r27, 2\n";
-        std::string bank1;
-        for (uint32_t i = 0; i < 48; ++i) bank1 += "addi r4, r28, 3\n";
-        // Warp 2 has its own copy of the bank-0 stream. Stalls hold warps 1 and 0 until it runs.
-        auto machine = debug_machine(profile, R"(
-            usread ur1, WARP_ID
-            ur2r r50, ur1
-            mov r27, 5
-            mov r28, 7
-            umov ur2, 0
-            umov ur3, 0
-            sread r0, LANE_ID
-            setp.eq.u32 p0, r50, 0
-            @p0 bra.uni other
-            setp.eq.u32 p1, r50, 1
-            @p1 bra.uni plain
-            mov r60, 0 {pred=PT, stall=10, set=-, wait=-}
-        )" + pad + R"(
-            acc.st [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
-        )" + bank0 + R"(
-            halt {pred=PT, stall=0, set=-, wait=sb0}
-        plain: mov r60, 0 {pred=PT, stall=16, set=-, wait=-}
-        )" + bank0 + R"(
-            halt
-        other: mov r60, 0 {pred=PT, stall=16, set=-, wait=-}
-        )" + bank1 + R"(
-            halt
-        )", 3);
-        machine->run();
-        const auto log = " | issues" + issue_log(*machine);
-        const auto issues = issue_records(*machine);
-        const auto acc_st = std::find_if(issues.begin(), issues.end(), [](const auto& i) { return i.opcode == "acc.st"; });
-        require(acc_st != issues.end(), "the acc.st did not issue" + log);
-        const auto a = acc_st->cycle;
-        const auto issued_at_by = [&](uint32_t warp, uint64_t cycle, const std::string& opcode) {
-            return std::any_of(issues.begin(), issues.end(),
-                [&](const auto& i) { return i.warp == warp && i.cycle == cycle && i.opcode == opcode; });
-        };
-        for (uint64_t k = 1; k <= 4; ++k) {
-            require(issued_at_by(2, a + k, "addi"), "warp 2 did not issue every cycle after its acc.st" + log);
-        }
-        require_eq(refusals(*machine, 2, "RF read inhibited"), Slices{{a + 5, 1}}, "warp 2's refusal (start, cycles)", log);
-        require_eq(refusals(*machine, 1, "RF read inhibited"), Slices{{a + 5, 1}}, "warp 1's refusal (start, cycles)", log);
-        require(refusals(*machine, 0, "RF read inhibited").empty(), "warp 0, which reads only bank 1, was inhibited" + log);
-        require(issued_at_by(0, a + 5, "addi") && issued_at_by(0, a + 6, "addi"),
-            "warp 0's bank-1 addis did not issue at a + 5 (the inhibited cycle) and a + 6" + log);
-        // The beat's read: the only sample of warp 2's r0 (its track is 102).
-        std::vector<uint64_t> beat;
-        for (const auto& event : machine->trace().events()) {
-            if (event.name == "RF read" && event.id == 0 && event.track == 102) beat.push_back(event.start_cycle);
-        }
-        require_eq(beat, std::vector<uint64_t>{a + 6}, "the beat's read (the hole at a + 6)", log);
-        for (uint32_t warp = 0; warp < 3; ++warp) {
-            require(machine->read_reg(warp, 0, warp == 0 ? 4 : 2) == (warp == 0 ? 10u : 7u), "data");
+        for (std::size_t i = 0; i < run.size(); ++i) {
+            const auto& c = *run[i];
+            const auto what = std::to_string(banks) + " banks, window " + std::to_string(window) + ", " + c.name + " " +
+                std::to_string(i) + ": ";
+            const auto issue = issued_at(*machine, static_cast<uint32_t>(8 * (setup + 2 * i + 1))).at(0);
+            // Each distinct source at the next cycle of its bank's window.
+            std::map<uint64_t, std::set<uint32_t>> expected;
+            std::array<uint32_t, 2> next{1, 1};
+            std::set<uint32_t> booked;
+            for (const auto source : c.sources) {
+                if (booked.insert(source).second) expected[issue + next[source == 3 ? 1 : 0]++].insert(regs[source]);
+            }
+            for (uint64_t cycle = issue + 1; cycle <= issue + window; ++cycle) {
+                std::set<uint32_t> sampled;
+                if (const auto at = reads.find(cycle); at != reads.end()) {
+                    for (const auto& [reg, bank] : at->second) sampled.insert(reg);
+                }
+                require_eq(sampled, expected[cycle], what + "the registers read in window cycle " + std::to_string(cycle - issue));
+            }
+            nanosm::Instruction inst;
+            inst.opcode = c.opcode;
+            const auto dst = static_cast<uint8_t>(40 + i);
+            require_eq(rf_events(*machine, "RF write", dst), std::vector<uint64_t>{issue + nanosm::issue_to_port(inst, profile)},
+                what + "its result at the write port");
+            require_lanes(*machine, dst, c.value, what + "its result");
         }
         check_read_capacity(*machine, profile);
     }
 }
 
-// Two async readers of one bank, an acc.st's beat and an stg.v8's store data, take the holes in a
-// stream of reads of that bank in round-robin order. Then a long stream against acc.st.v8 and
-// stg.v8: no accepted read is stopped and every acc.st beat's wait is bounded.
+// RFC21's picture of two instructions and one bank: the second is refused while its reads do not
+// fit the bank's free cycles, another warp issues in that cycle, and neither result is late.
+// With one source in the other bank the second issues at once.
+TEST(Rf, read_window_two_instructions) {
+    const auto profile = window_profile(2, 3);
+    nanosm::Instruction fma;
+    fma.opcode = nanosm::Opcode::fma;
+    nanosm::Instruction add;
+    add.opcode = nanosm::Opcode::add;
+    std::string stream;
+    for (uint32_t i = 0; i < 30; ++i) stream += "umov ur5, 1 {pred=PT, stall=2, set=-, wait=-}\n";
+    for (const bool spread : {false, true}) {
+        const auto what = std::string(spread ? "one source in each bank: " : "both sources in the fma's bank: ");
+        // Warp 1 is the picture's warp A. Warp 0 issues a umov every other cycle.
+        const uint32_t second = spread ? 19 : 18;
+        auto machine = debug_machine(profile,
+            "usread ur0, WARP_ID\nusetp.eq.u32 p0, ur0, 1\n" + float_reg(10, 2.0f) + float_reg(12, 3.0f) +
+            float_reg(14, 4.0f) + "mov r16, 7\nmov r18, 9\nmov r19, 11\n" +
+            "bra.uni a_path {pred=p0, stall=0, set=-, wait=-}\n" + stream + "halt\n" +
+            "a_path: nop {pred=PT, stall=24, set=-, wait=-}\n"
+            "fma r11, r10, r12, r14\n"
+            "add r4, r16, r" + std::to_string(second) + "\nhalt\n", 2);
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto issues = issue_records(*machine);
+        const auto issue_of = [&](const std::string& opcode) {
+            const auto at = std::find_if(issues.begin(), issues.end(),
+                [&](const auto& issue) { return issue.warp == 1 && issue.opcode == opcode; });
+            require(at != issues.end(), what + "warp 1 issued no " + opcode + log);
+            return at->cycle;
+        };
+        const auto t = issue_of("fma");
+        const uint64_t waited = spread ? 0 : 1;
+        require_eq(issue_of("add"), t + 1 + waited, what + "the add's issue", log);
+        require_eq(refusals(*machine, 1, "RF read window"), spread ? Slices{} : Slices{{t + 1, 1}},
+            what + "the add's refusals (start, cycles)", log);
+        require_eq(machine->trace().summary().rf_window_refusals, waited, what + "the summary's window refusals");
+        if (!spread) {
+            require(std::any_of(issues.begin(), issues.end(),
+                        [&](const auto& issue) { return issue.warp == 0 && issue.cycle == t + 1 && issue.opcode == "umov"; }),
+                what + "warp 0 did not issue in the cycle the add was refused" + log);
+        }
+        // A register's reads from the fma's issue on (its setup read it before).
+        const auto read_at = [&](uint32_t reg) {
+            auto cycles = warp_rf_events(*machine, 1, "RF read", reg);
+            cycles.erase(std::remove_if(cycles.begin(), cycles.end(), [&](uint64_t cycle) { return cycle <= t; }), cycles.end());
+            return cycles;
+        };
+        const auto one = [](uint64_t cycle) { return std::vector<uint64_t>{cycle}; };
+        require(read_at(10) == one(t + 1) && read_at(12) == one(t + 2) && read_at(14) == one(t + 3),
+            what + "the fma's reads are not in its window's three cycles" + log);
+        // The add's bank-0 reads take the cycles the fma left, the bank-1 read its window's first.
+        require_eq(read_at(16), one(t + 4), what + "the add's read of r16", log);
+        require_eq(read_at(second), one(spread ? t + 2 : t + 5), what + "the add's read of its second source", log);
+        require_eq(warp_rf_events(*machine, 1, "RF write", 11), one(t + nanosm::issue_to_port(fma, profile)),
+            what + "the fma's result at the write port", log);
+        require_eq(warp_rf_events(*machine, 1, "RF write", 4), one(t + 1 + waited + nanosm::issue_to_port(add, profile)),
+            what + "the add's result at the write port", log);
+        require_lanes(*machine, 11, nanosm::float_bits(10.0f), what + "the fma", 1);
+        require_lanes(*machine, 4, spread ? 18 : 16, what + "the add", 1);
+        check_read_capacity(*machine, profile);
+    }
+}
+
+// The listing Huerta et al. timed, as RFC21 gives it: two fmas between two markers, the second
+// with one, two or three sources in the first one's bank. Each source more there is one cycle
+// more between the markers. The same with two fmuls at a window of 2.
+TEST(Rf, read_window_huerta_listing) {
+    struct Case {
+        uint32_t window = 0;
+        std::string first;
+        std::string second;
+        uint32_t more_in_first_bank = 0; // the second's sources there, beyond one
+        float value = 0;
+    };
+    const std::vector<Case> cases{
+        {3, "fma r11, r10, r12, r14", "fma r13, r16, r17, r19", 0, 6.0f},
+        {3, "fma r11, r10, r12, r14", "fma r13, r16, r17, r18", 1, 6.0f},
+        {3, "fma r11, r10, r12, r14", "fma r13, r16, r18, r20", 2, 6.0f},
+        {2, "fmul r11, r10, r12", "fmul r13, r16, r17", 0, 4.0f},
+        {2, "fmul r11, r10, r12", "fmul r13, r16, r18", 1, 4.0f},
+    };
+    const uint32_t between = 4; // instructions between the markers
+    for (const auto& c : cases) {
+        const auto profile = window_profile(2, c.window);
+        const auto what = "window " + std::to_string(c.window) + ", " + c.second + ": ";
+        std::string text;
+        const std::vector<uint32_t> sources{10, 12, 14, 16, 17, 18, 19, 20};
+        for (const auto reg : sources) text += float_reg(reg, 2.0f);
+        const auto first_marker = static_cast<uint32_t>(2 * sources.size() + 1);
+        auto machine = debug_machine(profile, text + "nop {pred=PT, stall=16, set=-, wait=-}\n"
+            "nop\nnop\n" + c.first + "\n" + c.second + "\nnop\nnop\nhalt\n");
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        require_eq(issued_at(*machine, 8 * (first_marker + between + 1)).at(0) - issued_at(*machine, 8 * first_marker).at(0),
+            between + 1 + c.more_in_first_bank, what + "cycles between the markers", log);
+        require_eq(machine->trace().summary().rf_window_refusals, c.more_in_first_bank, what + "window refusals");
+        require_lanes(*machine, 11, nanosm::float_bits(c.value), what + "the first");
+        require_lanes(*machine, 13, nanosm::float_bits(c.value), what + "the second");
+        check_read_capacity(*machine, profile);
+    }
+}
+
+// RFC21's picture of the bubble: an acc.st beat is denied its bank's port under a stream that
+// reads the bank every cycle, and reads in the one cycle then kept from the stream. No
+// instruction of the stream is refused: the later ones read a cycle further into their windows.
+TEST(Rf, async_reader_gets_a_bubble) {
+    const auto& profile = canonical_profile();
+    const uint32_t stream = 12;
+    std::string addis;
+    for (uint32_t i = 0; i < stream; ++i) addis += "addi r1, r27, " + std::to_string(i) + "\n";
+    auto machine = debug_machine(profile, R"(
+        umov ur2, 0
+        umov ur3, 0
+        mov r28, 7
+        sread r0, LANE_ID
+        mov r27, 5 {pred=PT, stall=8, set=-, wait=-}
+        acc.st [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}
+    )" + addis + R"(
+        add r4, r27, r28
+        acc.ld r10, [ur2, 64] {pred=PT, stall=0, set=sb1, wait=sb0}
+        halt {pred=PT, stall=0, set=-, wait=sb1}
+    )");
+    machine->run();
+    const auto log = " | issues" + issue_log(*machine);
+    const auto a = issued_at(*machine, 5 * 8).at(0);
+    for (uint32_t i = 0; i <= stream; ++i) {
+        require_eq(issued_at(*machine, (6 + i) * 8), std::vector<uint64_t>{a + 1 + i},
+            "stream instruction " + std::to_string(i) + "'s issue (back to back)", log);
+    }
+    // The beat asks from the cycle after its dispatch and is denied at once.
+    const auto denied = a + nanosm::issue_to_dispatch(profile) + 1;
+    const auto bubble = denied + profile.rf_read_window_cycles + 2;
+    require_eq(rf_events(*machine, "RF read", 0), std::vector<uint64_t>{bubble}, "the beat's read (the bubble)", log);
+    std::vector<uint64_t> stream_reads;
+    for (uint32_t i = 0; i <= stream; ++i) {
+        const auto first_cycle = a + 1 + i + nanosm::issue_to_sample;
+        stream_reads.push_back(first_cycle < bubble ? first_cycle : first_cycle + 1);
+    }
+    require_eq(rf_events(*machine, "RF read", 27), stream_reads, "the stream's reads of its bank (none in the bubble)", log);
+    require_eq(rf_events(*machine, "RF read", 28), std::vector<uint64_t>{a + 1 + stream + nanosm::issue_to_sample},
+        "the add's read of the other bank (its window's first cycle)", log);
+    nanosm::Instruction add;
+    add.opcode = nanosm::Opcode::add;
+    require_eq(rf_events(*machine, "RF write", 4), std::vector<uint64_t>{a + 1 + stream + nanosm::issue_to_port(add, profile)},
+        "the add's result at the write port (not late)", log);
+    require_eq(machine->trace().summary().rf_read_bubbles, 1, "bubbles");
+    require_eq(machine->trace().summary().rf_window_refusals, 0, "window refusals");
+    require_lanes(*machine, 1, 5 + stream - 1, "the last addi");
+    require_lanes(*machine, 4, 12, "the add");
+    require_lanes(*machine, 10, [](uint32_t lane) { return lane; }, "the acc.st -> acc.ld round trip");
+    check_read_capacity(*machine, profile);
+}
+
+// Two async readers of one bank, an acc.st's beat and an stg.v8's store data, take the bubbles in
+// a stream of reads of that bank in round-robin order, one bubble at a time. Then a long stream
+// against acc.st.v8 and stg.v8: every accepted read is in its window and every beat's wait is bounded.
 TEST(Rf, async_readers_round_robin) {
     const auto stg_data = [](const nanosm::Machine& machine) {
         for (uint32_t j = 0; j < 8; ++j) {
@@ -1109,13 +1294,15 @@ TEST(Rf, async_readers_round_robin) {
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
         const auto a = issued_at(*machine, 14 * 8).at(0);
-        const auto refused = refusals(*machine, 0, "RF read inhibited");
-        require(refused.size() >= 2 && refused[0] == std::pair<uint64_t, uint64_t>{a + 5, 1} &&
-                refused[1] == std::pair<uint64_t, uint64_t>{a + 8, 1},
-            "the first two refusals:" + describe(refused) + log);
-        require_eq(last_rf_read(*machine, 0), a + 6, "the acc.st's read (the first hole)", log);
-        require_eq(last_rf_read(*machine, 18), a + 9, "the LSU's read (the next hole)", log);
-        require_holes_used(*machine, refused);
+        // The beat is denied the cycle after its dispatch, and a bubble comes `lead` after a
+        // denial. The LSU loses the first bubble to the beat, which is its denial for the next.
+        const auto denied = a + nanosm::issue_to_dispatch(profile) + 1;
+        const auto lead = profile.rf_read_window_cycles + 2;
+        require_eq(last_rf_read(*machine, 0), denied + lead, "the acc.st's read (the first bubble)", log);
+        require_eq(last_rf_read(*machine, 18), denied + 2 * lead, "the LSU's read (the next bubble)", log);
+        std::vector<uint64_t> issues;
+        for (uint32_t i = 0; i < 24; ++i) issues.push_back(issued_at(*machine, (16 + i) * 8).at(0));
+        require_reads_in_windows(*machine, profile, 27, issues, log);
         require_lanes(*machine, 50, [](uint32_t lane) { return lane; }, "tmem data (acc.st -> acc.ld)");
         stg_data(*machine);
         check_read_capacity(*machine, profile);
@@ -1145,12 +1332,16 @@ TEST(Rf, async_readers_round_robin) {
         const uint32_t acc_st = 28; // the acc.st.v8's instruction index
         const auto a = issued_at(*machine, acc_st * 8).at(0);
         const auto t = nanosm::issue_to_dispatch(profile);
-        std::set<uint64_t> expected_r27;
-        for (uint32_t i = 0; i < 60; ++i) expected_r27.insert(issued_at(*machine, (acc_st + 2 + i) * 8).at(0) + 1);
-        const auto r27 = rf_events(*machine, "RF read", 27);
-        require(std::set<uint64_t>(r27.begin(), r27.end()) == expected_r27 && r27.size() == 60,
-            "an accepted addi was not sampled at its issue + issue_to_sample" + log);
+        std::vector<uint64_t> issues;
+        for (uint32_t i = 0; i < 60; ++i) issues.push_back(issued_at(*machine, (acc_st + 2 + i) * 8).at(0));
+        require_reads_in_windows(*machine, profile, 27, issues, log);
+        nanosm::Instruction addi;
+        addi.opcode = nanosm::Opcode::addi;
+        auto results = issues;
+        for (auto& cycle : results) cycle += nanosm::issue_to_port(addi, profile);
+        require_eq(rf_events(*machine, "RF write", 41), results, "the addis' results at the write port (none late)", log);
         // Beat 0 wants its bank from dispatch + 1, beat j from the cycle after beat j - 1's grant.
+        // Two readers share a bank's bubbles, one bubble at a time.
         uint32_t longest = 0;
         auto ready = a + t + 1;
         for (uint32_t j = 0; j < 8; ++j) {
@@ -1159,9 +1350,14 @@ TEST(Rf, async_readers_round_robin) {
             longest = std::max(longest, static_cast<uint32_t>(grant - ready));
             ready = grant + 1;
         }
-        require(longest <= 5, "an acc.st beat waited " + std::to_string(longest) + " cycles" + log);
-        require(machine->trace().summary().rf_simt_read_inhibited > 0, "the pressure never needed an inhibition");
-        require_holes_used(*machine, refusals(*machine, 0, "RF read inhibited"));
+        require(longest <= 2 * (profile.rf_read_window_cycles + 2),
+            "an acc.st beat waited " + std::to_string(longest) + " cycles" + log);
+        const auto& summary = machine->trace().summary();
+        require(summary.rf_read_bubbles > 0 && summary.rf_window_refusals > 0,
+            "the pressure needed no bubble, or no bubble ever filled a window" + log);
+        for (const auto& [start, length] : refusals(*machine, 0, "RF read window")) {
+            require(length == 1, "a window refusal of more than one cycle at c" + std::to_string(start) + log);
+        }
         for (uint32_t j = 0; j < 8; ++j) {
             require_lanes(*machine, 50 + j, [&](uint32_t lane) { return lane + 10 * j; }, "tmem data (acc.st.v8 -> acc.ld.v8)");
         }
@@ -1199,7 +1395,8 @@ TEST(Rf, async_writer_under_a_booking_stream) {
 }
 
 // An acc.st.v8's beats under a stream of addis that read one of its banks every cycle: a beat's
-// wait for that bank is bounded, no accepted read is stopped, and the data read back are right.
+// wait for that bank is a bubble's lead at the most, every accepted read is in its window, no
+// result is late, and the data read back are right.
 TEST(Rf, async_reader_under_a_read_stream) {
     const auto& profile = canonical_profile();
     std::string setup = "sread r0, LANE_ID\n";
@@ -1220,11 +1417,14 @@ TEST(Rf, async_reader_under_a_read_stream) {
     const auto log = " | issues" + issue_log(*machine);
     const uint32_t acc_st = 11; // the acc.st.v8's instruction index
     const auto a = issued_at(*machine, acc_st * 8).at(0);
-    std::set<uint64_t> expected_r27;
-    for (uint32_t i = 0; i < 40; ++i) expected_r27.insert(issued_at(*machine, (acc_st + 1 + i) * 8).at(0) + 1);
-    const auto r27 = rf_events(*machine, "RF read", 27);
-    require(std::set<uint64_t>(r27.begin(), r27.end()) == expected_r27 && r27.size() == 40,
-        "an accepted addi was not sampled at its issue + issue_to_sample" + log);
+    std::vector<uint64_t> issues;
+    for (uint32_t i = 0; i < 40; ++i) issues.push_back(issued_at(*machine, (acc_st + 1 + i) * 8).at(0));
+    require_reads_in_windows(*machine, profile, 27, issues, log);
+    nanosm::Instruction addi;
+    addi.opcode = nanosm::Opcode::addi;
+    auto results = issues;
+    for (auto& cycle : results) cycle += nanosm::issue_to_port(addi, profile);
+    require_eq(rf_events(*machine, "RF write", 41), results, "the addis' results at the write port (none late)", log);
     // Beat 0 wants its bank from dispatch + 1, beat j from the cycle after beat j - 1's grant.
     uint32_t longest = 0;
     auto ready = a + nanosm::issue_to_dispatch(profile) + 1;
@@ -1234,9 +1434,9 @@ TEST(Rf, async_reader_under_a_read_stream) {
         longest = std::max(longest, static_cast<uint32_t>(grant - ready));
         ready = grant + 1;
     }
-    require(longest >= 1 && longest <= 2, "the longest beat wait was " + std::to_string(longest) +
-        " cycles (outside its bound)" + log);
-    require_holes_used(*machine, refusals(*machine, 0, "RF read inhibited"));
+    require(longest >= 1 && longest <= profile.rf_read_window_cycles + 2, "the longest beat wait was " +
+        std::to_string(longest) + " cycles (outside its bound)" + log);
+    require(machine->trace().summary().rf_read_bubbles >= 3, "fewer bubbles than beats of the stream's bank" + log);
     for (uint32_t j = 0; j < 8; ++j) {
         require_lanes(*machine, 50 + j, [&](uint32_t lane) { return lane + 10 * j; }, "tmem data (acc.st.v8 -> acc.ld.v8)");
     }

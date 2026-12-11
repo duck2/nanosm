@@ -101,10 +101,12 @@ A worked word, from `fadd r1, r1, r1 {pred=PT, stall=11, set=-, wait=sb0}`:
   bank `r mod rf.banks` (3). Each warp takes the count over the banks, rounded up, rows of
   every bank, and that times the warps must fit `rf.rows_per_bank` (352): 66 registers at
   16 warps.
-- An instruction's distinct vector sources read in its issue round may use at most
-  `rf.read_ports_per_bank` (1) registers of one bank. The assembler and kernel load refuse
-  one that does not (`add r1, r4, r7`: r4 and r7 are both bank 1). An `sts` or `stg` reads
-  its address and data after issue and may have both in one bank.
+- An arithmetic instruction (and `r2ur`) reads its distinct vector sources through the read
+  window: one register of a bank a cycle, over the `rf.read_window_cycles` (3) cycles after
+  its issue. So it may have that many in one bank (`add r1, r4, r7`: r4 and r7 are both bank
+  1, read in two cycles). The assembler and kernel load refuse one with more: three in one
+  bank at a window of 2. qtxc still parts same-bank sources with a copy. An `sts` or `stg`
+  reads its address and data after issue and may have both in one bank.
 - A uniform second source takes no bank. These may take one, in field 2 with the U bit:
   `add sub and or xor shl shr`, the register forms of `setp` (`.f32` included), `fadd fsub
   fmul fmax fmin mul24.u32 cvt.pack.f16x2`, and `fma` (a multiplicand). The assembler moves

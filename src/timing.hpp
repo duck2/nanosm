@@ -45,13 +45,15 @@ inline constexpr uint32_t depbar_zero_to_issue = 1;
 // The same for a warp's shared-memory order counts (src/machine/shmem.cpp drive_shmem_counts).
 inline constexpr uint32_t shmem_count_zero_to_issue = 1;
 
-// Accepted issue to the sample of every register the instruction reads in its one round. A
-// register a memory unit reads later, after issue, counts as read from here too: the
-// conservative answer for a RAW check.
+// Accepted issue to the first cycle of the read window: the soonest sample of a register
+// the instruction reads, and the cycle every source must be written by. A register a memory
+// unit reads later, after issue, counts as read from here too: the conservative answer for
+// a RAW check.
 inline constexpr uint32_t issue_to_sample = issue_register_stages;
 
 // Accepted issue to the last cycle of the read window (rf.read_window_cycles cycles, the
-// first at issue_to_sample). A source of the issue round is read-owned through it.
+// first at issue_to_sample). Each source is read in the cycle of the window issue booked for
+// it (src/machine/rf.cpp), so it is read-owned through the last.
 inline uint32_t issue_to_last_sample(const DeviceProfile& profile) {
     return issue_to_sample + profile.rf_read_window_cycles - 1;
 }
@@ -181,7 +183,8 @@ inline uint32_t issue_to_tma_command(uint32_t coordinates, const DeviceProfile& 
     return issue_to_tma_round_sample(tma_operand_rounds(coordinates) - 1) + profile.urf_read_latency_cycles;
 }
 
-// The registers an instruction reads in its one round: each distinct source once.
+// The registers an instruction reads at issue (through the read window, or in a uniform
+// round): each distinct source once.
 inline std::vector<uint8_t> rf_read_round(const std::vector<uint8_t>& sources);
 
 // An instruction's uniform reads as rounds of at most urf_read_ports registers. A tma and an
@@ -209,24 +212,25 @@ inline std::vector<uint8_t> rf_read_round(const std::vector<uint8_t>& sources) {
     return round;
 }
 
-// The message for an instruction whose round needs more of one RF bank's read ports than the
-// bank has (malformed for this machine), or none. Callers add the line or pc.
+// The message for an instruction that reads more distinct registers of one RF bank than the
+// bank's read ports give in a read window (malformed for this machine: it could never
+// issue), or none. Callers add the line or pc.
 inline std::optional<std::string> rf_read_port_conflict(
     const Instruction& inst, const DeviceProfile& profile, const std::vector<uint8_t>& sources) {
     std::vector<std::vector<uint8_t>> banks(profile.rf_banks);
     for (const auto reg : rf_read_round(sources)) banks[reg % profile.rf_banks].push_back(reg);
+    const auto reads = profile.rf_read_ports_per_bank * profile.rf_read_window_cycles;
     for (uint32_t bank = 0; bank < banks.size(); ++bank) {
-        if (banks[bank].size() <= profile.rf_read_ports_per_bank) continue;
+        if (banks[bank].size() <= reads) continue;
         std::string registers;
         for (std::size_t i = 0; i < banks[bank].size(); ++i) {
             registers += (i == 0 ? "" : i + 1 == banks[bank].size() ? " and " : ", ") +
                 ("r" + std::to_string(banks[bank][i]));
         }
-        const auto ports = profile.rf_read_ports_per_bank;
         return "malformed instruction '" + format_instruction(inst, false, &profile.mma_shapes) +
             "': its distinct sources " +
-            registers + " are in one RF bank (" + std::to_string(bank) + "), which has " +
-            std::to_string(ports) + (ports == 1 ? " read port" : " read ports");
+            registers + " are in one RF bank (" + std::to_string(bank) + "), which reads " +
+            std::to_string(reads) + " registers in a read window (rf.read_window_cycles)";
     }
     return std::nullopt;
 }

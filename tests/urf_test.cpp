@@ -427,6 +427,92 @@ TEST(Urf, uniform_compare_loop_and_timing) {
     }
 }
 
+// An r2ur reads its register in the cycle of the read window issue booked: the first, or a later
+// one behind another instruction's reads of the bank. Its word is at the URF write port at the
+// uniform distance either way, with a uniform instruction right behind it.
+TEST(Urf, r2ur_reads_through_the_window) {
+    auto padded = canonical_profile();
+    padded.urf_issue_to_port_cycles += 1;
+    nanosm::validate_device_profile(padded);
+    for (const auto& profile : {canonical_profile(), padded}) {
+        const auto what = "uniform port at " + std::to_string(profile.urf_issue_to_port_cycles) + ": ";
+        // (r2ur's instruction index, its source, its destination, the window cycle it books)
+        const std::vector<std::array<uint32_t, 4>> cases{{5, 0, 1, 1}, {9, 6, 2, 2}, {13, 9, 3, 3}};
+        auto machine = debug_machine(profile, R"(
+            mov r0, 11
+            mov r3, 22
+            mov r6, 33
+            mov r9, 44
+            nop {pred=PT, stall=16, set=-, wait=-}
+            r2ur ur1, r0
+            umov ur5, 1
+            nop {pred=PT, stall=16, set=-, wait=-}
+            add r20, r0, r3
+            r2ur ur2, r6
+            umov ur6, 2
+            nop {pred=PT, stall=16, set=-, wait=-}
+            fma r21, r0, r3, r6
+            r2ur ur3, r9
+            umov ur7, 3
+            halt
+        )");
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto writes = ur_writes(*machine);
+        for (const auto& [index, source, dst, window_cycle] : cases) {
+            const auto issue = issued_at(*machine, 8 * index).at(0);
+            const auto of = what + "r2ur ur" + std::to_string(dst) + ": ";
+            std::vector<uint64_t> reads;
+            for (const auto cycle : rf_events(*machine, "RF read", static_cast<uint8_t>(source))) {
+                if (cycle > issue && cycle <= issue + nanosm::issue_to_last_sample(profile)) reads.push_back(cycle);
+            }
+            require_eq(reads, std::vector<uint64_t>{issue + window_cycle}, of + "its register's read", log);
+            const auto written = std::find_if(writes.begin(), writes.end(), [&](const auto& write) { return write.reg == dst; });
+            require(written != writes.end() && written->cycle == issue + nanosm::issue_to_urf_port(profile) &&
+                    written->value == 11 * (source / 3 + 1),
+                of + "its word at the URF write port" + log);
+            require(machine->read_ureg(0, dst) == 11 * (source / 3 + 1), of + "the uniform register");
+            require(machine->read_ureg(0, dst + 4) == dst, of + "the umov behind it");
+        }
+    }
+}
+
+// A umov and an independent usetp two cycles behind it: the one uniform write is the umov's,
+// the usetp's predicate reaches its bra.uni at the distance, and the trace shows no write for
+// the usetp. Also on a profile whose usetp leaves at the write port's stage.
+TEST(Urf, usetp_is_no_uniform_write) {
+    auto slow_alu = canonical_profile();
+    slow_alu.urf_alu_latency_cycles = static_cast<uint8_t>(
+        slow_alu.urf_issue_to_port_cycles - nanosm::issue_to_urf_sample - slow_alu.urf_read_latency_cycles);
+    nanosm::validate_device_profile(slow_alu);
+    require_eq(nanosm::issue_to_usetp_port(slow_alu), nanosm::issue_to_urf_port(slow_alu), "the two stages coincide");
+    for (const auto& profile : {canonical_profile(), slow_alu}) {
+        const auto what = "uniform ALU latency " + std::to_string(profile.urf_alu_latency_cycles) + ": ";
+        const auto distance = nanosm::issue_to_uniform_predicate_visible(profile) - nanosm::issue_to_predicate_sample;
+        nanosm::Machine machine(profile, nanosm::assemble_asm(hand_asm(profile,
+            "umov ur1, 7\nnop\nusetp.eq.u32 p0, ur2, 0 {pred=PT, stall=" + std::to_string(distance) + ", set=-, wait=-}\n" + R"(
+            bra.uni target {pred=p0, stall=0, set=-, wait=-}
+            umov ur3, 1
+            halt
+        target: umov ur3, 2
+            halt
+        )"), profile), launch_warps(1), {.timeline = true});
+        machine.run(20000);
+        const auto log = " | issues" + issue_log(machine);
+        const auto umov = issued_at(machine, 0).at(0);
+        const auto usetp = issued_at(machine, 16).at(0);
+        require_eq(usetp, umov + 2, what + "the usetp's issue", log);
+        require_eq(issued_at(machine, 24), std::vector<uint64_t>{usetp + distance}, what + "the bra.uni's issue", log);
+        require(machine.read_ureg(0, 1) == 7 && machine.read_ureg(0, 3) == 2, what + "the umov's word or the usetp's bit");
+        std::vector<std::pair<uint64_t, uint64_t>> early_writes; // (cycle, register), before the branch resolves
+        for (const auto& write : ur_writes(machine)) {
+            if (write.cycle <= usetp + distance) early_writes.emplace_back(write.cycle, write.reg);
+        }
+        require_eq(early_writes, std::vector<std::pair<uint64_t, uint64_t>>{{umov + nanosm::issue_to_urf_port(profile), 1}},
+            what + "the uniform writes at the port (cycle, register)", log);
+    }
+}
+
 // A compare issued before its uniform source is visible, or a bra.uni issued before the
 // compare's predicate is in the file, is the sanitizer's PANIC. At qtxc's distances the branch
 // sees the new predicate, in both builds.

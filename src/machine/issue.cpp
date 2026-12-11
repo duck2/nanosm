@@ -32,9 +32,7 @@ std::optional<uint8_t> depbar_wait(uint8_t wait_mask, uint8_t nonzero) {
 // (Machine::predecode) and registers only, never an operand's value. The order of the tests
 // decides which reason is reported when several apply.
 std::optional<Refusal> Machine::admission_refusal(const Warp& warp, const IssuePlan& plan) const {
-    for (const auto bank : plan.read_banks) {
-        if (rf_read_policy_.cur()[bank].inhibit != 0) return Refusal::rf_read_inhibited;
-    }
+    if (!reads_fit_window(plan)) return Refusal::rf_read_window;
     if (!plan.uniform_reads.empty() && urf_read_ports_held()) return Refusal::urf_read_ports_held;
     const auto credit = [this](Credit which, Refusal refusal) {
         return credit_free(which) ? std::nullopt : std::optional{refusal};
@@ -311,9 +309,9 @@ void Machine::check_issue_hazards(const Warp& warp, const Instruction& inst) con
 // A refused attempt: the warp state and reason for the trace, and its counter.
 Machine::IssueAttempt Machine::refuse(Refusal refusal) {
     switch (refusal) {
-    case Refusal::rf_read_inhibited:
-        trace_->rf_simt_read_inhibited();
-        return {false, WarpState::structural, "RF read inhibited"};
+    case Refusal::rf_read_window:
+        trace_->rf_window_refusal();
+        return {false, WarpState::structural, "RF read window"};
     case Refusal::urf_read_ports_held:
         trace_->urf_read_ports_held();
         return {false, WarpState::structural, "uniform read ports held"};
@@ -414,15 +412,13 @@ void Machine::accept(Warp& warp, const Instruction& inst, const IssuePlan& plan,
     trace_->issue(cycle_, warp.id, head_pc(warp.id), inst);
 }
 
-// Fixed-latency work accepted now: it books its result's write, and its read round goes into
-// the issue register for step_arithmetic_reads (src/machine/arith.cpp) to sample next cycle.
+// Fixed-latency work accepted now: it books its result's write and its reads' cycles of the
+// read window (src/machine/rf.cpp), and enters the arithmetic pipeline (src/machine/arith.cpp).
 void Machine::accept_arithmetic(Warp& warp, const Instruction& inst, const IssuePlan& plan, Wires& w) {
     if (plan.write_reg.has_value()) {
         reserve_write(plan.write_bank, plan.write_delay, w);
         w.issue.rf_write_bank = plan.write_bank;
     }
-    w.issue.rf_read_banks.assign(config_.rf_banks, 0);
-    for (const auto bank : plan.read_banks) ++w.issue.rf_read_banks[bank];
     if (plan.unit == IssueUnit::sfu) {
         w.issue.sfu = true;
         trace_->sfu_accept(sfu_occupancy());
@@ -441,7 +437,7 @@ void Machine::accept_arithmetic(Warp& warp, const Instruction& inst, const Issue
     pending.active_mask = active_mask(warp.id);
     pending.instruction = inst;
     pending.reads = plan.reads;
-    pending.operands.resize(plan.reads.size());
+    pending.read_cycles = book_reads(warp.id, plan, w);
     pending.uniform_reads = plan.uniform_reads;
     pending.uniform_operands.resize(plan.uniform_reads.size());
     w.issue.arithmetic = std::move(pending);
@@ -451,12 +447,10 @@ void Machine::accept_arithmetic(Warp& warp, const Instruction& inst, const Issue
 
 // Uniform arithmetic, r2ur and usetp accepted now: the write enters the URF write pipeline
 // (a usetp's ends at the predicate file). No write calendar: one issue a cycle is one write a
-// pipeline stage. r2ur reads lane 0, so under a partial active mask it is the sanitizer's
-// PANIC.
+// pipeline stage. r2ur books its vector register's read in the read window like any other.
+// It reads lane 0, so under a partial active mask it is the sanitizer's PANIC.
 void Machine::accept_uniform(Warp& warp, const Instruction& inst, const IssuePlan& plan, Wires& w) {
     if (inst.opcode == Opcode::r2ur) sanitizer_.check_uniform_mask(site(warp, inst), active_mask(warp.id), full_mask());
-    w.issue.rf_read_banks.assign(config_.rf_banks, 0);
-    for (const auto bank : plan.read_banks) ++w.issue.rf_read_banks[bank];
     for (const auto reg : plan.reads) {
         sanitizer_.record_reg_read_until(warp.id, reg, cycle_ + issue_to_last_sample(config_) + 1);
     }
@@ -470,6 +464,7 @@ void Machine::accept_uniform(Warp& warp, const Instruction& inst, const IssuePla
     write.pc = head_pc(warp.id);
     write.active_mask = active_mask(warp.id);
     write.instruction = inst;
+    if (const auto cycles = book_reads(warp.id, plan, w); !cycles.empty()) write.read_cycle = cycles.front();
     w.issue.urf_write = std::move(write);
     w.issue.stall = inst.control.stall;
     trace_->issue(cycle_, warp.id, head_pc(warp.id), inst);
@@ -545,15 +540,6 @@ void Machine::load_urf_rounds(Warp& warp, const Instruction& inst, Wires& w) {
     rounds.header.instruction = inst;
     rounds.later_rounds = static_cast<uint32_t>(uniform_read_rounds(inst).size() - 1);
     w.issue.urf_rounds = std::move(rounds);
-}
-
-// The issue register's bank use: the read round of the instruction accepted now, which
-// samples next cycle. Nothing accepted leaves it empty.
-void Machine::drive_issue_read_banks(const Wires& w) {
-    for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
-        const uint8_t next = w.issue.rf_read_banks.empty() ? 0 : w.issue.rf_read_banks[bank];
-        if (next != issue_read_banks_.cur()[bank]) issue_read_banks_.set_next(bank, next, "drive_issue_read_banks");
-    }
 }
 
 // The scheduler's registers: the last issued warp, the warps' stall countdowns and the SFU's

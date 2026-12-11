@@ -607,7 +607,8 @@ std::string TraceRecorder::summary_text() const {
     out << "rf: async_writes=" << summary_.rf_async_writes
         << " async_waits=" << summary_.rf_async_waits
         << " simt_inhibited=" << summary_.rf_simt_inhibited
-        << " simt_read_inhibited=" << summary_.rf_simt_read_inhibited << '\n';
+        << " window_refused=" << summary_.rf_window_refusals
+        << " read_bubbles=" << summary_.rf_read_bubbles << '\n';
     out << "urf: writes=" << summary_.urf_writes << " read_ports_held=" << summary_.urf_read_ports_held << '\n';
     out << "mbar: rmw=" << summary_.mbar_rmw_requests
         << " phase_changes=" << summary_.mbar_phase_changes
