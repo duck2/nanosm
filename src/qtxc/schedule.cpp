@@ -845,7 +845,7 @@ void settle_loop_entries(
     }
 }
 
-// A depbar raise enters depbar_nonzero_ one cycle after issue, so an adjacent instruction
+// Issue sees a depbar raise one cycle after the counter does, so an adjacent instruction
 // waiting on any bar raised by its predecessor needs stall >= depbar_raise_to_wait.
 // A raiser never branches or halts, so every adjacent (idx, idx + 1) falls through.
 void enforce_depbar_raise_stalls(std::vector<Instruction>& instructions) {

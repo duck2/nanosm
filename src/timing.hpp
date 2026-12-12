@@ -43,7 +43,7 @@ inline constexpr uint32_t branch_taken_interval = issue_to_branch_resolve + 1 + 
 // (src/machine/issue.cpp drive_depbar).
 inline constexpr uint32_t depbar_zero_to_issue = 1;
 // Minimum stall on an instruction that raises a depbar before an adjacent instruction
-// waiting on it: a raise from zero enters depbar_nonzero_ one cycle after issue.
+// waiting on it: issue sees the raise one cycle after the counter does.
 inline constexpr uint32_t depbar_raise_to_wait = 2;
 
 // The same for a warp's shared-memory order counts (src/machine/shmem.cpp drive_shmem_counts).
