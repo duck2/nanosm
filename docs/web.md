@@ -115,12 +115,14 @@ and open http://127.0.0.1:8000/.
 The figure under the blurb, headed `fa32.qtx`, is a recording of the real run of
 `kernels/fa32.qtx` (case rising) at the shipped profile. Its lanes are the run's trace,
 compressed to the figure's width; its boxes light as their lanes do, slowed down so that no
-box changes more than three times a second. `web/record-figure.mjs` writes the lanes into
-`index.html` and the boxes' keyframes into `style.css`, each between two marker comments.
-From the repository root:
+box changes more than three times a second. It is recorded when the site is built, not
+committed: `web/site/index.html` and `style.css` hold only a placeholder between the
+figure's marker comments (empty lanes, the boxes unlit), and `web/record-figure.mjs` writes
+the lanes and the boxes' keyframes between the markers of a built copy. From the repository
+root:
 
-    node web/record-figure.mjs           # rewrite the figure
-    node web/record-figure.mjs --check   # fail, naming the file, if it is not a fresh run's
+    node web/record-figure.mjs --site _site   # record the figure into _site/index.html and _site/style.css
+    node web/record-figure.mjs --check        # fail if web/site holds more than the placeholder, or the run fails
 
 `NANOSM_WASM` names another `nanosm_wasm.mjs`, as for the launches.
 
@@ -152,6 +154,7 @@ in a POSIX shell (WSL on Windows):
 
     mkdir -p _site/docs _site/playground/licenses
     cp -r web/site/. _site/
+    node web/record-figure.mjs --site _site
     cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
       web/launch/fa32.mjs web/launch/fa32_loop.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
       kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx kernels/fa32.qtx kernels/fa32_loop.qtx \
@@ -174,7 +177,7 @@ new page with an old script, or the other way round. The page's scripts load eve
 relative to themselves, so they work in either layout. It also writes `sitemap.xml`, which
 lists the landing page, the playground and every doc page, and every page names its own
 address in a canonical link. The
-`cp` line needs the Release build of `build_wasm` (above). Serve it from WSL, not from
+`node` and `cp` lines need the Release build of `build_wasm` (above). Serve it from WSL, not from
 Windows' Python: that one takes `.mjs` to be `text/plain` (from the registry), and a
 browser does not run a module sent as that, so the playground stays empty.
 

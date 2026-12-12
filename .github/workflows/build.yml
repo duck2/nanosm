@@ -86,7 +86,7 @@ jobs:
             cycles="$cycles $name=$(awk '$1 == "cycles" { print $2; exit }' launch.txt)"
           done
           echo "wasm=${cycles# }" >> "$GITHUB_OUTPUT"
-      - name: The landing page's figure is a fresh recording
+      - name: The landing page's figure can be recorded and web/site holds only its placeholder
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           "$EMSDK_NODE" web/record-figure.mjs --check
@@ -118,7 +118,7 @@ jobs:
           test -n "$NATIVE" && test "$NATIVE" = "$WASM"
 
   # The site (docs/web.md): web/site, the doc pages beside it and the playground, with
-  # the WebAssembly module the wasm job built.
+  # the WebAssembly module the wasm job built, and the landing page's figure recorded with it.
   pages:
     name: Publish the site to GitHub Pages
     needs: [native, wasm, cycles]
@@ -151,6 +151,8 @@ jobs:
         run: |
           mkdir -p _site/docs _site/playground/licenses
           cp -r web/site/. _site/
+          node --version
+          node web/record-figure.mjs --site _site
           cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
             web/launch/fa32.mjs web/launch/fa32_loop.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm \
             profiles/nanosm-v0.json kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx \

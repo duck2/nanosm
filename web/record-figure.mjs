@@ -1,19 +1,25 @@
 // The landing page's figure: a recording of the real run of kernels/fa32.qtx.
 //
-// Run from the repository root, with the Node of the emsdk the module was built with:
+// Run from the repository root:
 //
-//     node web/record-figure.mjs           rewrite the figure in web/site/
-//     node web/record-figure.mjs --check   fail, naming the file, if the figure there is not
-//                                          what a fresh run gives
+//     node web/record-figure.mjs --site DIR   record the figure into DIR/index.html and
+//                                             DIR/style.css, a copy of web/site being built
+//     node web/record-figure.mjs --check      fail, naming the file, if web/site holds
+//                                             anything but the placeholder between the
+//                                             markers, or if the recording cannot be made
+//
+// The figure is recorded only into a built site (the pages job of .github/workflows/build.yml):
+// the tracked web/site/index.html and style.css keep the placeholder (below), so a change to
+// the machine that moves the run changes no tracked file.
 //
 // NANOSM_WASM names another nanosm_wasm.mjs; the default is the one in build_wasm/.
 //
 // It runs the launch of web/launch/fa32.mjs (case "rising", the shipped profile) twice: once
 // with the timeline trace, once with the debug trace as well (the only trace that records
 // register file reads and writes). Both runs must pass the launch's own checks and print the
-// same summary. It cuts the trace into the figure's lanes (web/site/index.html, between the
-// lane markers) and the lighting of its boxes (web/site/style.css, between the lighting
-// markers), and touches nothing else.
+// same summary. It cuts the trace into the figure's lanes (index.html, between the lane
+// markers) and the lighting of its boxes (style.css, between the lighting markers), and
+// touches nothing else.
 //
 // The lanes: they are LANE_PX wide (the figure's lane at the page's full width). A block
 // joins the block before it when both are the same kind and the paper between them is
@@ -24,7 +30,7 @@
 // lighting is then slowed down so that no box flashes (see "the boxes' lighting" below).
 
 import { readFileSync, writeFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import * as nanosm from "./nanosm.mjs";
@@ -45,12 +51,21 @@ const WARPS = 6;
 const SCHEDULER = 1, WARP_BASE = 100, SHMEM_TRACKS = [1000, 1004, 1005, 1006], TMA = 1010;
 const ACC_LD = 1020, ACC_ST = 1021, MMA = 1040, MMA_RESULT = 1041;
 
+// The figure's lanes, top to bottom. The warps' are the owner's names: the kernel's header
+// says the same of each warp ("0 loads", "1 matmuls", "2, 3 softmax ...", "4, 5 softmax ...").
+const LANE_NAMES = ["TMA", "Bus", "Tensor core", "W0 loads", "W1 matmuls", "W2 softmax", "W3 softmax", "W4 softmax", "W5 softmax"];
+
 // The markers each file keeps around what this writes.
 const LANES = ["          <!-- the lanes: written by web/record-figure.mjs -->\n", "          <!-- end of the lanes -->\n"];
 const LIGHTING = ["/* the boxes' lighting: written by web/record-figure.mjs, one pair of keyframes for each box */\n",
     "/* end of the boxes' lighting */\n"];
 
-const check = process.argv.includes("--check");
+const USAGE = "usage: node web/record-figure.mjs --site DIR | --check";
+const [mode, site] = process.argv.slice(2);
+if (!(process.argv.length === 3 && mode === "--check") && !(process.argv.length === 4 && mode === "--site")) {
+    console.error(USAGE);
+    process.exit(2);
+}
 
 // ---- the runs ----
 
@@ -255,15 +270,8 @@ function lanes(rec) {
     for (const key of Object.keys(still)) still[key] = compress(still[key].sort(byStart), cycles);
 
     return {
-        lanes: [
-            { name: "TMA", blocks: compress(tma, cycles) },
-            { name: "Bus", blocks: bus },
-            { name: "Tensor core", blocks: compress(tensor.sort(byStart), cycles) },
-            // the owner's lane names: the kernel's header says the same of each warp
-            // ("0 loads", "1 matmuls", "2, 3 softmax ...", "4, 5 softmax ...")
-            ...["W0 loads", "W1 matmuls", "W2 softmax", "W3 softmax", "W4 softmax", "W5 softmax"]
-                .map((name, w) => ({ name, blocks: warpLanes[w] })),
-        ],
+        lanes: [compress(tma, cycles), bus, compress(tensor.sort(byStart), cycles), ...warpLanes]
+            .map((blocks, i) => ({ name: LANE_NAMES[i], blocks })),
         still,
     };
 }
@@ -483,29 +491,44 @@ function figureCss(rec) {
 
 // ---- main ----
 
-// The text between a file's two markers, replaced (or, with --check, compared).
-function between(file, [open, close], body) {
-    // a Windows checkout may hold the file with CRLF line ends: it is read as LF and
-    // written back with the line ends it had
+// The placeholder the tracked files keep between their markers: the lanes empty, and no
+// lighting (with no --loop the playhead stands still).
+const PLACEHOLDER = { lanes: laneMarkup(LANE_NAMES.map((name) => ({ name, blocks: [] })), 1), lighting: "" };
+
+// A file's text and where the body between its two markers lies. A Windows checkout may
+// hold the file with CRLF line ends: it is read as LF and written back with the ends it had.
+function marked(file, [open, close]) {
     const raw = readFileSync(file, "utf8");
-    const crlf = raw.includes("\r\n");
     const text = raw.replaceAll("\r\n", "\n");
     const start = text.indexOf(open), end = text.indexOf(close);
     if (start < 0 || end < start) throw new Error(`${file}: the markers are missing`);
-    const from = start + open.length;
-    if (check) return text.slice(from, end) === body ? null : file;
+    return { text, from: start + open.length, end, crlf: raw.includes("\r\n") };
+}
+function between(file, markers) {
+    const { text, from, end } = marked(file, markers);
+    return text.slice(from, end);
+}
+function writeBetween(file, markers, body) {
+    const { text, from, end, crlf } = marked(file, markers);
     const written = text.slice(0, from) + body + text.slice(end);
     writeFileSync(file, crlf ? written.replaceAll("\n", "\r\n") : written);
-    return null;
+}
+
+const recorded = mode === "--check"
+    ? [[HTML, LANES, PLACEHOLDER.lanes], [CSS, LIGHTING, PLACEHOLDER.lighting]]
+        .filter(([file, markers, placeholder]) => between(file, markers) !== placeholder).map(([file]) => file)
+    : [];
+for (const file of recorded) {
+    console.error(`${relative(ROOT, file).replaceAll("\\", "/")}: holds more than the placeholder between the figure's markers, the figure is recorded only into a built site (docs/web.md)`);
 }
 
 const rec = run();
 Object.assign(rec, lanes(rec));
 rec.boxes = boxes(rec);
-const stale = [
-    between(HTML, LANES, laneMarkup(rec.lanes, rec.cycles)),
-    between(CSS, LIGHTING, `:root { --loop: ${LOOP_S}s; }\n${figureCss(rec)}\n`),
-].filter(Boolean);
-for (const file of stale) console.error(`${relative(ROOT, file).replaceAll("\\", "/")}: the figure differs from a fresh run, rerun node web/record-figure.mjs`);
-if (stale.length) process.exit(1);
-console.log(`fa32 rising: ${rec.cycles} cycles, the figure ${check ? "is current" : "is written"}`);
+const figure = { lanes: laneMarkup(rec.lanes, rec.cycles), lighting: `:root { --loop: ${LOOP_S}s; }\n${figureCss(rec)}\n` };
+if (mode === "--site") {
+    writeBetween(join(resolve(site), "index.html"), LANES, figure.lanes);
+    writeBetween(join(resolve(site), "style.css"), LIGHTING, figure.lighting);
+}
+if (recorded.length) process.exit(1);
+console.log(`fa32 rising: ${rec.cycles} cycles, the figure ${mode === "--check" ? "can be recorded" : `is written into ${site}`}`);
