@@ -162,10 +162,18 @@ private:
 std::optional<int64_t> evaluate_expression(
     const std::string& text, const std::unordered_map<std::string, int32_t>& constants, std::string& problem);
 
+// One `over=` target: the object it names and, for NAME[i], the element. MemoryObject::over
+// holds the same target as written.
+struct OverTarget {
+    std::string name;
+    std::optional<uint64_t> element;
+};
 void parse_object_directive(
     const std::string& tail, bool tmem, const std::unordered_map<std::string, int32_t>& constants, uint32_t line,
-    bool allow_at, std::vector<MemoryObject>& objects);
-void place_objects(std::vector<MemoryObject>& objects, uint32_t shmem_limit, uint64_t tmem_words);
+    bool allow_at, std::vector<MemoryObject>& objects, std::vector<std::vector<OverTarget>>& overs);
+void place_objects(
+    std::vector<MemoryObject>& objects, const std::vector<std::vector<OverTarget>>& overs, uint32_t shmem_limit,
+    uint64_t tmem_words);
 std::string format_object_directive(const MemoryObject& object);
 
 std::optional<std::string> unwritten_read(const IrProgram& ir, const Cfg& cfg);
@@ -174,8 +182,6 @@ AssemblyProgram allocate_and_lower(IrProgram& ir, const DeviceProfile& profile);
 
 void check_instruction(const Instruction& inst, const DeviceProfile& profile, const std::string& where);
 void check_rf_read_round(const Instruction& inst, const DeviceProfile& profile, const std::string& where);
-// "NAME cannot be masked (@p): ..." for an instruction that takes no write mask.
-std::string cannot_be_masked(std::string_view name);
 
 } // namespace qtxc_internal
 

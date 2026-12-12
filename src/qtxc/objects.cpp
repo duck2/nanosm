@@ -45,23 +45,15 @@ uint32_t argument(
     return static_cast<uint32_t>(*value);
 }
 
-// "NAME" or "NAME[i]" of an `over=` list -> (name, element or none).
-std::pair<std::string, std::optional<uint32_t>> target_of(const std::string& text) {
-    static const std::regex pattern(R"(^([A-Za-z_][A-Za-z0-9_]*)(?:\[([0-9]+)\])?$)");
-    std::smatch match;
-    if (!std::regex_match(text, match, pattern)) return {text, std::nullopt};
-    if (!match[2].matched) return {match[1].str(), std::nullopt};
-    return {match[1].str(), static_cast<uint32_t>(std::stoul(match[2].str()))};
-}
-
 } // namespace
 
 // Parses a `.shmem` / `.tmem` line (`tail`: the line after the directive's name) and appends its
-// object to `objects`. The object is appended before its `align=` is read, so that an alignment
-// may name the object's own row (align=16 * NAME.row_bytes). `at=` is assembly's (allow_at).
+// object to `objects` and its over= targets to `overs`. The object is appended before its
+// `align=` is read, so that an alignment may name the object's own row (align=16 *
+// NAME.row_bytes). `at=` is assembly's (allow_at).
 void parse_object_directive(
     const std::string& tail, bool tmem, const std::unordered_map<std::string, int32_t>& constants, uint32_t line,
-    bool allow_at, std::vector<MemoryObject>& objects) {
+    bool allow_at, std::vector<MemoryObject>& objects, std::vector<std::vector<OverTarget>>& overs) {
     const std::string directive = tmem ? ".tmem" : ".shmem";
     const std::string form = tmem
         ? ".tmem NAME[COUNT], rows=R, cols=C [, align=WORDS] [, over=OBJECT, ...]"
@@ -150,6 +142,7 @@ void parse_object_directive(
     object.alignment = tmem ? 4 * object.cols : object.rows == 0 ? 64 : std::lcm(row, 64u);
     objects.push_back(object);
     auto& placed = objects.back();
+    auto& targets = overs.emplace_back();
     if (const auto align = value_of("align"); align.has_value()) {
         placed.alignment = argument(*align, constants, 1u << 24, line, what + "align");
         if (tmem && placed.alignment % (4 * placed.cols) != 0) {
@@ -172,8 +165,10 @@ void parse_object_directive(
                     (problem.empty() ? std::string() : " (" + problem + ")"));
             }
             placed.over.push_back(target[1].str() + "[" + std::to_string(*index) + "]");
+            targets.push_back({target[1].str(), static_cast<uint64_t>(*index)});
         } else {
             placed.over.push_back(value);
+            targets.push_back({value, std::nullopt});
         }
     }
     if (const auto address = value_of("at"); address.has_value()) {
@@ -190,8 +185,10 @@ void parse_object_directive(
 // Gives every object that has no address one, then checks every object's address. Objects go one
 // after another from address 0 in the order declared, each on its alignment. An overlay (over=)
 // is laid on the objects it lists. `shmem_limit`: where the launch block starts, or the end of
-// shared memory. `tmem_words`: the profile's tmem.
-void place_objects(std::vector<MemoryObject>& objects, uint32_t shmem_limit, uint64_t tmem_words) {
+// shared memory. `tmem_words`: the profile's tmem. `overs`: each object's over= targets.
+void place_objects(
+    std::vector<MemoryObject>& objects, const std::vector<std::vector<OverTarget>>& overs, uint32_t shmem_limit,
+    uint64_t tmem_words) {
     struct Target {
         std::size_t object = 0;
         uint32_t first = 0;
@@ -211,8 +208,9 @@ void place_objects(std::vector<MemoryObject>& objects, uint32_t shmem_limit, uin
         const auto& object = objects[index];
         if (object.over.empty()) continue;
         const auto what = at(object.line) + directive_of(object) + " " + object.name + ": ";
-        for (const auto& written : object.over) {
-            const auto [name, element] = target_of(written);
+        for (std::size_t item = 0; item < object.over.size(); ++item) {
+            const auto& written = object.over[item];
+            const auto& [name, element] = overs[index][item];
             const auto found = find(name);
             if (!found.has_value()) {
                 throw SimError(what + "over=" + written + ": there is no " + directive_of(object) + " object '" + name + "'");
@@ -231,7 +229,8 @@ void place_objects(std::vector<MemoryObject>& objects, uint32_t shmem_limit, uin
                 throw SimError(what + "over=" + written + " is past the end of " + directive_of(under) + " " + name +
                     ", which has " + std::to_string(under.count) + (under.count == 1 ? " element" : " elements"));
             }
-            targets[index].push_back({*found, element.value_or(0), element.has_value() ? 1 : under.count});
+            targets[index].push_back(
+                {*found, static_cast<uint32_t>(element.value_or(0)), element.has_value() ? 1 : under.count});
         }
         const auto& first = targets[index].front();
         if (!object.placed && first.first == 0) {

@@ -4,7 +4,8 @@ nanosm is a cycle-accurate simulator of one GPU streaming multiprocessor, with a
 language (qtx) for its kernels. The kernels are meant to be written by models and read by
 people.
 
-- `README.md` and `design.md` are written by the human. Do not edit them.
+- `design.md` and the parts of `README.md` marked hand-written are the human's. Do not edit
+  them. The rest of `README.md` may be edited.
 - To write or change a kernel, read `docs/qtx.md`, then the kernel in `kernels/` nearest to
   what you need. A kernel is `NAME.qtx` with `NAME.launch.py` beside it.
 - To change the machine, read `design.md` and `docs/machine.md`, then the unit's file in

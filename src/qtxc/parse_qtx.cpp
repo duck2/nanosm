@@ -423,9 +423,6 @@ IrProgram parse_qtx(std::string_view written, const DeviceProfile& profile) {
 
         bool relaxed = false;
         const auto standard_op = arrival_instruction(op, line, relaxed);
-        if (standard_op != op && ir_has_mask(inst)) {
-            throw SimError("line " + std::to_string(line) + ": " + cannot_be_masked(op));
-        }
         inst.relaxed_arrival = relaxed;
 
         ParsedOp parsed;
@@ -437,11 +434,9 @@ IrProgram parse_qtx(std::string_view written, const DeviceProfile& profile) {
                 ": qtx has no nop; wait waits for the warp's outstanding asynchronous work");
         } else if (op == "wait") {
             expect_count(args, 0, line);
-            if (ir_has_mask(inst)) throw SimError("line " + std::to_string(line) + ": " + cannot_be_masked(op));
             inst.opcode = Opcode::nop;
         } else if (op == "fence.g") {
             expect_count(args, 0, line);
-            if (ir_has_mask(inst)) throw SimError("line " + std::to_string(line) + ": " + cannot_be_masked(op));
             inst.opcode = Opcode::nop;
             inst.global_fence = true;
         } else if (op == "not") {

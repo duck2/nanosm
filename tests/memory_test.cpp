@@ -120,8 +120,20 @@ TEST(Memory, overlay) {
         "over=Q[2] is past the end of .shmem Q, which has 2 elements", "an overlay over an element that is not there");
     qtx_refused(objects + ".shmem STAGE, bytes=64, over=NOPE\nhalt\n", "there is no .shmem object 'NOPE'",
         "an overlay over nothing");
+    qtx_refused(objects + ".shmem STAGE, bytes=64, over=NOPE[1]\nhalt\n",
+        ".shmem STAGE: over=NOPE[1]: there is no .shmem object 'NOPE'", "an overlay over an element of nothing");
+    qtx_refused(objects + ".shmem STAGE, bytes=64, over=Q\n.shmem TWO, bytes=64, over=STAGE[0]\nhalt\n",
+        ".shmem TWO: over=STAGE[0]: STAGE itself lies over other objects; name those", "an overlay over an overlay");
+    qtx_refused(objects + ".shmem STAGE, bytes=64, over=STAGE\nhalt\n", ".shmem STAGE: it cannot lie over itself",
+        "an overlay over itself");
     qtx_refused(objects + ".tmem T, rows=4, cols=8\n.shmem STAGE, bytes=16, over=T\nhalt\n",
         "T is in tensor memory, not in shared memory", "an overlay across memories");
+}
+
+// An overlay's element index too large for 32 bits is refused with its line, as past the end.
+TEST(Memory, overlay_index_past_32_bits) {
+    qtx_refused(".shmem Q[2], bytes=64\n.shmem S, bytes=64, over=Q[1 << 32]\nhalt\n",
+        "line 2: .shmem S: over=Q[4294967296] is past the end of .shmem Q", "an overlay index past 32 bits");
 }
 
 TEST(Memory, refusals) {

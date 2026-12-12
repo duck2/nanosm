@@ -583,6 +583,7 @@ LayoutScan scan_layout(
     std::string raw;
     uint32_t line = 0, last_section_line = 0;
     std::unordered_map<std::string, int32_t> early;
+    std::vector<std::vector<OverTarget>> overs; // beside scan.objects
 
     while (std::getline(input, raw)) {
         ++line;
@@ -602,7 +603,7 @@ LayoutScan scan_layout(
         }
         if (is_directive(clean, ".shmem") || is_directive(clean, ".tmem")) {
             const bool tmem = is_directive(clean, ".tmem");
-            parse_object_directive(trim(clean.substr(tmem ? 5 : 6)), tmem, early, line, allow_at, scan.objects);
+            parse_object_directive(trim(clean.substr(tmem ? 5 : 6)), tmem, early, line, allow_at, scan.objects, overs);
             continue;
         }
         KernelSection section;
@@ -638,7 +639,7 @@ LayoutScan scan_layout(
         scan.sections[i].address = block->addresses[i];
         scan.constants[scan.sections[i].name] = static_cast<int32_t>(scan.sections[i].address);
     }
-    place_objects(scan.objects, scan.sections.empty() ? profile.shmem_bytes : block->start,
+    place_objects(scan.objects, overs, scan.sections.empty() ? profile.shmem_bytes : block->start,
         uint64_t{profile.tmem_fine_banks} * profile.tmem_words_per_fine_bank);
     for (const auto& object : scan.objects) {
         if (scan.constants.contains(object.name)) {

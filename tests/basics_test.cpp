@@ -581,6 +581,17 @@ TEST(Basics, arrival_suffix_refusals) {
     require_mentions(masked, {"line 3: mbar.arrive.relaxed cannot be masked (@p)"}, "a masked relaxed arrival");
 }
 
+// A mask on wait or on any suffixed arrival is refused by the name as written, with its line.
+TEST(Basics, masked_qtx_spellings_refused_as_written) {
+    const auto& profile = canonical_profile();
+    for (const std::string op : {"wait", "mbar.arrive.release [ur0]", "mbar.arrive.relaxed [ur0]",
+             "mbar.arrive.expect_tx.release [ur0], 64", "mbar.arrive.expect_tx.relaxed [ur0], 64"}) {
+        const auto name = op.substr(0, op.find(' '));
+        expect_error([&] { (void)qtx_program("umov ur0, 64\nsetp.eq.u32 p0, r0, 0\n@!p0 " + op + "\nhalt\n", profile); },
+            {"line 3: " + name + " cannot be masked (@p): only per-lane instructions can ("}, op);
+    }
+}
+
 TEST(Basics, mbar_try_wait_sleeps_and_engine_completion_wakes) {
     auto launch = launch_warps(1);
     image_bytes(launch.test_shmem, 128);

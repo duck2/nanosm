@@ -170,6 +170,9 @@ its black boxes before the run.
 - `docs/qtx.md`: writing a kernel. (Written by models.)
 - `docs/machine.md`: the machine's parts in two pictures. (Written by models.)
 - `kernels/`: the kernels, each with a launch script that checks its answer.
+- `bench/README.md`: kernel optimization tasks ported from KernelBench, with a judge.
+  (Written by models.)
+- https://duck2.github.io/nanosm/playground/: write and run a kernel in the browser.
 - `AGENTS.md`: for agents working in the repository.
 
 <!-- human written! -->

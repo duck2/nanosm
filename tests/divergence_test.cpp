@@ -409,6 +409,15 @@ TEST(Divergence, timing_ignores_the_write_mask) {
     require_eq(distances[0], distances[1], "issue distances under one active lane, against every lane");
 }
 
+// A masked uniform instruction with a constant is refused by the name its line wrote, not by the
+// immediate form qtxc makes of it.
+TEST(Divergence, write_mask_refusal_names_what_was_written) {
+    for (const std::string op : {"uadd", "usub", "uand", "uor", "uxor", "ushl", "ushr"}) {
+        expect_error([&] { (void)compile("umov %u, 3\n@p0 " + op + " %u, %u, 1\nhalt\n"); },
+            {"line 2: " + op + " cannot be masked (@p)"}, op + " with a constant");
+    }
+}
+
 // What refuses to be masked, at qtxc, the assembler and kernel load. A masked mov of a register
 // runs on a profile with no divergence stack, where ssy, sync and a predicated bra are refused.
 TEST(Divergence, write_mask_refusals) {

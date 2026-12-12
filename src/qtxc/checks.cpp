@@ -20,12 +20,12 @@ void check_rf_read_round(const Instruction& inst, const DeviceProfile& profile, 
     }
 }
 
+namespace {
+
 std::string cannot_be_masked(std::string_view name) {
     return std::string(name) + " cannot be masked (@p): only per-lane instructions can (arithmetic, mov, sread, ur2r, "
         "the special functions, cvt, setp, lds, sts, ldg, stg, ldg.v8, stg.v8)";
 }
-
-namespace {
 
 // An acc.ld / acc.st's words per row: a power of two, 4 or more (src/layout.hpp
 // valid_tmem_row_words), and at most tmem's words.
@@ -43,13 +43,16 @@ void check_tmem_operand(const Instruction& inst, const DeviceProfile& profile, c
 }
 
 // Refuses a write mask (@p / @!p) on an instruction that cannot take one (src/isa.hpp
-// can_be_masked). bra and bra.uni pass: their predicate is the condition.
+// can_be_masked). bra and bra.uni pass: their predicate is the condition. The refusal names the
+// instruction as its source line wrote it, else its opcode.
 void check_write_mask(const Instruction& inst, const DeviceProfile& profile, const std::string& where) {
     if (!has_write_mask(inst) || inst.opcode == Opcode::bra || inst.opcode == Opcode::bra_uni ||
         can_be_masked(inst.opcode)) {
         return;
     }
-    throw SimError(where + ": " + cannot_be_masked(opcode_name(inst.opcode, &profile.mma_shapes)));
+    const auto written = inst.source.substr(0, inst.source.find_first_of(" \t"));
+    throw SimError(where + ": " +
+        cannot_be_masked(written.empty() ? opcode_name(inst.opcode, &profile.mma_shapes) : written));
 }
 
 // ldg.v8 / stg.v8 move a lane's eight words as one sector, so they need a profile whose sectors
