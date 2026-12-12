@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <ostream>
 #include <utility>
 
 namespace nanosm {
@@ -659,6 +660,174 @@ void Machine::check_register_hazards(const Warp& warp, const Instruction& inst) 
         if (*dst + width > kernel_.register_count) panic(warp, inst, "RF destination range out of bounds");
         sanitizer_.check_rf_waw_war(site(warp, inst), *dst, width, cycle_ + issue_to_visible_min(inst, config_));
     }
+}
+
+// Dumps what issue saw at its ports this cycle (Q inputs and same-cycle wires from other units)
+// and its (grant, winner) for lockstep replay against rtl/issue.sv (rtl/issue_tb.sv).
+void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes) const {
+    constexpr std::size_t rtl_warps = 16;
+    if (config_.core_warps > rtl_warps || config_.rf_banks != 2 || config_.rf_read_window_cycles != 3 ||
+        rf_writes.size() > 5) {
+        throw SimError("issue port dump expects <= 16 warps, 2 RF banks, 3-cycle read window, <= 5 async RF writers");
+    }
+    static constexpr char hex_digits[] = "0123456789abcdef";
+    const auto put_packed = [&](const std::array<uint32_t, rtl_warps>& vals, std::size_t elem_bits) {
+        const std::size_t total_bits = rtl_warps * elem_bits;
+        const std::size_t nibbles = (total_bits + 3) / 4;
+        std::string out(nibbles, '0');
+        for (std::size_t n = 0; n < nibbles; ++n) {
+            uint32_t v = 0;
+            for (std::size_t k = 0; k < 4; ++k) {
+                const std::size_t bit = 4 * n + k;
+                if (bit >= total_bits) continue;
+                const std::size_t warp = bit / elem_bits;
+                const std::size_t off = bit % elem_bits;
+                v |= ((vals[warp] >> off) & 1u) << k;
+            }
+            out[nibbles - 1 - n] = hex_digits[v];
+        }
+        *issue_port_dump_ << ' ' << out;
+    };
+    const auto put_hex = [&](uint32_t val, std::size_t nibbles) {
+        std::string out(nibbles, '0');
+        for (std::size_t n = 0; n < nibbles; ++n) out[nibbles - 1 - n] = hex_digits[(val >> (4 * n)) & 0xfu];
+        *issue_port_dump_ << ' ' << out;
+    };
+    const auto encode_entry = [&](const BufferedInstruction& entry, uint32_t& stall, uint32_t& wait_mask,
+                                  uint32_t& raise_mask, uint32_t& shmem_kind, uint32_t& write_cls,
+                                  uint32_t& write_bank, uint32_t& reads_b0, uint32_t& reads_b1,
+                                  uint32_t& needs, uint32_t& urf_later, uint32_t& is_halt,
+                                  uint32_t& holds_branch, uint32_t& is_probe) {
+        const auto& inst = entry.instruction;
+        const auto& plan = entry.plan;
+        if (plan.unit == IssueUnit::none) return;
+        stall = inst.control.stall;
+        wait_mask = inst.control.wait_mask;
+        if (sets_depbar(inst.opcode) && inst.control.set_depbar < 6) raise_mask |= 1u << inst.control.set_depbar;
+        if (inst.control.read_depbar < 6 &&
+            (plan.unit == IssueUnit::shared_read || plan.unit == IssueUnit::shared_write || plan.unit == IssueUnit::lsu)) {
+            raise_mask |= 1u << inst.control.read_depbar;
+        }
+        if (plan.unit == IssueUnit::shared_read) shmem_kind = 1;
+        else if (plan.unit == IssueUnit::shared_write) shmem_kind = 2;
+        else if (plan.unit == IssueUnit::fence) shmem_kind = 3;
+        if (plan.write_reg.has_value()) {
+            write_cls = plan.unit == IssueUnit::alu ? 1u : plan.unit == IssueUnit::fpu ? 2u : 3u;
+            write_bank = plan.write_bank;
+        }
+        for (const auto bank : plan.read_banks) {
+            if (bank == 0) ++reads_b0;
+            else ++reads_b1;
+        }
+        if (plan.unit == IssueUnit::tma) needs |= 1u << 0;
+        if (plan.unit == IssueUnit::mma) needs |= 1u << 1;
+        if (plan.unit == IssueUnit::acc_load) needs |= 1u << 2;
+        if (plan.unit == IssueUnit::acc_store) needs |= 1u << 3;
+        if (plan.unit == IssueUnit::shared_read) needs |= 1u << 4;
+        if (plan.unit == IssueUnit::shared_write) needs |= 1u << 5;
+        if (plan.unit == IssueUnit::lsu) needs |= 1u << 6;
+        if (plan.unit == IssueUnit::tma && plan.tma_store) needs |= 1u << 7;
+        if (plan.unit == IssueUnit::sfu) needs |= 1u << 8;
+        if (!plan.uniform_reads.empty()) needs |= 1u << 9;
+        if (plan.later_uniform_rounds) urf_later = static_cast<uint32_t>(uniform_read_rounds(inst).size() - 1);
+        is_halt = plan.unit == IssueUnit::halt ? 1u : 0u;
+        holds_branch = (plan.unit == IssueUnit::control && inst.opcode != Opcode::ssy) ? 1u : 0u;
+        is_probe = (plan.unit == IssueUnit::shared_read && is_mbar_predicate_writer(inst.opcode)) ? 1u : 0u;
+    };
+
+    std::array<uint32_t, rtl_warps> buf_has_head{}, buf_has_next{};
+    std::array<uint32_t, rtl_warps> h_stall{}, h_wait{}, h_raise{}, h_sk{}, h_wc{}, h_wb{};
+    std::array<uint32_t, rtl_warps> h_rb0{}, h_rb1{}, h_needs{}, h_urf{}, h_halt{}, h_hbr{}, h_prb{};
+    std::array<uint32_t, rtl_warps> n_wait{}, n_sk{}, n_wc{}, n_wb{}, n_rb0{}, n_rb1{}, n_needs{};
+    std::array<uint32_t, rtl_warps> depnz{}, sq_r{}, sq_w{}, sq_n{};
+    std::array<uint32_t, rtl_warps> redir{}, prb_ret{}, sl_take{}, sl_clr{};
+
+    const auto& front_end = front_end_.cur();
+    const auto& depbars = depbar_.cur();
+    const auto& shmem_counts = shmem_counts_.cur();
+    for (std::size_t warp = 0; warp < front_end.size(); ++warp) {
+        const auto& buf = front_end[warp].buffer.entries;
+        if (buf.size() >= 1) {
+            buf_has_head[warp] = 1;
+            encode_entry(buf[0], h_stall[warp], h_wait[warp], h_raise[warp], h_sk[warp], h_wc[warp], h_wb[warp],
+                h_rb0[warp], h_rb1[warp], h_needs[warp], h_urf[warp], h_halt[warp], h_hbr[warp], h_prb[warp]);
+        }
+        if (buf.size() >= 2) {
+            buf_has_next[warp] = 1;
+            uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0, u4 = 0, u5 = 0;
+            encode_entry(buf[1], u0, n_wait[warp], u1, n_sk[warp], n_wc[warp], n_wb[warp], n_rb0[warp], n_rb1[warp],
+                n_needs[warp], u2, u3, u4, u5);
+        }
+        for (uint8_t bar = 0; bar < 6; ++bar) {
+            if (depbars[warp][bar] != 0) depnz[warp] |= 1u << bar;
+        }
+        sq_r[warp] = shmem_counts[warp].reads != 0 ? 1u : 0u;
+        sq_w[warp] = shmem_counts[warp].writes != 0 ? 1u : 0u;
+        sq_n[warp] = shmem_counts[warp].not_at_ram != 0 ? 1u : 0u;
+        redir[warp] = (w.branch.has_value() && w.branch->warp == warp && w.branch->taken) ? 1u : 0u;
+        prb_ret[warp] = (w.shmem.probe_returned == warp) ? 1u : 0u;
+        sl_take[warp] = (w.shmem.wait_slot.has_value() && w.shmem.wait_slot->slot == warp) ? 1u : 0u;
+        sl_clr[warp] = wait_slot_completed(w, static_cast<uint32_t>(warp)) ? 1u : 0u;
+    }
+
+    uint32_t rf_denied = 0;
+    for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
+        if (rf_read_policy_.cur()[bank].denied != 0) rf_denied |= 1u << bank;
+    }
+    const uint32_t launch_tma = (cycle_ == 0 && launch_record_.cur().has_value()) ? 1u : 0u;
+    uint32_t wr_valid = 0, wr_bank = 0;
+    for (std::size_t i = 0; i < rf_writes.size(); ++i) {
+        if (!rf_writes[i].has_value()) continue;
+        wr_valid |= 1u << i;
+        if (rf_writes[i]->reg % config_.rf_banks != 0) wr_bank |= 1u << i;
+    }
+
+    *issue_port_dump_ << cycle_;
+    put_packed(buf_has_head, 1);
+    put_packed(buf_has_next, 1);
+    put_packed(h_stall, 5);
+    put_packed(h_wait, 6);
+    put_packed(h_raise, 6);
+    put_packed(h_sk, 2);
+    put_packed(h_wc, 2);
+    put_packed(h_wb, 1);
+    put_packed(h_rb0, 2);
+    put_packed(h_rb1, 2);
+    put_packed(h_needs, 10);
+    put_packed(h_urf, 2);
+    put_packed(h_halt, 1);
+    put_packed(h_hbr, 1);
+    put_packed(h_prb, 1);
+    put_packed(n_wait, 6);
+    put_packed(n_sk, 2);
+    put_packed(n_wc, 2);
+    put_packed(n_wb, 1);
+    put_packed(n_rb0, 2);
+    put_packed(n_rb1, 2);
+    put_packed(n_needs, 10);
+    put_packed(depnz, 6);
+    put_packed(sq_r, 1);
+    put_packed(sq_w, 1);
+    put_packed(sq_n, 1);
+    put_hex(rf_denied, 1);
+    put_hex(launch_tma, 1);
+    put_packed(redir, 1);
+    put_packed(prb_ret, 1);
+    put_packed(sl_take, 1);
+    put_packed(sl_clr, 1);
+    put_hex(w.credit_returns[static_cast<std::size_t>(Credit::tma_queue)], 1);
+    put_hex(w.credit_returns[static_cast<std::size_t>(Credit::mma_queue)], 1);
+    put_hex(w.credit_returns[static_cast<std::size_t>(Credit::acc_ld)], 1);
+    put_hex(w.credit_returns[static_cast<std::size_t>(Credit::acc_st)], 1);
+    put_hex(w.credit_returns[static_cast<std::size_t>(Credit::read_queue)], 1);
+    put_hex(w.credit_returns[static_cast<std::size_t>(Credit::write_queue)], 1);
+    put_hex(w.credit_returns[static_cast<std::size_t>(Credit::lsu_queue)], 1);
+    put_hex(w.credit_returns[static_cast<std::size_t>(Credit::tma_store_record)], 1);
+    put_hex(wr_valid, 2);
+    put_hex(wr_bank, 2);
+    put_hex(w.issue.popped.has_value() ? 1u : 0u, 1);
+    put_hex(w.issue.popped.value_or(0), 1);
+    *issue_port_dump_ << '\n';
 }
 
 } // namespace nanosm

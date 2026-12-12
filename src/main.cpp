@@ -1,6 +1,8 @@
 #include "machine/machine.hpp"
 #include "log.hpp"
 
+#include <fstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -9,11 +11,13 @@ int main(int argc, char** argv) {
         if (argc < 3) {
             nanosm::err(
                 "usage: nanosm_run DEVICE.json INPUT.launch.json "
-                "[--summary] [--trace FILE.json] [--trace-debug] [--trace-max-events N]");
+                "[--summary] [--trace FILE.json] [--trace-debug] [--trace-max-events N] "
+                "[--dump-issue-ports FILE]");
             return 2;
         }
         nanosm::TraceOptions trace_options;
         std::string trace_path;
+        std::string issue_dump_path;
         bool show_summary = true;
         for (int i = 3; i < argc; ++i) {
             const std::string option = argv[i];
@@ -27,6 +31,8 @@ int main(int argc, char** argv) {
                 trace_options.debug = true;
             } else if (option == "--trace-max-events" && i + 1 < argc) {
                 trace_options.max_events = std::stoull(argv[++i]);
+            } else if (option == "--dump-issue-ports" && i + 1 < argc) {
+                issue_dump_path = argv[++i];
             } else {
                 nanosm::err("unknown or incomplete option '{}'", option);
                 return 2;
@@ -37,6 +43,12 @@ int main(int argc, char** argv) {
         auto input = nanosm::load_launch_image_file(argv[2]);
         nanosm::Machine machine(
             config, std::move(input.kernel), std::move(input.launch), trace_options);
+        std::ofstream issue_dump;
+        if (!issue_dump_path.empty()) {
+            issue_dump.open(issue_dump_path);
+            if (!issue_dump) throw std::runtime_error("cannot open issue port dump '" + issue_dump_path + "'");
+            machine.set_issue_port_dump(&issue_dump);
+        }
         machine.run();
 
         nanosm::log("launch completed");

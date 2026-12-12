@@ -407,6 +407,8 @@ void Machine::tick() {
     land_tmem_writes(w);
     land_divergence_push(w);
 
+    if (issue_port_dump_ != nullptr) dump_issue_ports(w, rf_writes);
+
     // Clock edge: every register takes D and every memory its writes.
     clocked_.commit();
     ++cycle_;

@@ -160,6 +160,7 @@ set(NANOSM_TEST_SOURCES
     tests/registers_test.cpp
     tests/memory_test.cpp
     tests/schedule_test.cpp
+    tests/issue_rtl_test.cpp
 )
 
 # Under Emscripten a test binary runs in Node and reads the repository's files

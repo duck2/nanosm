@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <stdint.h>
 #include <deque>
+#include <iosfwd>
 #include <map>
 #include <optional>
 #include <random>
@@ -422,6 +423,8 @@ public:
 
     void set_controller_test_order(ControllerTestOrder order) { controller_test_order_ = order; }
     void enable_edge_probe() { edge_probe_enabled_ = true; }
+    // Test seam: dump issue's port inputs and (grant, winner) each cycle for RTL lockstep replay.
+    void set_issue_port_dump(std::ostream* out) { issue_port_dump_ = out; }
     // Test seam: run the register drivers and the independent request generators in a random
     // order every cycle. No result, trace byte or counter may change.
     void set_driver_shuffle_seed(uint64_t seed);
@@ -2341,6 +2344,8 @@ private:
 
     // The driver-shuffle test seam.
     std::optional<std::mt19937_64> shuffle_;
+    // Off-by-default observer stream for rtl/issue_tb.sv lockstep replay.
+    std::ostream* issue_port_dump_ = nullptr;
 
     // =======================================================================
     // tick(): decisions (wires) in dependency order, then drivers, then commit
@@ -2494,6 +2499,7 @@ private:
     void take_lsu_store_read(Wires& w);
     // ---- issue (the scheduler): admission, then acceptance ----
     void decide_issue(Wires& w);
+    void dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes) const;
     IssueAttempt try_issue(Warp& warp, Wires& w);
     // The first reason the warp's head instruction cannot be accepted now.
     [[nodiscard]] std::optional<Refusal> admission_refusal(const Warp& warp, const IssuePlan& plan) const;

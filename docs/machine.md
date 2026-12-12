@@ -264,7 +264,7 @@ How deep the loop is has only been mapped, never placed or routed (7-series, LUT
 The whole loop was mapped with a round-robin pick, which the machine had before this one:
 about 12 with the inhibits in the same cycle, 10 with them a cycle late, 8 with the three
 stages written by hand, each next-state bit depending on about 550 register bits (so no
-mapping could be shallower than 4). Since then only a specimen has been mapped
+mapping could be shallower than 4). Earlier a specimen was mapped
 (2026-12-09): the pick alone, sixteen warps and fifteen global busy bits, every piece of
 logic written as one LUT, without the logic that prepares a warp's stored bits. It maps at
 6 levels with the round-robin pick and at 5 with a greedy one, for 15 more flip-flops (a
@@ -274,6 +274,18 @@ of this pick's. A specimen is not the machine. The simulator models cycles and
 cannot see depth; what a hardware build would add (a registered winner, one stored "own
 ok" bit and one stored calendar bit per warp, the calendar written a cycle late, those 15
 flip-flops) changes no cycle count.
+
+The full loop as the machine now has it is in `rtl/issue.sv` (16 warps, two-bank read
+window, depbars, shared-memory order, all eight credit counters, SFU/URF occupancy, write
+calendar and inhibit, and the greedy-then-highest pick, each combinational piece written
+as one LUT6). `rtl/check_issue.py` maps it with Yosys for 7-series at 2 LUT6 levels to
+`ready`, 4 to `grant` and `winner_oh`, and at most 5 to `winner_id` and every next-state
+register (2,071 LUTs, 270 flip-flops), and replays simulator port dumps
+(`--dump-issue-ports`) in lockstep through `rtl/issue_tb.sv`. Replays of the five
+targeted kernels in `tests/issue_rtl_test.cpp` (highest-first fallback, 1-cycle-late
+depbar clear, same-bank read-window refusal, control/mbar/engines, and TMA launch/store)
+plus `pipeline_tma`, `diverge`, and `fa32` match the simulator on every cycle. This is a
+mapping with a replay and not a placed-and-routed design.
 
 The simulator is written so that it could be hardware: state that takes the clock edge is
 a register, a group of registers, a pipeline, a FIFO, a memory or a black box
