@@ -1,0 +1,120 @@
+; Upper-triangular matrix multiply: C = triu(A @ B), N=128 (A, B fp16 via TMA; C fp32).
+; Inputs A and B are upper-triangular (zeros strictly below the main diagonal),
+; so A @ B is identically zero for i > j.
+;
+; Plain single-warp non-pipelined full-loop TMA + Tensor Core baseline. Walks the
+; 4 x 2 grid of 32x64 output tiles (m = 0, 32, 64, 96; n = 0, 64); for each tile,
+; loops over all k = 0, 32, 64, 96: loads 32x32 A and 32x64 transposed B via
+; tma.load.2d, runs four m32n64k8 commands (.init on k == 0, accumulate on k > 0),
+; commits and waits, then drains ACC to C using acc.ld.v8 and stg.v8.
+
+.warps 1
+.param desc ADESC
+.param desc BDESC
+.param ptr  C
+
+.mbar  TILE_LANDED, expect 1
+.mbar  MMA_DONE,    expect 1
+
+.shmem ABUF, rows=32, cols=32, elem=2
+.shmem BBUF, rows=64, cols=32, elem=2
+.tmem  ACC,  rows=32, cols=64
+
+.reg   %c<8>, %d<8>
+.ureg  %ac<2>, %bc<2>
+
+.equ N,             128
+.equ ROW16_BYTES,   8192              ; 16 rows of C (16 x 128 x 4 B)
+
+        sread  %lane, LANE_ID
+        shli   %lane_row, %lane, 9    ; lane * 512 bytes (128 fp32 per row)
+        ld.param.u32 %c_base, [C]
+        add    %c_base, %c_base, %lane_row
+
+        umov   %abuf, ABUF
+        umov   %bbuf, BBUF
+        umov   %acc, ACC
+        umov   %landed, TILE_LANDED
+        umov   %done, MMA_DONE
+        umov   %tma_par, 0
+        umov   %mma_par, 0
+
+        umov   %m_start, 0
+M_LOOP:
+        umov   %n_start, 0
+N_LOOP:
+        umov   %k_start, 0
+K_LOOP:
+        umov   %ac0, %k_start
+        umov   %ac1, %m_start
+        umov   %bc0, %n_start
+        umov   %bc1, %k_start
+        mbar.arrive.expect_tx [%landed], ABUF.bytes + BBUF.bytes
+        tma.load.2d [%abuf], [ADESC, %ac0], [%landed]
+        tma.load.2d [%bbuf], [BDESC, %bc0], [%landed]
+
+TMA_WAIT:
+        mbar.try_wait p1, [%landed], %tma_par
+@!p1    bra.uni TMA_WAIT
+        uxori  %tma_par, %tma_par, 1
+
+        umov   %ap, ABUF
+        umov   %bp, BBUF
+        usetp.eq.u32 p2, %k_start, 0
+@p2     bra.uni FIRST_K
+        mma.async.m32n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        bra.uni AFTER_FIRST_K
+FIRST_K:
+        mma.async.init.m32n64k8 [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+AFTER_FIRST_K:
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m32n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m32n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        uaddi  %ap, %ap, 16
+        uaddi  %bp, %bp, 16
+        mma.async.m32n64k8      [%acc], [%ap, ABUF.row_bytes], [%bp, BBUF.row_bytes]
+        mma.commit [%done]
+
+MMA_WAIT:
+        mbar.try_wait p1, [%done], %mma_par
+@!p1    bra.uni MMA_WAIT
+        uxori  %mma_par, %mma_par, 1
+
+        uaddi  %k_start, %k_start, 32
+        usetp.lt.u32 p2, %k_start, N
+@p2     bra.uni K_LOOP
+
+        ; ---- Drain 32x64 accumulator tile to C[m_start..+32, n_start..+64] ----
+        ushli  %m_bytes, %m_start, 9
+        ushli  %n_bytes, %n_start, 2
+        uadd   %tile_off_u, %m_bytes, %n_bytes
+        ur2r   %tile_off, %tile_off_u
+        add    %out, %c_base, %tile_off
+
+        umov   %t0, ACC
+        uaddi  %t1, %t0, 16 * ACC.row_words
+        uaddi  %t0_end, %t0, ACC.row_words
+
+OUT_LOOP:
+        acc.ld.v8 %c0, [%t0, ACC.row_words]
+        acc.ld.v8 %d0, [%t1, ACC.row_words]
+        stg.v8 [%out], %c0
+        stg.v8 [%out + ROW16_BYTES], %d0
+        uaddi  %t0, %t0, 8
+        uaddi  %t1, %t1, 8
+        addi   %out, %out, 32
+        usetp.lt.u32 p2, %t0, %t0_end
+@p2     bra.uni OUT_LOOP
+
+        uaddi  %n_start, %n_start, 64
+        usetp.lt.u32 p2, %n_start, N
+@p2     bra.uni N_LOOP
+
+        uaddi  %m_start, %m_start, 32
+        usetp.lt.u32 p2, %m_start, N
+@p2     bra.uni M_LOOP
+
+        halt

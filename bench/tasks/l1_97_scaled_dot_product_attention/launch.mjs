@@ -513,20 +513,18 @@ ROW_MAX:
         ex2    %alpha, %diff
         fmul   %denom, %denom, %alpha
         ; O_RESCALE_START
-        addi   %alpha_a, %alpha, 0
-        addi   %alpha_b, %alpha, 0
         umov   %walk, %o0_rows
         uaddi  %end, %o0_rows, OACC.row_words
 RESCALE_O0:
         acc.ld.v8 %col0, [%walk, OACC.row_words]
-        fmul   %col0, %col0, %alpha_a
-        fmul   %col1, %col1, %alpha_a
-        fmul   %col2, %col2, %alpha_b
-        fmul   %col3, %col3, %alpha_a
-        fmul   %col4, %col4, %alpha_a
-        fmul   %col5, %col5, %alpha_b
-        fmul   %col6, %col6, %alpha_a
-        fmul   %col7, %col7, %alpha_a
+        fmul   %col0, %col0, %alpha
+        fmul   %col1, %col1, %alpha
+        fmul   %col2, %col2, %alpha
+        fmul   %col3, %col3, %alpha
+        fmul   %col4, %col4, %alpha
+        fmul   %col5, %col5, %alpha
+        fmul   %col6, %col6, %alpha
+        fmul   %col7, %col7, %alpha
         acc.st.v8 [%walk, OACC.row_words], %col0
         uaddi  %walk, %walk, 8
         usetp.lt.u32 p2, %walk, %end
@@ -535,14 +533,14 @@ RESCALE_O0:
         uaddi  %end, %o1_rows, OACC.row_words
 RESCALE_O1:
         acc.ld.v8 %col0, [%walk, OACC.row_words]
-        fmul   %col0, %col0, %alpha_a
-        fmul   %col1, %col1, %alpha_a
-        fmul   %col2, %col2, %alpha_b
-        fmul   %col3, %col3, %alpha_a
-        fmul   %col4, %col4, %alpha_a
-        fmul   %col5, %col5, %alpha_b
-        fmul   %col6, %col6, %alpha_a
-        fmul   %col7, %col7, %alpha_a
+        fmul   %col0, %col0, %alpha
+        fmul   %col1, %col1, %alpha
+        fmul   %col2, %col2, %alpha
+        fmul   %col3, %col3, %alpha
+        fmul   %col4, %col4, %alpha
+        fmul   %col5, %col5, %alpha
+        fmul   %col6, %col6, %alpha
+        fmul   %col7, %col7, %alpha
         acc.st.v8 [%walk, OACC.row_words], %col0
         uaddi  %walk, %walk, 8
         usetp.lt.u32 p2, %walk, %end
@@ -550,8 +548,6 @@ RESCALE_O1:
         ; O_RESCALE_END
 SKIP_RESCALE:
         addi   %max, %m_new, 0
-        addi   %max_a, %m_new, 0
-        addi   %max_b, %m_new, 0
         mov    %bsum, 0
         umov   %walk, %s_rows
         uaddi  %end, %s_rows, S.row_words
@@ -563,14 +559,14 @@ MAKE_P:
         xori   %pa2, %pa0, 8
         xori   %pa3, %pa0, 12
         addi   %chunk, %chunk, 16
-        fsub   %col0, %col0, %max_a
-        fsub   %col1, %col1, %max_a
-        fsub   %col2, %col2, %max_b
-        fsub   %col3, %col3, %max_a
-        fsub   %col4, %col4, %max_a
-        fsub   %col5, %col5, %max_b
-        fsub   %col6, %col6, %max_a
-        fsub   %col7, %col7, %max_a
+        fsub   %col0, %col0, %max
+        fsub   %col1, %col1, %max
+        fsub   %col2, %col2, %max
+        fsub   %col3, %col3, %max
+        fsub   %col4, %col4, %max
+        fsub   %col5, %col5, %max
+        fsub   %col6, %col6, %max
+        fsub   %col7, %col7, %max
         fmul   %col0, %col0, %scale_u
         fmul   %col1, %col1, %scale_u
         fmul   %col2, %col2, %scale_u
@@ -704,8 +700,6 @@ O_WAIT:
         usetp.lt.u32 p2, %kb, KV_BLOCKS
 @p2     bra.uni KB_LOOP
         rcp    %inv, %denom
-        addi   %inv_a, %inv, 0
-        addi   %inv_b, %inv, 0
         ushli  %h_bytes, %h, 15
         ushli  %q_bytes, %q0, 9
         uadd   %hq_bytes_u, %h_bytes, %q_bytes
@@ -715,14 +709,14 @@ O_WAIT:
         uaddi  %end, %o0_rows, OACC.row_words
 OUT_O0:
         acc.ld.v8 %col0, [%walk, OACC.row_words]
-        fmul   %col0, %col0, %inv_a
-        fmul   %col1, %col1, %inv_a
-        fmul   %col2, %col2, %inv_b
-        fmul   %col3, %col3, %inv_a
-        fmul   %col4, %col4, %inv_a
-        fmul   %col5, %col5, %inv_b
-        fmul   %col6, %col6, %inv_a
-        fmul   %col7, %col7, %inv_a
+        fmul   %col0, %col0, %inv
+        fmul   %col1, %col1, %inv
+        fmul   %col2, %col2, %inv
+        fmul   %col3, %col3, %inv
+        fmul   %col4, %col4, %inv
+        fmul   %col5, %col5, %inv
+        fmul   %col6, %col6, %inv
+        fmul   %col7, %col7, %inv
         stg.v8 [%out_ptr], %col0
         addi   %out_ptr, %out_ptr, 32
         uaddi  %walk, %walk, 8
@@ -732,14 +726,14 @@ OUT_O0:
         uaddi  %end, %o1_rows, OACC.row_words
 OUT_O1:
         acc.ld.v8 %col0, [%walk, OACC.row_words]
-        fmul   %col0, %col0, %inv_a
-        fmul   %col1, %col1, %inv_a
-        fmul   %col2, %col2, %inv_b
-        fmul   %col3, %col3, %inv_a
-        fmul   %col4, %col4, %inv_a
-        fmul   %col5, %col5, %inv_b
-        fmul   %col6, %col6, %inv_a
-        fmul   %col7, %col7, %inv_a
+        fmul   %col0, %col0, %inv
+        fmul   %col1, %col1, %inv
+        fmul   %col2, %col2, %inv
+        fmul   %col3, %col3, %inv
+        fmul   %col4, %col4, %inv
+        fmul   %col5, %col5, %inv
+        fmul   %col6, %col6, %inv
+        fmul   %col7, %col7, %inv
         stg.v8 [%out_ptr], %col0
         addi   %out_ptr, %out_ptr, 32
         uaddi  %walk, %walk, 8

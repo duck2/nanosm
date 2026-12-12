@@ -1,0 +1,247 @@
+; Fused GEMM + Bias Add + ReLU: Y = relu(X @ W^T + bias), M=128, N=128, K=128.
+; X is [128, 128] fp16, W is [128, 128] ([N, K]) fp16, BIAS is [128] fp32, Y is [128, 128] fp32.
+;
+; Plain single-warp non-pipelined baseline: loads BIAS once via coalesced ldg.v8 into a
+; bank-conflict-free SMEM table (BBIAS), walks the 2 x 2 grid of 64x64 output tiles with
+; serialized TMA + m64n64k8 MMA over k = 0, 64, then drains ACC with acc.ld.v8, broadcasts
+; each 8-column bias group via lds.uni, adds bias, applies ReLU (fmax with 0.0), and stores
+; to Y via stg.v8.
+
+.warps 1
+.param desc XDESC
+.param desc WDESC
+.param ptr  BIAS
+.param ptr  Y
+
+.mbar  TILE_LANDED, expect 1
+.mbar  MMA_DONE,    expect 1
+
+.shmem XBUF,  rows=64, cols=64, elem=2
+.shmem WBUF,  rows=64, cols=64, elem=2
+.shmem BBIAS, bytes=512, align=64     ; BIAS[8*g + j] stored at BBIAS + 64*j + 4*g
+
+.tmem  ACC,   rows=64, cols=64
+
+.reg   %b<8>, %c<8>, %d<8>
+.ureg  %xc<2>, %wc<2>
+
+.equ M,             128
+.equ N,             128
+.equ K,             128
+.equ ROW16_BYTES,   8192              ; 16 rows of Y (16 x 128 x 4 B)
+.equ ROW32_BYTES,   16384             ; 32 rows of Y
+.equ ROW48_BYTES,   24576             ; 48 rows of Y
+
+        sread  %lane, LANE_ID
+
+        ; Load all 128 fp32 bias elements (512 B) with one coalesced ldg.v8 and stage
+        ; into BBIAS with 16-bank stride so both sts and later lds.uni have 0 conflicts.
+        shli   %lane32, %lane, 5      ; lane * 32 bytes (8 fp32 per lane)
+        ld.param.u32 %bias_ptr, [BIAS]
+        add    %bias_ptr, %bias_ptr, %lane32
+        ldg.v8 %b0, [%bias_ptr]
+        shli   %lane4, %lane, 2
+        addi   %bb_dst, %lane4, BBIAS
+        sts    [%bb_dst],       %b0
+        sts    [%bb_dst + 64],  %b1
+        sts    [%bb_dst + 128], %b2
+        sts    [%bb_dst + 192], %b3
+        sts    [%bb_dst + 256], %b4
+        sts    [%bb_dst + 320], %b5
+        sts    [%bb_dst + 384], %b6
+        sts    [%bb_dst + 448], %b7
+
+        shli   %lane_row, %lane, 9    ; lane * 512 bytes (128 fp32 per row)
+        ld.param.u32 %y_base, [Y]
+        add    %y_base, %y_base, %lane_row
+
+        umov   %xbuf, XBUF
+        umov   %wbuf, WBUF
+        umov   %acc, ACC
+        umov   %landed, TILE_LANDED
+        umov   %done, MMA_DONE
+        umov   %zero_u, 0.0
+        umov   %tma_par, 0
+        umov   %mma_par, 0
+
+        umov   %m_start, 0
+M_LOOP:
+        umov   %n_start, 0
+N_LOOP:
+        umov   %k_start, 0
+K_LOOP:
+        umov   %xc0, %k_start
+        umov   %xc1, %m_start
+        umov   %wc0, %k_start
+        umov   %wc1, %n_start
+        mbar.arrive.expect_tx [%landed], XBUF.bytes + WBUF.bytes
+        tma.load.2d [%xbuf], [XDESC, %xc0], [%landed]
+        tma.load.2d [%wbuf], [WDESC, %wc0], [%landed]
+
+TMA_WAIT:
+        mbar.try_wait p1, [%landed], %tma_par
+@!p1    bra.uni TMA_WAIT
+        uxori  %tma_par, %tma_par, 1
+
+        umov   %xp, XBUF
+        umov   %wp, WBUF
+        usetp.eq.u32 p2, %k_start, 0
+@p2     bra.uni FIRST_K
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        bra.uni AFTER_FIRST_K
+FIRST_K:
+        mma.async.init.m64n64k8 [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+AFTER_FIRST_K:
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        uaddi  %xp, %xp, 16
+        uaddi  %wp, %wp, 16
+        mma.async.m64n64k8      [%acc], [%xp, XBUF.row_bytes], [%wp, WBUF.row_bytes]
+        mma.commit [%done]
+
+MMA_WAIT:
+        mbar.try_wait p1, [%done], %mma_par
+@!p1    bra.uni MMA_WAIT
+        uxori  %mma_par, %mma_par, 1
+
+        uaddi  %k_start, %k_start, 64
+        usetp.lt.u32 p2, %k_start, K
+@p2     bra.uni K_LOOP
+
+        ; ---- Epilogue: ACC + BIAS[n] -> ReLU -> Y[m_start..+64, n_start..+64] ----
+        ushli  %m_bytes, %m_start, 9
+        ushli  %n_bytes, %n_start, 2
+        uadd   %tile_off_u, %m_bytes, %n_bytes
+        ur2r   %tile_off, %tile_off_u
+        add    %out, %y_base, %tile_off
+
+        ; Group base in BBIAS for columns n_start..n_start+63: BBIAS + (n_start / 8) * 4
+        ushri  %bg, %n_start, 1
+        uaddi  %bg, %bg, BBIAS
+
+        umov   %t0, ACC
+        uaddi  %t1, %t0, 16 * ACC.row_words
+        uaddi  %t2, %t0, 32 * ACC.row_words
+        uaddi  %t3, %t0, 48 * ACC.row_words
+        uaddi  %t0_end, %t0, ACC.row_words
+
+OUT_LOOP:
+        lds.uni %b0, [%bg]
+        lds.uni %b1, [%bg + 64]
+        lds.uni %b2, [%bg + 128]
+        lds.uni %b3, [%bg + 192]
+        lds.uni %b4, [%bg + 256]
+        lds.uni %b5, [%bg + 320]
+        lds.uni %b6, [%bg + 384]
+        lds.uni %b7, [%bg + 448]
+
+        acc.ld.v8 %c0, [%t0, ACC.row_words]
+        acc.ld.v8 %d0, [%t1, ACC.row_words]
+        fadd   %c0, %c0, %b0
+        fadd   %c1, %c1, %b1
+        fadd   %c2, %c2, %b2
+        fadd   %c3, %c3, %b3
+        fadd   %c4, %c4, %b4
+        fadd   %c5, %c5, %b5
+        fadd   %c6, %c6, %b6
+        fadd   %c7, %c7, %b7
+        fmax   %c0, %c0, %zero_u
+        fmax   %c1, %c1, %zero_u
+        fmax   %c2, %c2, %zero_u
+        fmax   %c3, %c3, %zero_u
+        fmax   %c4, %c4, %zero_u
+        fmax   %c5, %c5, %zero_u
+        fmax   %c6, %c6, %zero_u
+        fmax   %c7, %c7, %zero_u
+        stg.v8 [%out], %c0
+
+        fadd   %d0, %d0, %b0
+        fadd   %d1, %d1, %b1
+        fadd   %d2, %d2, %b2
+        fadd   %d3, %d3, %b3
+        fadd   %d4, %d4, %b4
+        fadd   %d5, %d5, %b5
+        fadd   %d6, %d6, %b6
+        fadd   %d7, %d7, %b7
+        fmax   %d0, %d0, %zero_u
+        fmax   %d1, %d1, %zero_u
+        fmax   %d2, %d2, %zero_u
+        fmax   %d3, %d3, %zero_u
+        fmax   %d4, %d4, %zero_u
+        fmax   %d5, %d5, %zero_u
+        fmax   %d6, %d6, %zero_u
+        fmax   %d7, %d7, %zero_u
+        stg.v8 [%out + ROW16_BYTES], %d0
+
+        acc.ld.v8 %c0, [%t2, ACC.row_words]
+        acc.ld.v8 %d0, [%t3, ACC.row_words]
+        fadd   %c0, %c0, %b0
+        fadd   %c1, %c1, %b1
+        fadd   %c2, %c2, %b2
+        fadd   %c3, %c3, %b3
+        fadd   %c4, %c4, %b4
+        fadd   %c5, %c5, %b5
+        fadd   %c6, %c6, %b6
+        fadd   %c7, %c7, %b7
+        fmax   %c0, %c0, %zero_u
+        fmax   %c1, %c1, %zero_u
+        fmax   %c2, %c2, %zero_u
+        fmax   %c3, %c3, %zero_u
+        fmax   %c4, %c4, %zero_u
+        fmax   %c5, %c5, %zero_u
+        fmax   %c6, %c6, %zero_u
+        fmax   %c7, %c7, %zero_u
+        stg.v8 [%out + ROW32_BYTES], %c0
+
+        fadd   %d0, %d0, %b0
+        fadd   %d1, %d1, %b1
+        fadd   %d2, %d2, %b2
+        fadd   %d3, %d3, %b3
+        fadd   %d4, %d4, %b4
+        fadd   %d5, %d5, %b5
+        fadd   %d6, %d6, %b6
+        fadd   %d7, %d7, %b7
+        fmax   %d0, %d0, %zero_u
+        fmax   %d1, %d1, %zero_u
+        fmax   %d2, %d2, %zero_u
+        fmax   %d3, %d3, %zero_u
+        fmax   %d4, %d4, %zero_u
+        fmax   %d5, %d5, %zero_u
+        fmax   %d6, %d6, %zero_u
+        fmax   %d7, %d7, %zero_u
+        stg.v8 [%out + ROW48_BYTES], %d0
+
+        uaddi  %bg, %bg, 4
+        uaddi  %t0, %t0, 8
+        uaddi  %t1, %t1, 8
+        uaddi  %t2, %t2, 8
+        uaddi  %t3, %t3, 8
+        addi   %out, %out, 32
+        usetp.lt.u32 p2, %t0, %t0_end
+@p2     bra.uni OUT_LOOP
+
+        uaddi  %n_start, %n_start, 64
+        usetp.lt.u32 p2, %n_start, N
+@p2     bra.uni N_LOOP
+
+        uaddi  %m_start, %m_start, 64
+        usetp.lt.u32 p2, %m_start, M
+@p2     bra.uni M_LOOP
+
+        halt

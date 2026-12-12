@@ -19,9 +19,12 @@ import * as nanosm from "../web/nanosm.mjs";
 import { checkOpaqueDescriptors, checkSignature, jitterProfile, plain } from "./lib.mjs";
 import * as taskMatmulSmallK from "./tasks/l1_7_matmul_small_k/launch.mjs";
 import * as taskMatmulLargeK from "./tasks/l1_6_matmul_large_k/launch.mjs";
+import * as taskMatmulTransposedB from "./tasks/l1_17_matmul_transposed_b/launch.mjs";
+import * as taskMatmulUpperTri from "./tasks/l1_14_matmul_upper_triangular/launch.mjs";
 import * as taskSdpa from "./tasks/l1_97_scaled_dot_product_attention/launch.mjs";
 import * as taskConv1d from "./tasks/l1_67_conv_1d/launch.mjs";
 import * as taskSoftmax from "./tasks/l1_23_softmax/launch.mjs";
+import * as taskGemmAddRelu from "./tasks/l2_76_gemm_add_relu/launch.mjs";
 
 export const BENCH_DIR = fileURLToPath(new URL(".", import.meta.url));
 export const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
@@ -33,31 +36,49 @@ export const TASKS = {
         id: "l1_7_matmul_small_k",
         module: taskMatmulSmallK,
         baselinePath: join(BENCH_DIR, "tasks", "l1_7_matmul_small_k", "baseline.qtx"),
-        baselineCycles: 43611,
+        baselineCycles: 43677,
     },
     l1_6_matmul_large_k: {
         id: "l1_6_matmul_large_k",
         module: taskMatmulLargeK,
         baselinePath: join(BENCH_DIR, "tasks", "l1_6_matmul_large_k", "baseline.qtx"),
-        baselineCycles: 441389,
+        baselineCycles: 442191,
+    },
+    l1_17_matmul_transposed_b: {
+        id: "l1_17_matmul_transposed_b",
+        module: taskMatmulTransposedB,
+        baselinePath: join(BENCH_DIR, "tasks", "l1_17_matmul_transposed_b", "baseline.qtx"),
+        baselineCycles: 120527,
+    },
+    l1_14_matmul_upper_triangular: {
+        id: "l1_14_matmul_upper_triangular",
+        module: taskMatmulUpperTri,
+        baselinePath: join(BENCH_DIR, "tasks", "l1_14_matmul_upper_triangular", "baseline.qtx"),
+        baselineCycles: 90351,
     },
     l1_97_scaled_dot_product_attention: {
         id: "l1_97_scaled_dot_product_attention",
         module: taskSdpa,
         baselinePath: join(BENCH_DIR, "tasks", "l1_97_scaled_dot_product_attention", "baseline.qtx"),
-        baselineCycles: 274355,
+        baselineCycles: 279421,
     },
     l1_67_conv_1d: {
         id: "l1_67_conv_1d",
         module: taskConv1d,
         baselinePath: join(BENCH_DIR, "tasks", "l1_67_conv_1d", "baseline.qtx"),
-        baselineCycles: 189053,
+        baselineCycles: 189217,
     },
     l1_23_softmax: {
         id: "l1_23_softmax",
         module: taskSoftmax,
         baselinePath: join(BENCH_DIR, "tasks", "l1_23_softmax", "baseline.qtx"),
-        baselineCycles: 49851,
+        baselineCycles: 50135,
+    },
+    l2_76_gemm_add_relu: {
+        id: "l2_76_gemm_add_relu",
+        module: taskGemmAddRelu,
+        baselinePath: join(BENCH_DIR, "tasks", "l2_76_gemm_add_relu", "baseline.qtx"),
+        baselineCycles: 74335,
     },
 };
 
