@@ -25,6 +25,9 @@ import * as taskSdpa from "./tasks/l1_97_scaled_dot_product_attention/launch.mjs
 import * as taskConv1d from "./tasks/l1_67_conv_1d/launch.mjs";
 import * as taskSoftmax from "./tasks/l1_23_softmax/launch.mjs";
 import * as taskGemmAddRelu from "./tasks/l2_76_gemm_add_relu/launch.mjs";
+import * as taskConv2dReluBias from "./tasks/l2_1_conv2d_relu_bias_add/launch.mjs";
+import * as taskMatmulSigmoidSum from "./tasks/l2_56_matmul_sigmoid_sum/launch.mjs";
+import * as taskMinGptCausalAttn from "./tasks/l3_43_mingpt_causal_attention/launch.mjs";
 
 export const BENCH_DIR = fileURLToPath(new URL(".", import.meta.url));
 export const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
@@ -79,6 +82,24 @@ export const TASKS = {
         module: taskGemmAddRelu,
         baselinePath: join(BENCH_DIR, "tasks", "l2_76_gemm_add_relu", "baseline.qtx"),
         baselineCycles: 74335,
+    },
+    l2_1_conv2d_relu_bias_add: {
+        id: "l2_1_conv2d_relu_bias_add",
+        module: taskConv2dReluBias,
+        baselinePath: join(BENCH_DIR, "tasks", "l2_1_conv2d_relu_bias_add", "baseline.qtx"),
+        baselineCycles: 287601,
+    },
+    l2_56_matmul_sigmoid_sum: {
+        id: "l2_56_matmul_sigmoid_sum",
+        module: taskMatmulSigmoidSum,
+        baselinePath: join(BENCH_DIR, "tasks", "l2_56_matmul_sigmoid_sum", "baseline.qtx"),
+        baselineCycles: 148461,
+    },
+    l3_43_mingpt_causal_attention: {
+        id: "l3_43_mingpt_causal_attention",
+        module: taskMinGptCausalAttn,
+        baselinePath: join(BENCH_DIR, "tasks", "l3_43_mingpt_causal_attention", "baseline.qtx"),
+        baselineCycles: 154865,
     },
 };
 
