@@ -323,6 +323,11 @@ memory writes, and the warp waits for no engine but through a `tma.store`'s coun
   take eight.
 - Because counters are shared, an instruction sometimes waits for something it does not
   depend on. The assembly shows which counter; the run's trace shows how long.
+- Issue reads each depbar's stored nonzero bit (`depbar_nonzero_` in `src/machine/issue.cpp`),
+  which comes from the stored counter alone, so a raise from zero takes one cycle to appear.
+  An instruction immediately followed by a waiter on a bar it raises therefore carries
+  `stall >= 2` (inserted by `qtxc` and checked at load by `src/qtxc/checks.cpp`, matching
+  [Huerta et al. section 5.1.1](https://arxiv.org/html/2503.20481v1#S5.SS1.SSS1)).
 
 ## Barriers and the engines
 

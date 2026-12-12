@@ -22,7 +22,7 @@ void run_and_dump(nanosm::Machine& machine, const std::string& name) {
         std::string token;
         std::size_t count = 0;
         while (cols >> token) ++count;
-        require_eq(count, std::size_t{45}, name + ": port dump field count");
+        require_eq(count, std::size_t{44}, name + ": port dump field count");
         ++rows;
     }
     require_eq(rows, machine.cycle(), name + ": port dump row count");
@@ -67,10 +67,10 @@ TEST(IssueRtl, depbar_late_clear) {
         "add r0, r0, r4 {stall=8}\n"
         "mov r1, 7 {stall=8}\n"
         "sts [r0], r1 {set=sb0, read=sb1}\n"
-        "lds r2, [r0] {set=sb2, read=sb3}\n"
+        "lds r2, [r0] {stall=2, set=sb2, read=sb3}\n"
         "add r3, r2, r1 {stall=8, wait=sb0|sb1|sb2|sb3}\n"
         "fence.sh\n"
-        "sts [r0 + 64], r3 {set=sb0, wait=sb0}\n"
+        "sts [r0 + 64], r3 {stall=2, set=sb0, wait=sb0}\n"
         "nop {wait=sb0}\n"
         "halt\n"), profile);
     auto launch = launch_warps(2);

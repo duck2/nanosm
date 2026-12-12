@@ -76,6 +76,10 @@ public:
     void record_cycle_start();
 
     // ---- RF / predicate hazards ----
+    // A waiter reached issue while its depbar's counter was nonzero but its nonzero bit was
+    // still clear (the previous cycle's raise is not visible yet; stall >= 2 is required).
+    void check_depbar_visible(const IssueSite& site, uint8_t wait_mask, uint8_t nonzero,
+        const std::array<uint32_t, 6>& counters) const;
     // Cycles follow src/timing.hpp. A register's ready cycle is the first cycle a sample sees its
     // latest write (a pending asynchronous write: never, until it lands), not the cycle the write
     // lands. read_until is the exclusive end of its pending fixed samples. A predicate's ready
@@ -429,6 +433,7 @@ public:
     template <typename... Args> void name(Args&&...) const {}
     NANOSM_SANITIZER_NOOP(record_launch)
     NANOSM_SANITIZER_NOOP(record_cycle_start)
+    NANOSM_SANITIZER_NOOP(check_depbar_visible)
     NANOSM_SANITIZER_NOOP(record_reg_ready)
     NANOSM_SANITIZER_NOOP(record_reg_read_until)
     NANOSM_SANITIZER_NOOP(record_async_reader_add)

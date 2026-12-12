@@ -16,7 +16,6 @@ module issue_tb;
     logic [WARPS-1:0]            buf_has_next_q      = '0;
     logic [WARPS*5-1:0]          h_stall_q           = '0;
     logic [WARPS*DEPBARS-1:0]    h_wait_mask_q       = '0;
-    logic [WARPS*DEPBARS-1:0]    h_raise_mask_q      = '0;
     logic [WARPS*2-1:0]          h_shmem_kind_q      = '0;
     logic [WARPS*2-1:0]          h_write_cls_q       = '0;
     logic [WARPS-1:0]            h_write_bank_q      = '0;
@@ -70,7 +69,6 @@ module issue_tb;
         .buf_has_next_q     (buf_has_next_q),
         .h_stall_q          (h_stall_q),
         .h_wait_mask_q      (h_wait_mask_q),
-        .h_raise_mask_q     (h_raise_mask_q),
         .h_shmem_kind_q     (h_shmem_kind_q),
         .h_write_cls_q      (h_write_cls_q),
         .h_write_bank_q     (h_write_bank_q),
@@ -151,10 +149,10 @@ module issue_tb;
 
         while (!$feof(fd)) begin
             rc = $fscanf(fd,
-                "%d %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h\n",
+                "%d %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h\n",
                 cyc,
                 buf_has_head_q, buf_has_next_q,
-                h_stall_q, h_wait_mask_q, h_raise_mask_q,
+                h_stall_q, h_wait_mask_q,
                 h_shmem_kind_q, h_write_cls_q, h_write_bank_q,
                 h_reads_b0_q, h_reads_b1_q, h_needs_q, h_urf_later_q,
                 h_is_halt_q, h_holds_branch_q, h_is_probe_q,
@@ -169,8 +167,8 @@ module issue_tb;
                 exp_grant, exp_winner);
             if (rc <= 0) begin
                 // Trailing whitespace or EOF.
-            end else if (rc != 45) begin
-                $display("ERROR: malformed trace row at cycle %0d (parsed %0d of 45 fields)", cycles, rc);
+            end else if (rc != 44) begin
+                $display("ERROR: malformed trace row at cycle %0d (parsed %0d of 44 fields)", cycles, rc);
                 $fatal(1, "malformed trace row");
             end else begin
                 #1;

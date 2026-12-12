@@ -356,7 +356,7 @@ TEST(FrontEnd, prefetch_through_waits) {
     }
     {   // A depbar: the mov waits for the lds.uni's register write to land.
         auto machine = machine_as_written(profile, R"(
-            lds.uni r20, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
+            lds.uni r20, [ur1] {pred=PT, stall=2, set=sb0, wait=-}
             mov r1, 1 {pred=PT, stall=0, set=-, wait=sb0}
         )" + independent_movs(3) + "halt\n");
         const auto release = nanosm::fetch_to_issue + issue_to_shmem_grant(profile) +

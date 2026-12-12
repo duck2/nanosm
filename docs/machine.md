@@ -50,18 +50,18 @@ depbar, until it has read its registers), a
 barrier in shared memory (how warps wait for each other and for the engines), or a unit
 with no room.
 
-A wait on a depbar ends a cycle after its counter is zero. Issue does not read the
-counters: it tests one stored bit per counter (`drive_depbar` in
-`src/machine/issue.cpp`). The instruction that raises a depbar sets the bit as it issues,
-so the warp's next instruction is held from the very next cycle. A completion takes one
-cycle to bring the counter to zero and one more to clear the bit, so an instruction that
-waits for a load issues two cycles after the load's last word is written.
+Issue does not read the depbar counters directly: it tests one stored bit per counter
+made from the stored counter alone (`drive_depbar` in `src/machine/issue.cpp`). Both a
+raise and a clear therefore take one cycle to appear in `depbar_nonzero_`, so an adjacent
+instruction waiting on a bar its predecessor raises needs `stall >= 2` (as in NVIDIA's
+scoreboards: [Huerta et al. section 5.1.1](https://arxiv.org/html/2503.20481v1#S5.SS1.SSS1)),
+and a waiter issues two cycles after the last word is written.
 
-A warp's own shared-memory accesses are kept in order the same way. A load waits at issue
-for the warp's stores to be served, a store for its loads, and `fence.sh` for all of them
-to be in the RAM. Each of the three is a count with a stored bit beside it, set by the
-warp's own access as it issues and cleared a cycle after the count is zero
-(`drive_shmem_counts` in `src/machine/shmem.cpp`).
+A warp's own shared-memory accesses also use stored nonzero bits, with the raise forwarded.
+A load waits at issue for the warp's stores to be served, a store for its loads, and
+`fence.sh` for all of them to be in the RAM. Each of the three is a count with a stored
+bit beside it, set by the warp's own access as it issues and cleared a cycle after the
+count is zero (`drive_shmem_counts` in `src/machine/shmem.cpp`).
 
 ## From an instruction to the one that reads its result
 
@@ -252,13 +252,14 @@ differ by exactly one cycle is refused, so that a calendar booking is never look
 the cycle after it is made.
 
 What those registers are made from is part of the loop too. A depbar's bit is made from
-the counter's stored value and from issue's own raise, and from no completion of the same
-cycle (completions come from many places: every write port of the register file, the
-store acknowledgements, the memory queues, the accumulator engines). The price is that a
-clear is seen a cycle late. A raise is never late: the raise itself sets the bit, so a
-clear bit always means a counter at zero. The three bits for shared memory's order are
-made the same way, from their counts' stored values and issue's own access, and from no
-grant of the same cycle.
+the counter's stored value alone, and from no completion or raise of the same cycle
+(completions come from many places: every write port of the register file, the store
+acknowledgements, the memory queues, the accumulator engines). Both a clear and a raise
+from zero are therefore seen a cycle late, and an instruction waiting on a depbar its
+predecessor raises requires `stall >= 2` (`check_kernel` in `src/qtxc/checks.cpp`,
+following [Huerta et al. section 5.1.1](https://arxiv.org/html/2503.20481v1#S5.SS1.SSS1)).
+The three bits for shared memory's order are still made from their counts' stored values
+and issue's own access, and from no grant of the same cycle.
 
 How deep the loop is has only been mapped, never placed or routed (7-series, LUT6 levels).
 The whole loop was mapped with a round-robin pick, which the machine had before this one:
@@ -280,7 +281,7 @@ window, depbars, shared-memory order, all eight credit counters, SFU/URF occupan
 calendar and inhibit, and the greedy-then-highest pick, each combinational piece written
 as one LUT6). `rtl/check_issue.py` maps it with Yosys for 7-series at 2 LUT6 levels to
 `ready`, 4 to `grant` and `winner_oh`, and at most 5 to `winner_id` and every next-state
-register (2,071 LUTs, 270 flip-flops), and replays simulator port dumps
+register (2,039 LUTs, 270 flip-flops), and replays simulator port dumps
 (`--dump-issue-ports`) in lockstep through `rtl/issue_tb.sv`. Replays of the five
 targeted kernels in `tests/issue_rtl_test.cpp` (highest-first fallback, 1-cycle-late
 depbar clear, same-bank read-window refusal, control/mbar/engines, and TMA launch/store)

@@ -601,39 +601,74 @@ TEST(Stepping, simultaneous_depbar_completion_and_admission) {
     require_lanes(machine, 3, 0x1234, "the second load's value");
 }
 
-// The same cycle seen by a waiter: the halt behind the ldg sleeps until the ldg completes, not
-// the lds.uni, and the bit issue tests is never clear over a counter that is not zero.
+// The same cycle seen by a waiter: the nonzero bit stays high through the completion + raise,
+// and the halt behind the ldg sleeps until the ldg completes.
 TEST(Stepping, depbar_waiter_sleeps_through_a_one_to_one_count) {
     const auto run = run_one_to_one_depbar();
-    for (const auto& [cycle, state] : run.after) {
-        require(state.first == 0 || state.second, "sb0's bit is clear over a nonzero counter after cycle " +
-            std::to_string(cycle));
-    }
+    const auto lds_issue = issued_at(*run.machine, 8).at(0);
+    require(run.after.at(lds_issue) == std::pair{1u, false}, "initial raise did not lag");
+    require(run.after.at(lds_issue + 1) == std::pair{1u, true}, "initial raise did not appear next cycle");
     uint64_t zero = run.ldg_issue + 1; // the first cycle sb0's counter is zero in Q
     while (run.after.at(zero - 1).first != 0) ++zero;
     require(zero > run.ldg_issue + 2, "the ldg completed at once; re-derive the test");
+    for (uint64_t cycle = lds_issue + 1; cycle < zero; ++cycle) {
+        require(run.after.at(cycle).second, "sb0's bit dropped before the counter reached zero at cycle " +
+            std::to_string(cycle));
+    }
     require_eq(run.halt_issue, zero + nanosm::depbar_zero_to_issue, "the halt's issue (after the ldg's completion)",
         issue_log(*run.machine));
 }
 
-// A raise from zero blocks the warp's next instruction the cycle after it. A clear is seen a
-// cycle after the counter is zero.
-TEST(Stepping, depbar_raise_is_seen_at_once_and_a_clear_a_cycle_later) {
+// A raise from zero and a clear to zero each appear in the nonzero bit a cycle after the
+// counter changes, so an adjacent waiter with minimum stall sleeps until the clear is visible.
+TEST(Stepping, depbar_raise_and_clear_are_each_seen_a_cycle_later) {
     const auto& profile = canonical_profile();
     auto machine = debug_machine(profile, nanosm::assemble_asm(hand_asm(profile, R"(
-        lds.uni r20, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
+        lds.uni r20, [ur1] {pred=PT, stall=2, set=sb0, wait=-}
         mov r1, 1 {pred=PT, stall=0, set=-, wait=sb0}
         halt
     )"), profile));
     const auto after = after_each_tick(*machine,
         [&] { return std::pair{machine->depbar_value(0, 0), machine->depbar_nonzero(0, 0)}; });
     const auto raise = issued_at(*machine, 0).at(0);
-    require(after.at(raise) == std::pair{1u, true}, "the bit is not set the cycle after the raise");
+    require(after.at(raise) == std::pair{1u, false}, "the bit was already set right after the raise");
+    require(after.at(raise + 1) == std::pair{1u, true}, "the bit did not appear on the following cycle");
     uint64_t zero = raise + 1; // the first cycle sb0's counter is zero in Q
     while (after.at(zero - 1).first != 0) ++zero;
     require(after.at(zero - 1).second && !after.at(zero).second, "the bit did not clear the cycle after the counter");
     require_eq(issued_at(*machine, 8), std::vector<uint64_t>{zero + nanosm::depbar_zero_to_issue},
         "the waiter's issue", issue_log(*machine));
+}
+
+// Dynamic sanitizer check: if an adjacent waiter reaches issue before the previous cycle's
+// set or read depbar raise becomes visible, the sanitizer PANICs clearly.
+TEST(Stepping, depbar_waiter_before_raise_visible_panics) {
+    NANOSM_EXPECTS_SANITIZER_PANIC();
+    const auto& profile = canonical_profile();
+    const auto witness = [&](const std::string& body, std::size_t raiser_idx, uint8_t low_stall,
+                             const std::string& bar_name) {
+        const auto kernel = nanosm::assemble_asm(hand_asm(profile, body), profile);
+        auto machine = debug_machine(profile, kernel);
+        auto bad = nanosm::decode(kernel.words.at(raiser_idx));
+        bad.control.stall = low_stall;
+        machine->poke_instruction_word(raiser_idx, nanosm::encode(bad));
+        expect_panic(*machine, {"depbar wait on " + bar_name, "previous cycle's raise became visible"},
+            "unseen " + bar_name + " raise");
+    };
+    const std::string set_body =
+        "lds.uni r20, [ur1] {pred=PT, stall=2, set=sb0, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb0}\n"
+        "halt\n";
+    witness(set_body, 0, 0, "sb0");
+    witness(set_body, 0, 1, "sb0");
+    const std::string read_body =
+        "mov r0, 0 {pred=PT, stall=0}\n"
+        "mov r1, 7 {pred=PT, stall=8}\n"
+        "sts [r0], r1 {pred=PT, stall=2, set=sb0, read=sb1, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb1}\n"
+        "halt {pred=PT, stall=0, set=-, wait=sb0}\n";
+    witness(read_body, 2, 0, "sb1");
+    witness(read_body, 2, 1, "sb1");
 }
 
 // A full MMA queue: the next mma.async issues the cycle after the head retires.

@@ -57,8 +57,11 @@ WORK:
 
     // The same schedule with the wait moved onto the bra.uni.
     auto drained = program;
+    const auto ldg_idx = static_cast<std::size_t>(ldg - program.instructions.begin());
     const auto bra_idx = static_cast<std::size_t>(bra - program.instructions.begin());
     const auto add_idx = static_cast<std::size_t>(add - program.instructions.begin());
+    drained.instructions[ldg_idx].control.stall =
+        std::max<uint8_t>(drained.instructions[ldg_idx].control.stall, nanosm::depbar_raise_to_wait);
     drained.instructions[bra_idx].control.wait_mask =
         static_cast<uint8_t>((1u << ldg->control.set_depbar) | (1u << ldg->control.read_depbar));
     drained.instructions[add_idx].control.wait_mask = 0;
@@ -764,5 +767,98 @@ TEST(Schedule, a_relaxed_arrival_still_waits_for_the_launch_flag_it_names) {
         require_eq(insts[2].control.wait_mask, flag, "mbar.arrive.expect_tx" + suffix + " naming M the first time: its wait");
         require_eq(insts[3].control.wait_mask, uint8_t{0}, suffix + ": the umov after the flag landed: its wait");
         require_eq(insts[4].control.wait_mask, uint8_t{0}, "mbar.arrive" + suffix + " on M: its wait");
+    }
+}
+
+// qtxc and schedule_fixed_stalls place the raise-visibility stall on adjacent depbar raise
+// and wait pairs (set, read, and across a label or loop head), and leave separated pairs alone.
+TEST(Schedule, adjacent_depbar_raise_and_wait_gets_minimum_stall) {
+    const auto& profile = canonical_profile();
+    const auto min_stall = static_cast<uint8_t>(nanosm::depbar_raise_to_wait);
+    {   // qtxc: adjacent set depbar wait.
+        const auto prog = nanosm::compile_qtx(R"(
+            mov %a, 0
+            lds %x, [%a]
+            add %y, %x, %x
+            halt
+        )", profile);
+        const auto lds = first_of(prog, {nanosm::Opcode::lds});
+        require_eq(prog.instructions[lds].control.stall, min_stall, "qtxc adjacent set depbar");
+    }
+    {   // qtxc: adjacent read depbar wait (overwriting source register right after sts).
+        const auto prog = nanosm::compile_qtx(R"(
+            mov %a, 0
+            mov %v, 1
+            sts [%a], %v
+            mov %v, 2
+            halt
+        )", profile);
+        const auto sts = first_of(prog, {nanosm::Opcode::sts});
+        const auto& st = prog.instructions[sts];
+        const auto& next = prog.instructions[sts + 1];
+        require((next.control.wait_mask & (1u << st.control.read_depbar)) != 0 &&
+                (next.control.wait_mask & (1u << st.control.set_depbar)) == 0,
+            "following mov should wait only on the read depbar");
+        require_eq(st.control.stall, min_stall, "qtxc adjacent read depbar");
+    }
+    {   // qtxc: adjacent across a loop-head label.
+        const auto prog = nanosm::compile_qtx(R"(
+            mov %a, 0
+            umov %n, 2
+            lds %x, [%a]
+        LOOP:
+            add %y, %x, %x
+            uaddi %n, %n, -1
+            usetp.ne.u32 p0, %n, 0
+        @p0 bra.uni LOOP
+            halt
+        )", profile);
+        const auto lds = first_of(prog, {nanosm::Opcode::lds});
+        require_eq(prog.instructions[lds].control.stall, min_stall, "qtxc adjacent across loop head");
+    }
+    {   // qtxc: unrelated instruction between raise and wait needs no extra stall.
+        const auto prog = nanosm::compile_qtx(R"(
+            mov %a, 0
+            lds %x, [%a]
+            mov %z, 7
+            add %y, %x, %z
+            halt
+        )", profile);
+        const auto lds = first_of(prog, {nanosm::Opcode::lds});
+        require_eq(prog.instructions[lds].control.stall, uint8_t{0}, "qtxc separated raise and wait");
+    }
+    {   // schedule_fixed_stalls: adjacent set, adjacent read, across loop head, and separated.
+        const auto sched = [&](const std::string& body) {
+            return hand_assemble(hand_asm(profile, body), profile);
+        };
+        const auto set_k = sched(
+            "umov ur0, 0\n"
+            "lds.uni r1, [ur0] {set=sb0}\n"
+            "nop {wait=sb0}\n"
+            "halt\n");
+        require_eq(nanosm::decode(set_k.words[1]).control.stall, min_stall, "hand asm adjacent set depbar");
+
+        const auto read_k = sched(
+            "mov r0, 0\n"
+            "mov r1, 1\n"
+            "sts [r0], r1 {set=sb0, read=sb1}\n"
+            "nop {wait=sb1}\n"
+            "halt {wait=sb0}\n");
+        require_eq(nanosm::decode(read_k.words[2]).control.stall, min_stall, "hand asm adjacent read depbar");
+
+        const auto loop_k = sched(
+            "umov ur0, 0\n"
+            "lds.uni r1, [ur0] {set=sb0}\n"
+            "LOOP: nop {wait=sb0}\n"
+            "bra.uni LOOP\n");
+        require_eq(nanosm::decode(loop_k.words[1]).control.stall, min_stall, "hand asm adjacent across loop head");
+
+        const auto sep_k = sched(
+            "umov ur0, 0\n"
+            "lds.uni r1, [ur0] {set=sb0}\n"
+            "mov r5, 7\n"
+            "nop {wait=sb0}\n"
+            "halt\n");
+        require_eq(nanosm::decode(sep_k.words[1]).control.stall, uint8_t{0}, "hand asm separated raise and wait");
     }
 }

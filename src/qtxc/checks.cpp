@@ -240,9 +240,23 @@ void check_kernel(const Kernel& kernel, const DeviceProfile& profile) {
             throw SimError(*refusal);
         }
     }
+    std::optional<Instruction> prev;
     for (std::size_t index = 0; index < kernel.words.size(); ++index) {
         const auto inst = decode(kernel.words[index]);
         check_rules(inst, profile, "kernel pc " + std::to_string(8 * index));
+        if (prev.has_value()) {
+            const uint8_t overlap = static_cast<uint8_t>(depbar_raise_mask(*prev) & inst.control.wait_mask);
+            if (overlap != 0 && prev->control.stall < depbar_raise_to_wait) {
+                uint8_t bar = 0;
+                while ((overlap & (1u << bar)) == 0) ++bar;
+                throw SimError("kernel pc " + std::to_string(8 * (index - 1)) + ": '" +
+                    format_instruction(*prev, false, &profile.mma_shapes) + "' raises sb" + std::to_string(bar) +
+                    " with stall=" + std::to_string(prev->control.stall) + " before pc " +
+                    std::to_string(8 * index) + " waits on it (stall >= " + std::to_string(depbar_raise_to_wait) +
+                    " is required)");
+            }
+        }
+        prev = inst;
         // Every uniform register it names is one the profile's URF has.
         if (is_tma_opcode(inst.opcode) &&
             uint32_t{inst.src1} + tma_coordinate_count(inst.opcode) > profile.urf_registers) {

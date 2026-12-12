@@ -845,6 +845,19 @@ void settle_loop_entries(
     }
 }
 
+// A depbar raise enters depbar_nonzero_ one cycle after issue, so an adjacent instruction
+// waiting on any bar raised by its predecessor needs stall >= depbar_raise_to_wait.
+// A raiser never branches or halts, so every adjacent (idx, idx + 1) falls through.
+void enforce_depbar_raise_stalls(std::vector<Instruction>& instructions) {
+    for (std::size_t idx = 0; idx + 1 < instructions.size(); ++idx) {
+        const uint8_t raised = depbar_raise_mask(instructions[idx]);
+        if ((raised & instructions[idx + 1].control.wait_mask) != 0 &&
+            instructions[idx].control.stall < depbar_raise_to_wait) {
+            instructions[idx].control.stall = static_cast<uint8_t>(depbar_raise_to_wait);
+        }
+    }
+}
+
 } // namespace
 
 AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profile, bool check_unwritten_reads) {
@@ -865,6 +878,7 @@ AssemblyProgram compile_qtx(std::string_view source, const DeviceProfile& profil
     auto block_out = schedule_fixed_latencies(program.instructions, program.sync_targets, cfg, loops, profile, stalls);
     settle_loop_entries(program.instructions, program.sync_targets, cfg, loops, profile, stalls, block_out);
     for (std::size_t idx = 0; idx < program.instructions.size(); ++idx) program.instructions[idx].control.stall = stalls[idx];
+    enforce_depbar_raise_stalls(program.instructions);
 
     if (unwritten.has_value()) throw SimError(*unwritten);
     return program;
@@ -958,6 +972,7 @@ Kernel schedule_fixed_stalls(Kernel kernel, const DeviceProfile& profile) {
         block_vtime += step;
     }
     if (entry.has_value()) settle();
+    enforce_depbar_raise_stalls(instructions);
     for (std::size_t index = 0; index < instructions.size(); ++index) kernel.words[index] = encode(instructions[index]);
     return kernel;
 }

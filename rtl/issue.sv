@@ -36,7 +36,6 @@ module issue #(
     input  logic [WARPS-1:0]                buf_has_next_q,   // buffer.size() >= 2
     input  logic [WARPS*5-1:0]              h_stall_q,        // head.control.stall
     input  logic [WARPS*DEPBARS-1:0]        h_wait_mask_q,    // head.control.wait_mask
-    input  logic [WARPS*DEPBARS-1:0]        h_raise_mask_q,   // head set_depbar | read_depbar mask
     input  logic [WARPS*2-1:0]              h_shmem_kind_q,   // 0=none, 1=read, 2=write, 3=fence
     input  logic [WARPS*2-1:0]              h_write_cls_q,    // 0=none, 1=ALU, 2=FPU, 3=SFU
     input  logic [WARPS-1:0]                h_write_bank_q,   // head fixed RF write bank
@@ -279,7 +278,6 @@ module issue #(
         for (gw = 0; gw < WARPS; gw = gw + 1) begin : g_prep
             wire [DEPBARS-1:0] depnz = depbar_q_nonzero[DEPBARS*gw +: DEPBARS];
             wire [DEPBARS-1:0] hw    = h_wait_mask_q[DEPBARS*gw +: DEPBARS];
-            wire [DEPBARS-1:0] hr    = h_raise_mask_q[DEPBARS*gw +: DEPBARS];
             wire [DEPBARS-1:0] nw    = n_wait_mask_q[DEPBARS*gw +: DEPBARS];
             wire [1:0]         hk    = h_shmem_kind_q[2*gw +: 2];
             wire [1:0]         nk    = n_shmem_kind_q[2*gw +: 2];
@@ -291,10 +289,9 @@ module issue #(
             wire [4:0]         qs    = stall_left_q[5*gw +: 5];
 
             // --- if not winning ---
-            logic [2:0] dn;
-            for (gj = 0; gj < 3; gj = gj + 1) begin : g_dn
-                leaf_pair2 u_dn (.w0(hw[2*gj]), .n0(depnz[2*gj]), .w1(hw[2*gj+1]), .n1(depnz[2*gj+1]), .y(dn[gj]));
-            end
+            logic [1:0] dn;
+            leaf_pairs3 u_dn0 (.a(hw[2:0]), .b(depnz[2:0]), .y(dn[0]));
+            leaf_pairs3 u_dn1 (.a(hw[5:3]), .b(depnz[5:3]), .y(dn[1]));
             logic oxn, misc_n, stall_n, dep_ord_n;
             leaf_ordx   u_oxn (.k(hk), .wnz(shmem_q_writes_nz[gw]), .rnz(shmem_q_reads_nz[gw]), .nnz(shmem_q_nar_nz[gw]), .y(oxn));
             leaf_misc_n u_mn  (.halted(halted_q[gw]), .probe(probe_q[gw]), .probe_ret(mbar_probe_return[gw]),
@@ -323,11 +320,9 @@ module issue #(
             leaf_and5   u_sfn  (.a(dep_ord_n), .b(cal_ok_n), .c(misc_n), .d(stall_n), .e(inh_ok_n), .y(self_if_not[gw]));
 
             // --- if winning ---
-            logic [2:0] dw;
-            for (gj = 0; gj < 3; gj = gj + 1) begin : g_dw
-                leaf_pair2r u_dw (.w0(nw[2*gj]), .n0(depnz[2*gj]), .r0(hr[2*gj]),
-                                  .w1(nw[2*gj+1]), .n1(depnz[2*gj+1]), .r1(hr[2*gj+1]), .y(dw[gj]));
-            end
+            logic [1:0] dw;
+            leaf_pairs3 u_dw0 (.a(nw[2:0]), .b(depnz[2:0]), .y(dw[0]));
+            leaf_pairs3 u_dw1 (.a(nw[5:3]), .b(depnz[5:3]), .y(dw[1]));
             logic oxw, pc, h_st_le1, won_misc, dep_ord_w;
             leaf_ordx     u_oxw (.k(nk), .wnz(shmem_q_writes_nz[gw]), .rnz(shmem_q_reads_nz[gw]), .nnz(shmem_q_nar_nz[gw]), .y(oxw));
             leaf_pc       u_pc  (.xk(nk), .hk(hk), .xval(buf_has_next_q[gw]), .h_halt(h_is_halt_q[gw]), .y(pc));
@@ -1124,8 +1119,6 @@ endmodule
 endmodule
 
 // Prep leaves (depbars, shmem order, calendar, write inhibit, misc, stall decrement)
-(* keep_hierarchy *) module leaf_pair2  (input logic w0, n0, w1, n1, output logic y); assign y = (w0 & n0) | (w1 & n1); endmodule
-(* keep_hierarchy *) module leaf_pair2r (input logic w0, n0, r0, w1, n1, r1, output logic y); assign y = (w0 & (n0 | r0)) | (w1 & (n1 | r1)); endmodule
 (* keep_hierarchy *) module leaf_ordx   (input logic [1:0] k, input logic wnz, rnz, nnz, output logic y);
     assign y = ~((k == 2'd1) & wnz) & ~((k == 2'd2) & rnz) & ~((k == 2'd3) & nnz);
 endmodule
@@ -1141,10 +1134,10 @@ endmodule
 (* keep_hierarchy *) module leaf_won_misc (input logic holds_br, is_probe, slot, slot_clr, slot_take, output logic y);
     assign y = ~holds_br & ~is_probe & ~((slot & ~slot_clr) | slot_take);
 endmodule
-(* keep_hierarchy *) module leaf_dep_ord_n (input logic [2:0] d, input logic ox, has_head, redir, output logic y);
+(* keep_hierarchy *) module leaf_dep_ord_n (input logic [1:0] d, input logic ox, has_head, redir, output logic y);
     assign y = ~(|d) & ox & has_head & ~redir;
 endmodule
-(* keep_hierarchy *) module leaf_dep_ord_w (input logic [2:0] d, input logic ox, pc, st_le1, output logic y);
+(* keep_hierarchy *) module leaf_dep_ord_w (input logic [1:0] d, input logic ox, pc, st_le1, output logic y);
     assign y = ~(|d) & ox & pc & st_le1;
 endmodule
 (* keep_hierarchy *) module leaf_bank2  (input logic bank, input logic [1:0] c, output logic y); assign y = bank ? c[1] : c[0]; endmodule

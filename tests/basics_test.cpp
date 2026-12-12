@@ -215,6 +215,34 @@ TEST(Basics, read_depbar_field) {
     }
 }
 
+// Kernel load refuses an adjacent depbar raise and wait with insufficient stall for set and
+// read depbars (including across a label), and accepts the minimum stall.
+TEST(Basics, check_kernel_refuses_adjacent_depbar_raise_and_wait) {
+    const auto& profile = canonical_profile();
+    const auto check_case = [&](const std::string& body_prefix, const std::string& raiser_head,
+                                const std::string& raiser_tail, const std::string& waiter,
+                                const std::string& bar_name, const std::string& what) {
+        const auto build_kernel = [&](uint32_t stall) {
+            return nanosm::assemble_asm(hand_asm(profile, body_prefix + raiser_head + "stall=" +
+                std::to_string(stall) + raiser_tail + "\n" + waiter + "\nhalt\n"), profile);
+        };
+        for (const uint32_t stall : {0u, 1u}) {
+            const auto bad = build_kernel(stall);
+            expect_error([&] { nanosm::check_kernel(bad, profile); }, {"raises " + bar_name, "stall="},
+                what + " check_kernel");
+            expect_error([&] { nanosm::Machine m(profile, bad, launch_warps(1)); }, {"raises " + bar_name},
+                what + " machine load");
+        }
+        const auto good = build_kernel(nanosm::depbar_raise_to_wait);
+        nanosm::check_kernel(good, profile);
+    };
+    check_case("umov ur0, 0 {stall=6}\n", "lds.uni r1, [ur0] {", ", set=sb0}", "nop {wait=sb0}", "sb0", "set depbar");
+    check_case("mov r0, 0\nmov r1, 1 {stall=8}\n", "sts [r0], r1 {", ", set=sb0, read=sb1}", "nop {wait=sb1}", "sb1",
+        "read depbar");
+    check_case("umov ur0, 0 {stall=6}\n", "lds.uni r1, [ur0] {", ", set=sb2}", "TARGET: nop {wait=sb2}", "sb2",
+        "across label");
+}
+
 TEST(Basics, fnv1a_64_vectors) {
     require(nanosm::fnv1a_64("") == 0xcbf29ce484222325ull, "FNV-1a empty vector mismatch");
     require(nanosm::fnv1a_64("hello") == 0xa430d84680aabd0bull, "FNV-1a hello vector mismatch");

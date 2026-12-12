@@ -224,13 +224,8 @@ Machine::IssueAttempt Machine::try_issue(Warp& warp, Wires& w) {
     if (const auto bar = depbar_wait(inst.control.wait_mask, depbar_nonzero_.cur().at(warp.id)); bar.has_value()) {
         return {false, WarpState::depbar, "sb" + std::to_string(*bar)};
     }
-    // A check of the model, not machine logic: a clear bit is a zero counter.
-    for (uint8_t bar = 0; bar < 6; ++bar) {
-        if ((inst.control.wait_mask & (1u << bar)) != 0 && depbar_.cur().at(warp.id)[bar] != 0) {
-            throw SimError("internal: warp " + std::to_string(warp.id) + " passed its wait on sb" + std::to_string(bar) +
-                " with the counter at " + std::to_string(depbar_.cur().at(warp.id)[bar]));
-        }
-    }
+    sanitizer_.check_depbar_visible(
+        site(warp, inst), inst.control.wait_mask, depbar_nonzero_.cur().at(warp.id), depbar_.cur().at(warp.id));
     check_issue_hazards(warp, inst);
     if (const auto refusal = admission_refusal(warp, plan); refusal.has_value()) {
         return refuse(*refusal);
@@ -480,8 +475,7 @@ void Machine::accept_uniform(Warp& warp, const Instruction& inst, const IssuePla
 
 // An engine instruction (mma.async, mma.commit, acc.ld, acc.st and their v8 forms) accepted
 // now enters the dispatch pipeline (src/machine/dispatch.cpp). An accumulator transfer's
-// depbar rises now, so the warp's next instruction sees it. The mma forms set none. It reads
-// no vector register at issue.
+// depbar rises now; the mma forms set none. It reads no vector register at issue.
 void Machine::accept_for_dispatch(Warp& warp, const Instruction& inst, const IssuePlan& plan, Wires& w) {
     const auto opcode = inst.opcode;
     if (sets_depbar(opcode) && inst.control.set_depbar >= 6) panic(warp, inst, "accumulator transfer has no depbar");
@@ -599,24 +593,19 @@ void Machine::drive_credits(const Wires& w) {
 }
 
 // The depbar counters' next values (Q, less this cycle's completions, plus issue's
-// admissions) and the nonzero bits issue tests. A bit is made from its counter's Q and
-// issue's own admission, never from a completion of this cycle: a clear is a cycle late on
-// purpose, and a bit is never clear over a nonzero counter (docs/machine.md, "Issue's loop").
+// admissions) and the nonzero bits issue tests. Each bit is made from its counter's Q alone,
+// never from this cycle's completions or admissions: both a raise and a clear take a cycle to
+// appear (docs/machine.md, "Issue's loop").
 void Machine::drive_depbar(const Wires& w) {
-    const std::array<const std::optional<DepbarEvent>*, 2> admissions{
-        &w.issue.depbar_admission, &w.issue.read_depbar_admission};
     for (uint32_t warp = 0; warp < depbar_.count(); ++warp) {
         uint8_t nonzero = 0;
         for (uint8_t bar = 0; bar < 6; ++bar) {
             if (depbar_.cur()[warp][bar] != 0) nonzero = static_cast<uint8_t>(nonzero | 1u << bar);
         }
-        for (const auto* admission : admissions) {
-            if (admission->has_value() && (*admission)->warp == warp) {
-                nonzero = static_cast<uint8_t>(nonzero | 1u << (*admission)->bar);
-            }
-        }
         if (nonzero != depbar_nonzero_.cur()[warp]) depbar_nonzero_.set_next(warp, nonzero, "drive_depbar");
     }
+    const std::array<const std::optional<DepbarEvent>*, 2> admissions{
+        &w.issue.depbar_admission, &w.issue.read_depbar_admission};
     if (w.depbar_completions.empty() && !admissions[0]->has_value() && !admissions[1]->has_value()) return;
     // One calculation per warp: its counters' next values together.
     std::vector<uint8_t> touched(depbar_.count(), 0);
@@ -694,7 +683,7 @@ void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes)
         *issue_port_dump_ << ' ' << out;
     };
     const auto encode_entry = [&](const BufferedInstruction& entry, uint32_t& stall, uint32_t& wait_mask,
-                                  uint32_t& raise_mask, uint32_t& shmem_kind, uint32_t& write_cls,
+                                  uint32_t& shmem_kind, uint32_t& write_cls,
                                   uint32_t& write_bank, uint32_t& reads_b0, uint32_t& reads_b1,
                                   uint32_t& needs, uint32_t& urf_later, uint32_t& is_halt,
                                   uint32_t& holds_branch, uint32_t& is_probe) {
@@ -703,11 +692,6 @@ void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes)
         if (plan.unit == IssueUnit::none) return;
         stall = inst.control.stall;
         wait_mask = inst.control.wait_mask;
-        if (sets_depbar(inst.opcode) && inst.control.set_depbar < 6) raise_mask |= 1u << inst.control.set_depbar;
-        if (inst.control.read_depbar < 6 &&
-            (plan.unit == IssueUnit::shared_read || plan.unit == IssueUnit::shared_write || plan.unit == IssueUnit::lsu)) {
-            raise_mask |= 1u << inst.control.read_depbar;
-        }
         if (plan.unit == IssueUnit::shared_read) shmem_kind = 1;
         else if (plan.unit == IssueUnit::shared_write) shmem_kind = 2;
         else if (plan.unit == IssueUnit::fence) shmem_kind = 3;
@@ -736,7 +720,7 @@ void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes)
     };
 
     std::array<uint32_t, rtl_warps> buf_has_head{}, buf_has_next{};
-    std::array<uint32_t, rtl_warps> h_stall{}, h_wait{}, h_raise{}, h_sk{}, h_wc{}, h_wb{};
+    std::array<uint32_t, rtl_warps> h_stall{}, h_wait{}, h_sk{}, h_wc{}, h_wb{};
     std::array<uint32_t, rtl_warps> h_rb0{}, h_rb1{}, h_needs{}, h_urf{}, h_halt{}, h_hbr{}, h_prb{};
     std::array<uint32_t, rtl_warps> n_wait{}, n_sk{}, n_wc{}, n_wb{}, n_rb0{}, n_rb1{}, n_needs{};
     std::array<uint32_t, rtl_warps> depnz{}, sq_r{}, sq_w{}, sq_n{};
@@ -749,14 +733,14 @@ void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes)
         const auto& buf = front_end[warp].buffer.entries;
         if (buf.size() >= 1) {
             buf_has_head[warp] = 1;
-            encode_entry(buf[0], h_stall[warp], h_wait[warp], h_raise[warp], h_sk[warp], h_wc[warp], h_wb[warp],
+            encode_entry(buf[0], h_stall[warp], h_wait[warp], h_sk[warp], h_wc[warp], h_wb[warp],
                 h_rb0[warp], h_rb1[warp], h_needs[warp], h_urf[warp], h_halt[warp], h_hbr[warp], h_prb[warp]);
         }
         if (buf.size() >= 2) {
             buf_has_next[warp] = 1;
-            uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0, u4 = 0, u5 = 0;
-            encode_entry(buf[1], u0, n_wait[warp], u1, n_sk[warp], n_wc[warp], n_wb[warp], n_rb0[warp], n_rb1[warp],
-                n_needs[warp], u2, u3, u4, u5);
+            uint32_t u0 = 0, u1 = 0, u2 = 0, u3 = 0, u4 = 0;
+            encode_entry(buf[1], u0, n_wait[warp], n_sk[warp], n_wc[warp], n_wb[warp], n_rb0[warp], n_rb1[warp],
+                n_needs[warp], u1, u2, u3, u4);
         }
         for (uint8_t bar = 0; bar < 6; ++bar) {
             if (depbars[warp][bar] != 0) depnz[warp] |= 1u << bar;
@@ -787,7 +771,6 @@ void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes)
     put_packed(buf_has_next, 1);
     put_packed(h_stall, 5);
     put_packed(h_wait, 6);
-    put_packed(h_raise, 6);
     put_packed(h_sk, 2);
     put_packed(h_wc, 2);
     put_packed(h_wb, 1);

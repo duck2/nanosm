@@ -4,6 +4,7 @@
 #include "machine/sanitizer.hpp"
 
 #include "mbar.hpp"
+#include "timing.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -73,6 +74,18 @@ void Sanitizer::record_cycle_start() {
 // ---------------------------------------------------------------------------
 // RF / predicate hazards
 // ---------------------------------------------------------------------------
+
+void Sanitizer::check_depbar_visible(const IssueSite& site, uint8_t wait_mask, uint8_t nonzero,
+    const std::array<uint32_t, 6>& counters) const {
+    for (uint8_t bar = 0; bar < 6; ++bar) {
+        if ((wait_mask & ~nonzero & (1u << bar)) != 0 && counters[bar] != 0) {
+            throw_issue_panic(site, "depbar wait on sb" + std::to_string(bar) +
+                " ran before the previous cycle's raise became visible (counter=" +
+                std::to_string(counters[bar]) + "; stall >= " + std::to_string(depbar_raise_to_wait) +
+                " is required between an adjacent raise and wait)");
+        }
+    }
+}
 
 void Sanitizer::record_reg_ready(uint32_t warp, uint32_t reg, uint64_t visible_cycle) {
     warps_.at(warp).ready_cycle[reg] = visible_cycle;

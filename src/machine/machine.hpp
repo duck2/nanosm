@@ -446,6 +446,8 @@ public:
     [[nodiscard]] bool depbar_nonzero(uint32_t warp, uint8_t bar) const {
         return (depbar_nonzero_.cur().at(warp) >> bar & 1u) != 0;
     }
+    // Test seam (between ticks): overwrite one word in instruction memory, bypassing load checks.
+    void poke_instruction_word(std::size_t index, uint64_t word) { instruction_memory_.poke(0, index, 0, word); }
     // Test seams (Q, between ticks): the owner of the load buffer (0) or the store buffer (1)
     // (an LSU command id: the buffer holds its slot), its valid bits and their count.
     [[nodiscard]] std::optional<uint64_t> lsu_buffer_owner(uint32_t index) const {
@@ -2115,7 +2117,7 @@ private:
     Regs<DepbarCounters> depbar_{clocked_,Unit::issue, "depbar counters"};
     uint32_t depbar_counter_max_ = 0;
     // What issue tests for a wait mask: per warp slot one bit a counter. Made from the counters'
-    // Q and issue's own raise, never from a completion, so a clear is seen a cycle late
+    // Q alone, never from a raise or completion of the same cycle, so both are seen a cycle late
     // (drive_depbar).
     Regs<uint8_t> depbar_nonzero_{clocked_,Unit::issue, "depbar nonzero bits (what issue tests)"};
     // Issue's credits, one member per Credit, each at most its resource's capacity
@@ -2633,7 +2635,7 @@ private:
     [[nodiscard]] const LaneWords& booked_operand(uint32_t warp, uint8_t reg, uint8_t cycle) const;
 
     // Depbars: completions are recorded as they happen. Issue tests the nonzero bits
-    // (depbar_nonzero_), which clear a cycle after the counter is zero.
+    // (depbar_nonzero_), which follow the counters a cycle behind on both raise and clear.
     void record_depbar_completion(Wires& w, uint32_t warp, uint8_t bar, const std::string& underflow);
     [[nodiscard]] uint32_t depbar_after_completions(const Wires& w, uint32_t warp, uint8_t bar) const;
     void admit_depbar(Wires& w, uint32_t warp, uint8_t bar);

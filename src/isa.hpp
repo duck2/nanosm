@@ -806,6 +806,19 @@ inline bool sets_depbar(Opcode opcode) {
     return opcode_info(opcode).sets_depbar;
 }
 
+// The depbar counters `instruction` raises when issued: its set_depbar (when sets_depbar)
+// and its read_depbar (when has_read_depbar_field and named).
+inline uint8_t depbar_raise_mask(const Instruction& instruction) {
+    uint8_t mask = 0;
+    if (sets_depbar(instruction.opcode) && instruction.control.set_depbar < 6) {
+        mask = static_cast<uint8_t>(mask | (1u << instruction.control.set_depbar));
+    }
+    if (has_read_depbar_field(instruction.opcode) && instruction.control.read_depbar < 6) {
+        mask = static_cast<uint8_t>(mask | (1u << instruction.control.read_depbar));
+    }
+    return mask;
+}
+
 // The instructions that use the divergence stack: refused by qtxc, the assembler and kernel
 // load when the profile has none (core.divergence_stack_entries = 0).
 inline bool uses_divergence_stack(const Instruction& instruction) {

@@ -84,8 +84,8 @@ Kernel load_hex(std::string_view source);
 Kernel load_hex_file(const std::string& path);
 void validate_kernel(const Kernel& kernel);
 // Kernel load: the profile has a unit for every instruction, every instruction passes the rules
-// of checks.cpp (check_rules) and every uniform register named is below the profile's
-// urf.registers, else a SimError.
+// of checks.cpp (check_rules), every uniform register named is below the profile's
+// urf.registers, and every adjacent depbar raise + wait carries stall >= 2, else a SimError.
 void check_kernel(const Kernel& kernel, const DeviceProfile& profile);
 // Kernel load and assembly: `.warps`, sections, and `.flag` fit the profile and match
 // launch_block.
@@ -95,7 +95,8 @@ Kernel compile_and_assemble(std::string_view source, const DeviceProfile& profil
 Kernel compile_and_assemble_file(const std::string& path, const DeviceProfile& profile);
 
 // Hand assembly: raises each stall to what the kernel's fixed-latency register and predicate
-// dependencies need under `profile` (src/timing.hpp). Depbars and waits stay the author's.
+// dependencies and adjacent depbar raises need under `profile` (src/timing.hpp). Depbars and
+// waits stay the author's.
 Kernel schedule_fixed_stalls(Kernel kernel, const DeviceProfile& profile);
 
 } // namespace nanosm
