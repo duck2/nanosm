@@ -27,8 +27,9 @@ enum class WarpState : uint8_t {
     structural,
     shmem_queue,  // a shared-memory instruction whose queue is full
     shmem_order,  // a shmem access ordered behind the warp's own unserviced access
-    // The warp has no instruction to offer issue: its instruction FIFO is empty, or its branch
-    // has not resolved. Instruction supply, not a dependency or resource wait.
+    // The warp has no instruction to offer issue: its instruction FIFO is empty, its head just
+    // landed into an empty FIFO, or its branch has not resolved. Instruction supply, not a
+    // dependency or resource wait.
     no_instruction,
     halted,
     count,
@@ -195,13 +196,16 @@ struct TraceSummary {
     uint64_t sfu_ops = 0;
     uint64_t sfu_busy_cycles = 0;
     uint64_t sfu_unit_stalls = 0;
-    // The front end. fetches: instruction-memory reads, one packet each. fetches_discarded:
+    // The front end. fetches: instruction-memory reads, one instruction each. fetches_discarded:
     // fetched words that never issued. instruction_fifo_empty: every running warp's cycles with
     // an empty FIFO, whatever else it waits on (warp_cycles[no_instruction] counts a warp only
     // when no wait of its own comes first), so it is not a count of lost issues.
+    // instruction_just_landed: warp-cycles where issue waited on a word that just landed into an
+    // empty FIFO.
     uint64_t fetches = 0;
     uint64_t fetches_discarded = 0;
     uint64_t instruction_fifo_empty = 0;
+    uint64_t instruction_just_landed = 0;
     uint64_t timeline_events_dropped = 0;
 };
 
@@ -221,8 +225,9 @@ public:
     // and fetched words discarded without issuing.
     void fetch(uint64_t cycle, uint32_t warp, uint32_t pc);
     void fetches_discarded(uint64_t words) { summary_.fetches_discarded += words; }
-    // This cycle's running warps with an empty instruction FIFO.
+    // This cycle's running warps with an empty instruction FIFO, or held by strict landing at issue.
     void instruction_fifo_empty(uint64_t warps) { summary_.instruction_fifo_empty += warps; }
+    void instruction_just_landed(uint64_t warps) { summary_.instruction_just_landed += warps; }
     void rf_read(uint64_t cycle, uint32_t warp, uint8_t reg, uint32_t bank);
     // Debug only: a write presented at the RF write port. `cycle` is the presentation, not the
     // cycle the write lands or is visible (src/timing.hpp).

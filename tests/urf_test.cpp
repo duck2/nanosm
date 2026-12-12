@@ -140,11 +140,8 @@ TEST(Urf, write_and_read_timing) {
             require(found != issues.end(), "warp " + std::to_string(warp) + " did not issue it");
             return found->cycle;
         };
-        // Cycles each warp's uaddi waits for the issue slot.
-        const std::array<uint64_t, 4> late{1, 1, 1, 1};
-        require_eq(of_warp(uaddis), of_warp(usreads) + 6 + late[warp],
-            "warp " + std::to_string(warp) + ": the dependent uniform reader's issue (L + Wu after its writer, "
-            "and its wait for the issue slot)",
+        require_eq(of_warp(uaddis), of_warp(usreads) + 6,
+            "warp " + std::to_string(warp) + ": the dependent uniform reader's issue",
             issue_log(machine));
         require(machine.read_ureg(warp, 1) == warp + 10, "uaddi read its source too early");
     }

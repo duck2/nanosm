@@ -216,7 +216,7 @@ TEST(Machine, optional_profile_fields) {
     check_optional_field("tma", "store_sector_registers", 1, &P::tma_store_sector_registers, 1, 64);
     check_optional_field("tma", "walker_start_cycles", 2, &P::tma_walker_start_cycles, 0, 8);
     check_optional_field("core", "warps", 16, &P::core_warps, 1, 64);
-    check_optional_field("core", "instruction_buffer_packets", 2, &P::core_instruction_buffer_packets, 1, 16);
+    check_optional_field("core", "instruction_buffer_entries", 4, &P::core_instruction_buffer_entries, 1, 16);
     check_optional_field("core", "divergence_stack_entries", 8, &P::core_divergence_stack_entries, 0, 64);
     check_optional_field("core", "launch_flags", 4, &P::core_launch_flags, 1, 6);
 }

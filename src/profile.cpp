@@ -92,7 +92,7 @@ json profile_json(const DeviceProfile& p) {
             {"alu_latency_cycles", p.timing.alu},
             {"fadd_latency_cycles", p.timing.fadd},
             {"warps", p.core_warps},
-            {"instruction_buffer_packets", p.core_instruction_buffer_packets},
+            {"instruction_buffer_entries", p.core_instruction_buffer_entries},
             {"divergence_stack_entries", p.core_divergence_stack_entries},
             {"launch_flags", p.core_launch_flags},
         }},
@@ -250,7 +250,7 @@ void validate_device_profile(const DeviceProfile& p) {
     within("rf banks", p.rf_banks, limits::rf_banks);
     within("shmem banks", p.shmem_banks, limits::shmem_banks);
     within("gmem sector_bytes", p.gmem_sector_bytes, limits::sector_bytes);
-    within("core instruction_buffer_packets", p.core_instruction_buffer_packets, limits::instruction_buffer_packets);
+    within("core instruction_buffer_entries", p.core_instruction_buffer_entries, limits::instruction_buffer_entries);
     within("mma queue_commands", p.mma_queue_commands, limits::mma_queue_commands);
     within("tma queue_commands", p.tma_queue_commands, limits::tma_queue_commands);
     within("lsu active_commands", p.lsu_active_commands, limits::lsu_active_commands);
@@ -258,8 +258,8 @@ void validate_device_profile(const DeviceProfile& p) {
     within("mma core_m x core_n", uint64_t{p.mma_core_m} * p.mma_core_n, limits::mma_block);
     within("mma core_m x core_k", uint64_t{p.mma_core_m} * p.mma_core_k, limits::mma_block);
     within("mma core_n x core_k", uint64_t{p.mma_core_n} * p.mma_core_k, limits::mma_block);
-    if (p.core_instruction_buffer_packets == 0 || p.core_instruction_buffer_packets > 16) {
-        throw ProfileError("device profile: core instruction_buffer_packets must be in 1..16");
+    if (p.core_instruction_buffer_entries == 0 || p.core_instruction_buffer_entries > 16) {
+        throw ProfileError("device profile: core instruction_buffer_entries must be in 1..16");
     }
     if (p.core_launch_flags == 0 || p.core_launch_flags > 6) {
         throw ProfileError("device profile: core launch_flags must be in 1..6 (a warp has six depbars; the "
@@ -565,7 +565,7 @@ DeviceProfile parse_device_profile(std::string_view source) {
     p.timing.alu = field<uint8_t>(core, "alu_latency_cycles");
     p.timing.fadd = field<uint8_t>(core, "fadd_latency_cycles");
     optional_field(core, "core", "warps", 1, 64, p.core_warps);
-    optional_field(core, "core", "instruction_buffer_packets", 1, 16, p.core_instruction_buffer_packets);
+    optional_field(core, "core", "instruction_buffer_entries", 1, 16, p.core_instruction_buffer_entries);
     optional_field(core, "core", "divergence_stack_entries", 0, 64, p.core_divergence_stack_entries);
     optional_field(core, "core", "launch_flags", 1, 6, p.core_launch_flags);
     const auto& sfu = document.at("sfu");

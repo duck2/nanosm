@@ -114,7 +114,7 @@ inline std::optional<Credit> credit_for(IssueUnit unit) {
 
 // What issue asks of an instruction, from its word and the profile alone. Admission
 // (Machine::admission_refusal) decides from it and from registers, never from an operand's
-// value. Made once, as the instruction's packet lands (Machine::predecode).
+// value. Made once, as the instruction lands (Machine::predecode).
 struct IssuePlan {
     // The unit that takes it (src/isa.hpp's opcode table). none: no instruction, a word past
     // the kernel's last.
@@ -517,34 +517,32 @@ private:
         uint32_t id = 0;
     };
 
-    // A fetch packet: the two instruction words at an aligned 16-byte address, read together
-    // and decoded as they land.
-    using FetchPacket = std::array<BufferedInstruction, 2>;
-    // A warp's instruction buffer: its valid packets, head first (a few registers in a row,
+    // A warp's instruction buffer: its valid instructions, head first (a few registers in a row,
     // not a memory). Its next value is made in one calculation per warp (step_front_end).
     struct InstructionBuffer {
-        Bounded<FetchPacket, limits::instruction_buffer_packets> packets; // head first
-        [[nodiscard]] std::size_t size() const { return packets.size(); }
-        [[nodiscard]] bool empty() const { return packets.empty(); }
-        [[nodiscard]] const FetchPacket& head() const { return packets.front(); }
-        void pop_head() { packets.pop_front(); }
-        void append(const FetchPacket& packet) { packets.push_back(packet); }
-        void flush() { packets.clear(); }
+        Bounded<BufferedInstruction, limits::instruction_buffer_entries> entries; // head first
+        [[nodiscard]] std::size_t size() const { return entries.size(); }
+        [[nodiscard]] bool empty() const { return entries.empty(); }
+        [[nodiscard]] const BufferedInstruction& head() const { return entries.front(); }
+        void pop_head() { entries.pop_front(); }
+        void append(const BufferedInstruction& entry) { entries.push_back(entry); }
+        void flush() { entries.clear(); }
         bool operator==(const InstructionBuffer&) const = default;
     };
-    // One warp slot's front end. The warp's next instruction is the head packet's word that pc
-    // names: pc bit 3 selects the half. While the warp runs, fetch_pc is pc rounded down to 16,
-    // plus 16 for each valid packet and for its read in flight (step_front_end checks it).
+    // One warp slot's front end. The warp's next instruction is the buffer's head, held one
+    // cycle when it landed into an empty buffer (landed). While the warp runs, fetch_pc is pc
+    // plus 8 for each buffered entry and for its read in flight (step_front_end checks it).
     struct WarpFrontEnd {
-        InstructionBuffer buffer;      // fetched packets, head first
+        InstructionBuffer buffer;      // fetched instructions, head first
         uint32_t pc = 0;               // the warp's next instruction
-        uint32_t fetch_pc = 0;         // the next packet to read (a multiple of 16)
+        uint32_t fetch_pc = 0;         // the next instruction to read (a multiple of 8)
+        bool landed = false;           // head landed into an empty buffer last cycle; holds issue one cycle
         bool halted = false;           // a halt was accepted, or the slot was not launched
         bool operator==(const WarpFrontEnd&) const = default;
     };
 
-    // The instruction memory's read in flight: the packet address it sampled, and the warp the
-    // packet is for. The packet is at the memory's output in the cycle this register holds it.
+    // The instruction memory's read in flight: the instruction address it sampled, and the warp
+    // it is for. The instruction is at the memory's output in the cycle this register holds it.
     struct FetchRead {
         uint32_t warp = 0;
         uint32_t pc = 0; // the address sampled
@@ -1763,15 +1761,15 @@ private:
         uint64_t lanes = 0;             // the group's active lanes: the words kept
     };
 
-    // The front end this cycle, all from Q: the fetch grant, the packet at the instruction
+    // The front end this cycle, all from Q: the fetch grant, the word at the instruction
     // memory's output, and the branch in the issue register resolved.
     struct FetchGrant {
         std::optional<uint32_t> warp; // granted now: the memory samples its fetch_pc at this edge
-        uint32_t pc = 0;              // the packet's address (a multiple of 16)
+        uint32_t pc = 0;              // the instruction's address (a multiple of 8)
     };
-    struct FetchedPacket {
+    struct FetchedInstruction {
         uint32_t warp = 0;
-        FetchPacket words{};          // the memory output, decoded
+        BufferedInstruction word{};   // the memory output, decoded
     };
     struct BranchResolution {
         uint32_t warp = 0;
@@ -1841,7 +1839,7 @@ private:
     struct Wires {
         // The front end, from Q only.
         FetchGrant fetch;
-        std::optional<FetchedPacket> fetched;
+        std::optional<FetchedInstruction> fetched;
         std::optional<BranchResolution> branch;
         // The divergence stack memory's output now: a pop's read of the new top, for its warp's
         // top copy (warp, entry).
@@ -2082,16 +2080,16 @@ private:
             "the divergence stack memory read register (in the open)",
             "the issue register's branch (a push; in the open)");
     }
-    // The instruction memory: the kernel's words, two to a row (a fetch packet), loaded by the
+    // The instruction memory: the kernel's words, one 64-bit instruction per row, loaded by the
     // host before the first cycle and never written. One read port, its address in fetch_read_.
     // Its size is the kernel's: the profile has none.
     Memory<uint64_t> instruction_memory_{clocked_,Unit::front_end, "instruction memory"};
     [[nodiscard]] MemoryShape instruction_memory_shape() const {
-        return MemoryShape{1, (kernel_.words.size() + 1) / 2, 2, 128, 1, 0, instruction_read_cycles,
+        return MemoryShape{1, kernel_.words.size(), 1, 64, 1, 0, instruction_read_cycles,
             SameCycle::read_only};
     }
     [[nodiscard]] BlackBoxDeclaration instruction_memory_black_box() const {
-        return memory_blackbox(instruction_memory_, "a fetch's packet the next cycle",
+        return memory_blackbox(instruction_memory_, "a fetch's instruction word the next cycle",
             "the instruction memory read register (in the open)", "");
     }
 
@@ -2352,7 +2350,7 @@ private:
 
     // ---- the front end, from Q only: fetch, the memory output, the branch ----
     [[nodiscard]] FetchGrant decide_fetch() const;
-    [[nodiscard]] std::optional<FetchedPacket> instruction_memory_output();
+    [[nodiscard]] std::optional<FetchedInstruction> instruction_memory_output();
     // The decoder at the memory's output: one word's buffer entry, from the word and the profile.
     [[nodiscard]] BufferedInstruction predecode(uint64_t word) const;
     [[nodiscard]] std::optional<BranchResolution> resolve_branch() const;

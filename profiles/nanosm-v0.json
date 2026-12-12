@@ -59,7 +59,7 @@
     "alu_latency_cycles": 1,
     "fadd_latency_cycles": 4,
     "warps": 16,
-    "instruction_buffer_packets": 2,
+    "instruction_buffer_entries": 4,
     "divergence_stack_entries": 8,
     "launch_flags": 4
   },

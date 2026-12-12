@@ -79,7 +79,7 @@ int main() {
         auto handle = create("halt\n", state, NANOSM_TRACE_TIMELINE, 1000);
         require(handle != NANOSM_INVALID_HANDLE, "C API could not create qtx session");
         require(nanosm_session_run(handle, 100) == NANOSM_OK, "C API run failed");
-        require(nanosm_session_cycle(handle) == 3, "halt kernel took the wrong cycle count");
+        require(nanosm_session_cycle(handle) == 5, "halt kernel took the wrong cycle count");
         require(get_string(nanosm_session_summary, handle).find("instructions issued") != std::string::npos,
             "C API summary is missing");
         require(get_string(nanosm_session_trace_json, handle).find("traceEvents") != std::string::npos,

@@ -698,7 +698,8 @@ std::string TraceRecorder::summary_text() const {
         << " discarded=" << summary_.fetches_discarded
         << " waiting_for_instruction="
         << summary_.warp_cycles[static_cast<std::size_t>(WarpState::no_instruction)]
-        << " fifo_empty=" << summary_.instruction_fifo_empty << '\n';
+        << " fifo_empty=" << summary_.instruction_fifo_empty
+        << " just_landed=" << summary_.instruction_just_landed << '\n';
     if (truncated()) out << "timeline events dropped        " << summary_.timeline_events_dropped << '\n';
     return out.str();
 }

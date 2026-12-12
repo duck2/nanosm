@@ -145,6 +145,7 @@ void Machine::decide_issue(Wires& w) {
         if (!front_end[warp].halted && front_end[warp].buffer.empty()) ++fifo_empty;
     }
     trace_->instruction_fifo_empty(fifo_empty);
+    uint64_t just_landed = 0;
     // The scan tries the warp that issued last, then every other warp from the
     // highest-numbered down. It keeps going past the winner (for the trace).
     const auto last = last_issued_.cur();
@@ -181,6 +182,11 @@ void Machine::decide_issue(Wires& w) {
             states[index] = {WarpState::no_instruction, "instruction FIFO empty"};
             continue;
         }
+        if (front_end[index].landed) {
+            states[index] = {WarpState::no_instruction, "instruction just landed"};
+            ++just_landed;
+            continue;
+        }
         if (issued) {
             states[index] = {WarpState::not_examined, {}};
             continue;
@@ -193,6 +199,7 @@ void Machine::decide_issue(Wires& w) {
         }
         states[index] = {attempt.state, attempt.reason};
     }
+    if (just_landed != 0) trace_->instruction_just_landed(just_landed);
 
     if (!issued) {
         const auto draining = std::all_of(front_end.begin(), front_end.end(), [](const WarpFrontEnd& warp) {

@@ -25,9 +25,8 @@ struct DeviceProfile {
     uint32_t rf_banks = 0;
     // Warp slots (core.warps). A launch may not ask for more warps.
     uint32_t core_warps = 16;
-    // Entries of each warp's instruction buffer, in fetch packets
-    // (core.instruction_buffer_packets). A packet is two instruction words.
-    uint32_t core_instruction_buffer_packets = 2;
+    // Entries of each warp's instruction buffer, in instructions (core.instruction_buffer_entries).
+    uint32_t core_instruction_buffer_entries = 4;
     // Entries of each warp's divergence stack (core.divergence_stack_entries). 0 means no
     // stack: a kernel with ssy, sync or a predicated bra is refused.
     uint32_t core_divergence_stack_entries = 8;

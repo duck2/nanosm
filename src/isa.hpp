@@ -244,7 +244,7 @@ inline constexpr uint32_t isa_revision = 5;
     X(usetpi_gt_s32,             0xa4, "usetp.gt.s32",           uniform_compare_imm, uniform,      1, no,  gt_s) \
     X(usetpi_ge_s32,             0xa5, "usetp.ge.s32",           uniform_compare_imm, uniform,      1, no,  ge_s) \
     /* Only its control fields act (a wait mask holds it, a stall delays the next issue). Not */ \
-    /* 0x00: a fetch past the kernel's end fills its packet with zero words. */ \
+    /* 0x00: a fetch past the kernel's end reads zero words. */ \
     X(nop,                       0xfe, "nop",                    no_operands,         nop,          1, no,  none) \
     X(halt,                      0xff, "halt",                   no_operands,         halt,         1, no,  none)
 

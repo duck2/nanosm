@@ -437,13 +437,13 @@ TEST(Shmem, a_read_and_a_write_same_cycle) {
         usread ur15, WARP_ID
         ur2r r29, ur15
         sread r0, LANE_ID
+        mov r5, 0x44
         shli r0, r0, 6
         setp.ne.u32 p0, r29, 0
         @p0 bra.uni writer
         lds r3, [r0]
         halt
     writer:
-        mov r5, 0x44
         sts [r0 + 32], r5
         halt
     )", profile), 2);
@@ -452,9 +452,9 @@ TEST(Shmem, a_read_and_a_write_same_cycle) {
     for (const auto& grant : grants_of(*machine, "A-read")) read_cycles.insert(grant.cycle);
     uint32_t together = 0;
     for (const auto& grant : grants_of(*machine, "A-write")) together += read_cycles.contains(grant.cycle) ? 1 : 0;
-    const auto apart = 1 + nanosm::branch_taken_interval + alu_distance(profile);
-    require_eq(issued_at(*machine, 9 * 8).at(0), issued_at(*machine, 6 * 8).at(0) + apart,
-        "the sts's issue (1 + taken + alu_distance after the lds)", ":" + issue_log(*machine));
+    const auto apart = 3 + nanosm::branch_taken_interval;
+    require_eq(issued_at(*machine, 9 * 8).at(0), issued_at(*machine, 7 * 8).at(0) + apart,
+        "the sts's issue after the lds", ":" + issue_log(*machine));
     require_eq(read_cycles.size(), 16, "A-read grant cycles");
     require_eq(together, 16 - apart, "cycles both A-read and A-write granted");
     require_lanes(*machine, 3, [](uint32_t lane) { return 0x100 + 16 * lane; }, "the load's words");
@@ -681,7 +681,7 @@ TEST(ShmemSlow, stale_probe_after_wake) {
     const auto program = [](uint32_t warp1_stall) {
         return by_warp("w1", "p1") + R"(
             umov ur4, 4096
-            mov r9, 0
+            mov r9, 0 {pred=PT, stall=12, set=-, wait=-}
             mbar.try_wait p0, [ur4], 0
             bra.uni w0done {pred=!p0, stall=0, set=-, wait=-}
             mov r9, 1

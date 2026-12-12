@@ -24,8 +24,9 @@ inline constexpr uint32_t issue_register_stages = 1;
 // The instruction memory's read, in cycles (fixed, not a profile field).
 inline constexpr uint32_t instruction_read_cycles = 1;
 
-// A fetch's grant to the first cycle its packet can issue.
-inline constexpr uint32_t fetch_to_issue = instruction_read_cycles + 1;
+// A fetch's grant to the first cycle its instruction can issue: the memory read, the landing
+// cycle into an empty buffer, and the cycle it becomes readable.
+inline constexpr uint32_t fetch_to_issue = instruction_read_cycles + 2;
 
 // Accepted issue to the branch's resolve: its predicate is sampled, its next pc is chosen.
 inline constexpr uint32_t issue_to_branch_resolve = issue_register_stages;

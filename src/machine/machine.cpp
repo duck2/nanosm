@@ -236,7 +236,7 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         divergence_stack_.build(divergence_stack_shape());
         instruction_memory_.build(instruction_memory_shape());
         for (std::size_t word = 0; word < kernel_.words.size(); ++word) {
-            instruction_memory_.poke(0, word / 2, word % 2, kernel_.words[word]);
+            instruction_memory_.poke(0, word, 0, kernel_.words[word]);
         }
         // Per warp slot, launched or not (a slot not launched never counts).
         depbar_.build(config_.core_warps);
