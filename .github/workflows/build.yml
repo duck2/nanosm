@@ -90,10 +90,6 @@ jobs:
         run: |
           source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
           "$EMSDK_NODE" web/record-figure.mjs --check
-      - name: The tutorial's steps hold
-        run: |
-          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
-          "$EMSDK_NODE" web/tutorial/check.mjs
       - name: Keep the module for the pages job
         uses: actions/upload-artifact@v7
         with:
@@ -157,7 +153,6 @@ jobs:
             web/launch/fa32.mjs web/launch/fa32_loop.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm \
             profiles/nanosm-v0.json kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx \
             kernels/fa32.qtx kernels/fa32_loop.qtx \
-            web/tutorial/qtx.qtx web/tutorial/qtx.mjs web/tutorial/qtx.steps.mjs web/tutorial/qtx.txt \
             _site/playground/
           cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
           cp third_party/nlohmann/LICENSE.MIT _site/playground/licenses/nlohmann-json-LICENSE.txt
@@ -172,6 +167,7 @@ jobs:
           grep -q "href=\"$GITHUB_SHA/playground.css\"" _site/playground/index.html
           grep -q "src=\"$GITHUB_SHA/main.mjs\"" _site/playground/index.html
           for src in design.md docs/*.md; do
+            case "$src" in docs/web.md) continue ;; esac
             pandoc "$src" -f gfm --toc --no-highlight --template web/docs-template.html \
               --lua-filter web/docs-filter.lua -o "_site/docs/$(basename "$src" .md).html"
           done

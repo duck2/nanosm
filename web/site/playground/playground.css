@@ -19,8 +19,10 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
 .app > input { position: absolute; opacity: 0; pointer-events: none; }
 
 /* the dock's height is a share of the window, and the editor and kernel.asm share what the
-   left pane leaves: all three until the visitor drags a divider (main.mjs sets the variables) */
-.app { display: grid; height: 100vh; grid-template-rows: 42px minmax(0, 1fr) var(--dock, 30vh);
+   left pane leaves: all three until the visitor drags a divider (panes.mjs sets the variables).
+   The height is in dvh: on a phone vh is the height with the address bar hidden, so the
+   bottom bar would sit under the bar (the vh is for a browser without dvh) */
+.app { display: grid; height: 100vh; height: 100dvh; grid-template-rows: 42px minmax(0, 1fr) var(--dock, 30vh);
        grid-template-columns: auto minmax(0, var(--centre, 1fr)) minmax(0, var(--right, 1fr)); }
 
 /* top bar: site chrome only. The name at one end, the links and the theme key at the other */
@@ -29,7 +31,6 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
 
 /* keys */
 .key { height: 24px; padding: 0 14px; font-size: var(--s-label); }
-.key.small { height: 20px; padding: 0 7px; }
 .key.go { height: 26px; padding: 0 18px; gap: 7px; }   /* Run's icon (main.mjs) before its word */
 
 /* panes and tetick's cut-corner tabs: open at the bottom, the active one joins its panel
@@ -67,22 +68,6 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
 .plist li { padding: 5px 8px; border: 1px dashed var(--ink2); color: var(--ink2); margin-bottom: 6px; }
 .plist li.on { border: 1px solid var(--ink); color: var(--ink); background: var(--paper2); font-weight: var(--strong); }
 .plist li[data-problem]:not(.on) { cursor: pointer; }   /* a live problem (main.mjs); an inert one keeps the arrow */
-.plist li .ic { vertical-align: -1px; margin-right: 5px; }   /* a tutorial done: the Result tab's tick */
-/* a group's heading over its list (Tutorials, Sandbox): a label, set as a tutorial's step
-   title is (the body's size, the heavy weight), with the list's gap before the next group */
-.left .pgroup { margin: 0 0 6px; font-size: var(--s-body); line-height: 1.55; font-weight: var(--strong); }
-.plist + .pgroup { margin-top: 14px; }
-/* a tutorial's steps (steps.mjs): the name with "Start over" (a small key) beside it, then
-   each step under a 1px ink rule, its title in the body's size and the heavy
-   weight, the Result tab's tick before a step done; code as the docs set it (docs.css) */
-.stephead { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
-.stephead .key { flex: none; }
-.steps { margin: 0; padding: 0; list-style: none; }
-.steps li { border-top: 1px solid var(--ink); padding-top: 10px; }
-.left .steps h3 { margin: 0 0 8px; font-size: var(--s-body); line-height: 1.55; font-weight: var(--strong); }
-.steps h3 .ic { vertical-align: -1px; margin-right: 5px; }
-.steps code { font-family: var(--mono); font-variation-settings: var(--mono-axes); padding: 0 3px; background: var(--paper2);
-              font-size: .87em; white-space: nowrap; }
 .rail { display: none; flex: 1; flex-direction: column; align-items: center; padding-top: 10px; background: var(--paper2); cursor: pointer; }
 .rail span { writing-mode: vertical-rl; font-weight: var(--strong); font-size: var(--s-label); background: var(--paper); border: 1px solid var(--ink); padding: 8px 3px; }
 

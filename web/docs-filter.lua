@@ -5,7 +5,8 @@
 
 -- The pages: name, title. The page <name> is built from design.md or docs/<name>.md
 -- (either place) as <name>.html in _site/docs/. The template's page list names them
--- again, by hand.
+-- again, by hand. docs/web.md is not a page: the build skips it, and a link to it goes
+-- to GitHub.
 local pages = {
   { 'design',      'Design' },
   { 'qtx',         'QTX' },
@@ -13,7 +14,6 @@ local pages = {
   { 'isa',         'ISA' },
   { 'tensor-core', 'Tensor core' },
   { 'profile',     'Profile' },
-  { 'web',         'WebAssembly' },
 }
 local github = 'https://github.com/duck2/nanosm/blob/master/'
 local readme = 'https://github.com/duck2/nanosm#readme'

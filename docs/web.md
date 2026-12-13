@@ -58,14 +58,6 @@ takes the Python launch's `--blocks N` (default 16, 1,024 keys), `--case rising|
 `web/launch/fa32.mjs`. `NANOSM_WASM`
 names another `nanosm_wasm.mjs`; the default is the one in `build_wasm/`.
 
-The playground's tutorial (below) has a check of its own, with no Python twin:
-
-    node web/tutorial/check.mjs
-
-For each step it applies a known good edit to the kernel as the steps before left it, runs
-it, and requires that the step's check holds after the edit and did not hold before it,
-one line a step.
-
 ## web/nanosm.mjs
 
 It has no dependencies and no file access: callers pass text and bytes in, and write
@@ -131,7 +123,7 @@ It is a GitHub Pages project page at https://duck2.github.io/nanosm/, deployed b
 
 ### The docs
 
-`design.md` and the six files in `docs/` are pages of the site too, built by pandoc
+`design.md` and the files in `docs/` but this one are pages of the site too, built by pandoc
 (3.1.3, the version Ubuntu 24.04 installs from apt) from three files:
 
 - `web/docs-template.html`: the page. The landing page's top bar, then a pane with the
@@ -158,12 +150,12 @@ in a POSIX shell (WSL on Windows):
     cp web/nanosm.mjs web/launch/vadd.mjs web/launch/pipeline_tma.mjs web/launch/matmul.mjs \
       web/launch/fa32.mjs web/launch/fa32_loop.mjs build_wasm/nanosm_wasm.mjs build_wasm/nanosm_wasm.wasm profiles/nanosm-v0.json \
       kernels/vadd.qtx kernels/pipeline_tma.qtx docs/examples/tensor-core/matmul.qtx kernels/fa32.qtx kernels/fa32_loop.qtx \
-      web/tutorial/qtx.qtx web/tutorial/qtx.mjs web/tutorial/qtx.steps.mjs web/tutorial/qtx.txt \
       _site/playground/
     cp LICENSE _site/playground/licenses/nanosm-LICENSE.txt
     cp third_party/nlohmann/LICENSE.MIT _site/playground/licenses/nlohmann-json-LICENSE.txt
     cp third_party/tcgen05-LICENSE _site/playground/licenses/tcgen05-LICENSE.txt
     for src in design.md docs/*.md; do
+      case "$src" in docs/web.md) continue ;; esac
       pandoc "$src" -f gfm --toc --no-highlight --template web/docs-template.html \
         --lua-filter web/docs-filter.lua -o "_site/docs/$(basename "$src" .md).html"
     done
@@ -187,44 +179,22 @@ that is not in it), and add its entry to the list in `web/docs-template.html`.
 
 ### The playground
 
-A tutorial's texts are a plain text file, one a tutorial (`web/tutorial/qtx.txt`): steps
-separated by a line of `---`; in a step the first line is its title and the rest is
-paragraphs separated by blank lines; `backticks` mark code. Nothing else is markup.
-
 `web/site/playground/` is a page where a visitor edits a kernel and its launch, runs them
-and sees the cycles, the scheduled assembly and a timeline from the run's trace. Six
-problems so far, in two groups of the list. Tutorials: "1. QTX". Sandbox: the five kernels
-with a JavaScript launch: vector add, the TMA pipeline, the tensor core matmul (Small
-matmul), FlashAttention (`kernels/fa32.qtx`) and FlashAttention over 16 blocks of 64 keys
-(`kernels/fa32_loop.qtx`). The left pane opens on its Problems tab, and the page runs its
-problem's kernel as soon as it opens. Picking a problem loads its kernel, launch and
-description and runs them as they stand; a tutorial waits for Run instead, and brings its
-Description (its steps) forward in the left pane. A visitor's edits to each problem are kept
-while the page stays open. The address names the problem: `playground/#qtx`,
-`#vector-add`, `#tma-pipeline`, `#small-matmul`, `#flash-attention`,
+and sees the cycles, the scheduled assembly and a timeline from the run's trace. Five
+problems so far, the five kernels with a JavaScript launch: vector add, the TMA pipeline,
+the tensor core matmul (Small matmul), FlashAttention (`kernels/fa32.qtx`) and
+FlashAttention over 16 blocks of 64 keys (`kernels/fa32_loop.qtx`). The left pane opens on
+its Problems tab, and the page runs its problem's kernel as soon as it opens. Picking a
+problem loads its kernel, launch and description and runs them as they stand. A visitor's
+edits to each problem are kept while the page stays open. The address names the problem:
+`playground/#vector-add`, `#tma-pipeline`, `#small-matmul`, `#flash-attention`,
 `#flash-attention-1024` (no name, or one it does not know: Small matmul); picking one
 writes its name there without a new history entry.
-
-A tutorial has steps. Its Description shows the steps done, each ticked, and the current
-one under them. Every Run that finishes is checked against the current step; the check's
-row joins the Result tab's checks, and when it holds the step is ticked and the next one
-shown, and when it does not the Result tab says why. With every step done the problem's
-name in the list is ticked. The count done and the tutorial's kernel.qtx as the visitor
-left it (kept on every Run, when another problem is picked and when the page goes away)
-are kept in the browser's localStorage (the page works without it), so that after a reload
-the ticks and the kernel still agree. "Start over" sets the count to none and puts the
-kernel back as it started, and keeps neither.
-Tutorial 1 is in `web/tutorial/`: its kernel `qtx.qtx`, its launch `qtx.mjs` (the contract
-below, and it also returns `outputs`, the sixteen words it read back), its steps' checks
-`qtx.steps.mjs` (each a function of what the run produced; with each, the known good edit
-that `check.mjs` applies) and its texts `qtx.txt`. The checks are not in launch.js, which
-the visitor edits.
 
 Plain ES modules, no framework and no build step:
 
 - `index.html` and `playground.css` (on top of `../style.css`).
 - `main.mjs`: the page; `editor.mjs`: the two editors; `asm.mjs`: kernel.asm;
-  `steps.mjs`: a tutorial's texts read and drawn;
   `timeline.mjs`: the timeline; `trace.mjs`: the trace cut down to the timeline's rows;
   `panes.mjs`: the dividers a visitor drags (the sizes are kept in the browser's
   localStorage, and the page works without it).
@@ -239,8 +209,7 @@ WebAssembly module, the profile, and each problem's kernel and launch module
 (`kernels/vadd.qtx` and `web/launch/vadd.mjs`, `kernels/pipeline_tma.qtx` and
 `web/launch/pipeline_tma.mjs`, `docs/examples/tensor-core/matmul.qtx` and
 `web/launch/matmul.mjs`, `kernels/fa32.qtx` and `web/launch/fa32.mjs`,
-`kernels/fa32_loop.qtx` and `web/launch/fa32_loop.mjs`), and the
-tutorial's four files. The page loads
+`kernels/fa32_loop.qtx` and `web/launch/fa32_loop.mjs`). The page loads
 nothing from another origin; "View in Perfetto"
 opens https://ui.perfetto.dev and hands it the trace.
 

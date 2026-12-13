@@ -87,13 +87,7 @@
     <div class="body">
       <div class="b-prob">
         <!-- a problem with data-problem is live (main.mjs loads it), one without is inert;
-             data-problem is its name in the address (playground/#flash-attention). Each
-             group's heading is a label over its list, not a problem -->
-        <h3 class="pgroup">Tutorials</h3>
-        <ul class="plist">
-          <li data-problem="qtx">1. QTX</li>
-        </ul>
-        <h3 class="pgroup">Sandbox</h3>
+             data-problem is its name in the address (playground/#flash-attention) -->
         <ul class="plist">
           <li data-problem="vector-add">Vector add</li>
           <li data-problem="tma-pipeline">TMA pipeline</li>
@@ -103,11 +97,6 @@
         </ul>
       </div>
       <div class="b-desc">
-        <!-- a tutorial problem: main.mjs draws its steps (steps.mjs) into the list -->
-        <div data-problem="qtx" hidden>
-          <div class="stephead"><h2>QTX</h2><button class="key small over">Start over</button></div>
-          <ol class="steps"></ol>
-        </div>
         <div data-problem="vector-add" hidden>
           <h2>Vector add</h2>
           <p>Add two vectors of 8,192 floats and store the sum.</p>

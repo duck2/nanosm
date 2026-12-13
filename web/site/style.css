@@ -108,6 +108,7 @@ html[data-theme="dark"] .mascot img, html:has(#theme:checked) .mascot img {
 .tab::before { left: 1px; top: 0; height: 10px; border: 1px solid var(--ink); border-width: 1px 1px 0 0;
                transform: skew(45deg); transform-origin: right bottom; }
 .tab::after { bottom: 0; height: 16px; border-right: 1px solid var(--ink); transform: translateX(1px); }
+a.tab { text-decoration: none; }   /* a tab that is a link: the figure's fa32.qtx */
 .tabs .aside { position: relative; align-self: center; margin-left: auto; padding: 0 6px; background: var(--paper2);
                font-size: var(--s-label); color: var(--ink2); white-space: nowrap; }
 
