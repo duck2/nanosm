@@ -41,13 +41,6 @@ const PROBLEMS = {
 // The problem the page opens on when the address names none.
 const OPENING = "small-matmul";
 
-await Promise.all(Object.values(PROBLEMS).map(async (problem) => {
-    const [shipped, launchText] = await Promise.all([text(problem.kernel), text(problem.launch)]);
-    problem.kernelState = kernelState(problem.start(shipped));
-    problem.launchState = launchState(launchText);
-    problem.lastPassed = null;   // the cycles of the problem's last run that passed
-}));
-
 // The problem the address names, or the opening one.
 const named = () => (Object.hasOwn(PROBLEMS, location.hash.slice(1)) ? location.hash.slice(1) : OPENING);
 
@@ -56,6 +49,15 @@ function showProblem(id) {
     for (const item of $$(".plist li")) item.classList.toggle("on", item.dataset.problem === id);
     for (const block of $$(".b-desc [data-problem]")) block.hidden = block.dataset.problem !== id;
 }
+// shown before the files load: a phone opens on the description
+showProblem(named());
+
+await Promise.all(Object.values(PROBLEMS).map(async (problem) => {
+    const [shipped, launchText] = await Promise.all([text(problem.kernel), text(problem.launch)]);
+    problem.kernelState = kernelState(problem.start(shipped));
+    problem.launchState = launchState(launchText);
+    problem.lastPassed = null;   // the cycles of the problem's last run that passed
+}));
 
 const OK_ICON = '<svg class="ic line ok" viewBox="0 0 12 12"><path d="M1.5 6.5 4.8 10l5.7-8" stroke-width="2.2"/></svg>';
 const NO_ICON = '<svg class="ic line" viewBox="0 0 12 12"><path d="M2.5 2.5l7 7M9.5 2.5l-7 7" stroke-width="2.2"/></svg>';

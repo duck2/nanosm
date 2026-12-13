@@ -184,7 +184,7 @@ and sees the cycles, the scheduled assembly and a timeline from the run's trace.
 problems so far, the five kernels with a JavaScript launch: vector add, the TMA pipeline,
 the tensor core matmul (Small matmul), FlashAttention (`kernels/fa32.qtx`) and
 FlashAttention over 16 blocks of 64 keys (`kernels/fa32_loop.qtx`). The left pane opens on
-its Problems tab, and the page runs its problem's kernel as soon as it opens. Picking a
+its Problems tab (on a phone, on its Description tab), and the page runs its problem's kernel as soon as it opens. Picking a
 problem loads its kernel, launch and description and runs them as they stand. A visitor's
 edits to each problem are kept while the page stays open. The address names the problem:
 `playground/#vector-add`, `#tma-pipeline`, `#small-matmul`, `#flash-attention`,

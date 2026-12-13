@@ -49,8 +49,12 @@
     });
   })();
   </script>
-  <input type="radio" name="p" id="p-prob"><input type="radio" name="p" id="p-kern" checked><input type="radio" name="p" id="p-asm">
+  <input type="radio" name="p" id="p-prob" checked><input type="radio" name="p" id="p-kern"><input type="radio" name="p" id="p-asm">
   <input type="radio" name="p" id="p-time"><input type="radio" name="p" id="p-res">
+  <script>
+  // a phone (playground.css's phone block) opens on the problem's description
+  if (matchMedia("(max-width: 700px)").matches) document.getElementById("l-desc").checked = true;
+  </script>
 
   <header class="top">
     <a class="brand" href="../">

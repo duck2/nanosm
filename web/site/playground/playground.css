@@ -136,7 +136,8 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
 .lane { position: relative; height: var(--lane, 20px); border: 1px solid var(--ink); background: var(--paper); overflow: hidden; }
 .lane .is { min-width: 1px; }   /* an issue narrower than a pixel is a pixel (style.css's lanes take 2) */
 .lane i b { display: inline; }
-/* drawn from the run's trace by timeline.mjs; pressed and drawn across, a span opens; twice, the whole run */
+/* drawn from the run's trace by timeline.mjs; pressed and drawn across, a span opens; twice, the whole run
+   (on a phone time runs down instead: the last media block) */
 .time { user-select: none; }
 .time .lanes { cursor: crosshair; }
 .axis { position: relative; height: 16px; font-size: var(--s-fig); color: var(--dim); }
@@ -255,16 +256,38 @@ svg.ic.line { fill: none; stroke: currentColor; stroke-width: 1.7; }
   #p-time:checked ~ .ptabs .t-ptime::before, #p-time:checked ~ .ptabs .t-ptime::after,
   #p-res:checked ~ .ptabs .t-pres::before, #p-res:checked ~ .ptabs .t-pres::after { background: var(--paper); }
 
-  /* timeline tab: the horizontal one, scrolling sideways in a box of its own (the mock's
-     vertical one is not built) */
+  /* timeline tab: time running down (timeline.mjs drawDown), the legend over a box that
+     scrolls down. The lanes' names stay over their columns while it scrolls */
   .dock .time, .dock .result, #d-res:checked ~ .dock .result { display: none; }
-  #p-time:checked ~ .dock .time { display: grid; flex: 1; min-height: 0; overflow: auto; align-content: start;
-                                  padding: 10px 10px 12px 0; scrollbar-width: thin; scrollbar-color: var(--dim) var(--paper); }
-  .time > span { padding-left: 10px; }
-  .time { grid-template-columns: 88px minmax(0, 1fr); }
-  .time > div:not(.legend) { min-width: 640px; }
-  .legend { gap: 10px; flex-wrap: wrap; }
+  #p-time:checked ~ .dock .time { display: flex; flex-direction: column; flex: 1; min-height: 0; overflow: hidden;
+                                  padding: 10px 10px 0 6px; }
+  .time > span { display: none; }   /* the desktop's empty cell beside the legend */
+  .legend { gap: 10px; flex-wrap: wrap; flex: none; margin: 0 0 8px 4px; }
   .legend .perfetto { display: inline-flex; margin-left: auto; }
+  .vscroll { flex: 1; min-height: 0; overflow-x: hidden; overflow-y: auto; padding-bottom: 12px;
+             scrollbar-width: thin; scrollbar-color: var(--dim) var(--paper); }
+  .vheads, .vgrid { display: grid; grid-template-columns: 42px repeat(var(--lanes), minmax(0, 1fr)); column-gap: 4px; }
+  .vheads { position: sticky; top: 0; z-index: 4; padding-bottom: 4px; background: var(--paper); align-items: end; }
+  .vheads span { font-size: var(--s-label); line-height: 1.2; color: var(--dim); text-align: center; }
+  .vheads.tall span { writing-mode: vertical-rl; justify-self: center; white-space: nowrap; }   /* timeline.mjs: too narrow */
+  .vgrid { position: relative; }
+  .vaxis, .vcol { position: relative; height: calc(var(--run) + 2px); }
+  .vcol { border: 1px solid var(--ink); background: var(--paper); overflow: hidden; }
+  .vcol i { position: absolute; left: 0; right: 0; display: flex; align-items: center; justify-content: center;
+            overflow: hidden; font-style: normal; }
+  .vcol .is { min-height: 1px; }   /* an issue shorter than a pixel is a pixel */
+  .vcol .is::after { content: none; }   /* style.css's dither of an issue is its own colour: no layer */
+  .vcol i b { position: relative; z-index: 1; padding: 0 3px; background: var(--paper); font-weight: normal;
+              font-size: var(--s-tiny); line-height: 12px; white-space: nowrap; }
+  .vaxis b { position: absolute; right: 2px; transform: translateY(-50%); font-size: var(--s-fig); font-weight: normal;
+             color: var(--dim); white-space: nowrap; }
+  /* the hair: a line across the axis and the columns, its cycle over the line's left end */
+  .vrule { position: absolute; left: 0; right: 0; height: 1px; background: var(--ink); z-index: 3; pointer-events: none; }
+  .vrule[hidden] { display: none; }
+  .vrule b { position: absolute; left: 0; bottom: 1px; padding: 0 3px; font-size: var(--s-fig); font-weight: var(--strong);
+             background: var(--paper); white-space: nowrap; }
+  .vrule.under b { bottom: auto; top: 1px; }
+  .vcol i b, .vaxis b, .vrule b { font-family: var(--mono); font-variation-settings: var(--mono-axes); }
   #p-res:checked ~ .dock .result { display: block; padding: 14px 16px 24px; overflow: auto; flex: 1; }
   .result table + table, .result table + .msg { margin-top: 12px; }
   .result .msg pre { padding: 8px 10px; font-size: var(--s-label); tab-size: 4; }

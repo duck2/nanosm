@@ -7,6 +7,10 @@
 // block wide enough carries its name. Every lane has one height: the pane's room under the
 // legend and above the axis, shared between the lanes, between a floor and a cap (below
 // the floor the pane scrolls); it follows the pane when the pane's size changes.
+// On a phone (playground.css's max-width 700px block) time runs down instead: the lanes are
+// columns under their names, the whole run is drawn, fitted to the pane's height unless that
+// is coarser than PHONE_SCALE cycles a pixel, and then at that scale in a box that scrolls
+// down. A finger scrolls it natively, a tap shows the hair, and no drag opens a span.
 
 import { emptyRows } from "./trace.mjs";
 
@@ -14,6 +18,9 @@ const LABEL_ROWS = 1;   // the legend's row comes first
 const EMPTY = emptyRows(1);
 const DRAWN = new Set(["is", "ho", "mv"]);   // trace.mjs's kinds that are drawn
 const LANE = [16, 40];                       // a lane's height in px, at least and at most
+const PHONE = matchMedia("(max-width: 700px)");   // the query of playground.css's phone block
+const PHONE_SCALE = 10;                      // the phone's coarsest scale, cycles a pixel
+const TAP = 10;                              // how far in px a finger may move and still tap
 
 function element(tag, className) {
     const node = document.createElement(tag);
@@ -31,6 +38,26 @@ function niceStep(range, count) {
 
 const number = (value) => Math.round(value).toLocaleString("en-US");
 
+// A row's drawn blocks between two cycles, at perCycle px a cycle, joined as the comment at
+// the top says.
+function blocks(row, from, to, perCycle) {
+    const joined = [];
+    for (const [start, end, kind, label] of row.items) {
+        if (!DRAWN.has(kind) || end <= from || start >= to) continue;
+        const left = Math.max(start, from), right = Math.min(end, to);
+        const last = joined.at(-1);
+        const near = last && last.kind === kind && (left - last.right) * perCycle < 1;
+        const thin = near && (last.right - last.left) * perCycle < 1 && (right - left) * perCycle < 1;
+        if (near && (last.label === label || thin)) {
+            last.right = Math.max(last.right, right);
+            if (last.label !== label) last.label = "";
+        } else {
+            joined.push({ left, right, kind, label });
+        }
+    }
+    return joined;
+}
+
 export class Timeline {
     constructor(container) {
         this.container = container;
@@ -39,19 +66,31 @@ export class Timeline {
         this.data = null;
         this.view = null;
         this.drag = null;
+        this.touch = null;       // on a phone, where a finger went down
+        this.ruleAt = null;      // on a phone, the hair's cycle
+        this.scrolled = 0;       // on a phone, how far down the run the box is scrolled
         new ResizeObserver(() => this.draw()).observe(container);
-        container.addEventListener("pointerdown", (event) => this.press(event));
-        container.addEventListener("pointermove", (event) => this.move(event));
-        container.addEventListener("pointerup", (event) => this.release(event));
-        container.addEventListener("pointercancel", () => { this.drag = null; this.showHair(null); });
-        container.addEventListener("pointerleave", () => this.showHair(null));
-        container.addEventListener("dblclick", () => { if (this.data) { this.view = [0, this.data.cycles]; this.draw(); } });
+        container.addEventListener("pointerdown", (event) => (PHONE.matches ? this.touchDown(event) : this.press(event)));
+        container.addEventListener("pointermove", (event) => (PHONE.matches ? this.hover(event) : this.move(event)));
+        container.addEventListener("pointerup", (event) => (PHONE.matches ? this.tap(event) : this.release(event)));
+        container.addEventListener("pointercancel", () => {
+            this.drag = null;
+            this.touch = null;   // the finger scrolled: the hair stays
+            if (!PHONE.matches) this.showHair(null);
+        });
+        container.addEventListener("pointerleave", (event) => {
+            if (!PHONE.matches) this.showHair(null);
+            else if (event.pointerType === "mouse") this.showRule(null);
+        });
+        container.addEventListener("dblclick", () => { if (this.data && !PHONE.matches) { this.view = [0, this.data.cycles]; this.draw(); } });
     }
 
     // data: { rows, cycles } or null (nothing to draw)
     show(data) {
         this.data = data;
         this.view = data ? [0, data.cycles] : null;
+        this.ruleAt = null;
+        this.scrolled = 0;
         // the legend names the kinds this run drew; before a run, Issue and Bus
         const kinds = data ? new Set(data.rows.flatMap((row) => row.items.map((item) => item[2]))) : new Set(["is", "mv"]);
         for (const swatch of this.legendRow.querySelectorAll("span > i")) {
@@ -130,7 +169,48 @@ export class Timeline {
         }));
     }
 
+    // On a phone: a finger down, the hair under a mouse, and a tap (a finger up near where
+    // it went down; one that scrolled was cancelled by the browser) puts the hair there.
+    touchDown(event) {
+        if (event.pointerType !== "mouse") this.touch = { x: event.clientX, y: event.clientY };
+    }
+
+    hover(event) {
+        if (event.pointerType === "mouse") this.showRule(this.cycleAtY(event.clientY));
+    }
+
+    tap(event) {
+        const touch = this.touch;
+        this.touch = null;
+        if (touch && Math.hypot(event.clientX - touch.x, event.clientY - touch.y) < TAP) {
+            this.showRule(this.cycleAtY(event.clientY));
+        }
+    }
+
+    // The cycle under a pointer's y, or null outside the columns. The run starts 1px down
+    // the grid, inside the columns' top edge.
+    cycleAtY(clientY) {
+        if (!this.rule || !this.data || this.run === 0) return null;
+        const y = clientY - this.columns.getBoundingClientRect().top - 1;
+        if (y < 0 || y > this.run) return null;
+        return y / this.run * this.data.cycles;
+    }
+
+    // The phone's hair: a line across the axis and the columns at a cycle, the cycle over its
+    // left end (under it at the very top).
+    showRule(cycle) {
+        this.ruleAt = cycle;
+        if (!this.rule) return;
+        this.rule.hidden = cycle === null;
+        if (cycle === null) return;
+        const top = 1 + cycle / this.data.cycles * this.run;
+        this.rule.style.top = `${top}px`;
+        this.rule.firstChild.textContent = number(cycle);
+        this.rule.classList.toggle("under", top < 16);
+    }
+
     draw() {
+        if (PHONE.matches) { this.drawDown(); return; }
         this.container.replaceChildren(...this.legend);
         this.axis = null;
         this.hair = null;
@@ -172,22 +252,8 @@ export class Timeline {
         const width = this.axis.getBoundingClientRect().width || 1;
         const perCycle = width / span;
         for (const [lane, row] of lanes) {
-            const blocks = [];
-            for (const [start, end, kind, label] of row.items) {
-                if (!DRAWN.has(kind) || end <= from || start >= to) continue;
-                const left = Math.max(start, from), right = Math.min(end, to);
-                const last = blocks.at(-1);
-                const near = last && last.kind === kind && (left - last.right) * perCycle < 1;
-                const thin = near && (last.right - last.left) * perCycle < 1 && (right - left) * perCycle < 1;
-                if (near && (last.label === label || thin)) {
-                    last.right = Math.max(last.right, right);
-                    if (last.label !== label) last.label = "";
-                } else {
-                    blocks.push({ left, right, kind, label });
-                }
-            }
             const parts = document.createDocumentFragment();
-            for (const block of blocks) {
+            for (const block of blocks(row, from, to, perCycle)) {
                 const item = element("i", block.kind);
                 item.style.left = `${(block.left - from) / span * 100}%`;
                 item.style.width = `${(block.right - block.left) / span * 100}%`;
@@ -214,5 +280,96 @@ export class Timeline {
             ticks.push(tick);
         }
         this.axis.replaceChildren(...ticks);
+    }
+
+    // The phone's run in px: the box's room under the names, or the run at PHONE_SCALE when
+    // that is longer. The columns' top and bottom edges are 1px each, outside the run.
+    runLength(scroll, heads) {
+        const style = getComputedStyle(scroll);
+        const room = scroll.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom) - heads.offsetHeight - 2;
+        return Math.max(0, Math.round(Math.max(room, (this.data ? this.data.cycles : 1) / PHONE_SCALE)));
+    }
+
+    // The phone's timeline: the lanes' names over their columns, then the axis and the
+    // columns, `run` px tall, in a box that scrolls down (the comment at the top says how tall).
+    drawDown() {
+        if (this.container.clientWidth === 0) return;   // the tab is hidden: drawn when it shows
+        // the same run drawn at this width and as long as it would be drawn now (a run longer
+        // than the pane is, whatever the pane's height, which a phone's address bar changes as
+        // it comes and goes): only the scroll comes back
+        const drawn = [this.data, this.container.clientWidth];
+        if (this.drawn && this.scroll?.parentNode === this.container && drawn.every((value, index) => value === this.drawn[index])
+            && this.runLength(this.scroll, this.heads) === this.run) {
+            this.scroll.scrollTop = this.scrolled;
+            return;
+        }
+        this.drawn = drawn;
+        this.axis = null;
+        this.hair = null;
+        const rows = this.data ? this.data.rows : EMPTY;
+        const cycles = this.data ? this.data.cycles : 1;
+        const scroll = element("div", "vscroll");
+        scroll.style.setProperty("--lanes", `${rows.length}`);
+        const heads = element("div", "vheads");
+        heads.append(element("span"), ...rows.map((row) => {
+            const name = element("span");
+            name.textContent = row.label;
+            return name;
+        }));
+        const grid = element("div", "vgrid");
+        const axis = element("div", "vaxis");
+        const columns = rows.map(() => element("div", "vcol"));
+        grid.append(axis, ...columns);
+        scroll.append(heads, grid);
+        this.container.replaceChildren(...this.legend, scroll);
+        this.scroll = scroll;
+        this.heads = heads;
+        this.columns = grid;
+        this.rule = null;
+        // names a column is too narrow for are all set on end
+        heads.classList.toggle("tall", [...heads.children].some((name) => name.scrollWidth > name.clientWidth));
+
+        this.run = this.runLength(scroll, heads);
+        grid.style.setProperty("--run", `${this.run}px`);
+        if (!this.data) return;
+        const perCycle = this.run / cycles;
+        const width = columns[0].clientWidth;
+
+        rows.forEach((row, index) => {
+            const parts = document.createDocumentFragment();
+            for (const block of blocks(row, 0, cycles, perCycle)) {
+                const item = element("i", block.kind);
+                const pixels = (block.right - block.left) * perCycle;
+                item.style.top = `${block.left * perCycle}px`;
+                item.style.height = `${pixels}px`;
+                if (block.label && pixels >= 14 && width >= block.label.length * 6.5 + 8) {
+                    const name = element("b");
+                    name.textContent = block.label;
+                    item.append(name);
+                }
+                parts.append(item);
+            }
+            columns[index].append(parts);
+        });
+
+        const step = niceStep(cycles, this.run / 100);
+        const ticks = [];
+        for (let value = 0; value <= cycles; value += step) {
+            const top = 1 + value * perCycle;
+            const tick = element("b");
+            tick.textContent = number(value);
+            tick.style.top = `${top}px`;
+            if (top < 8) tick.style.transform = "none";
+            else if (top > this.run - 6) tick.style.transform = "translateY(-100%)";
+            ticks.push(tick);
+        }
+        axis.replaceChildren(...ticks);
+
+        this.rule = element("div", "vrule");
+        this.rule.append(element("b"));
+        grid.append(this.rule);
+        this.showRule(this.ruleAt);
+        scroll.scrollTop = this.scrolled;
+        scroll.addEventListener("scroll", () => { this.scrolled = scroll.scrollTop; });
     }
 }
