@@ -81,25 +81,25 @@ export const TASKS = {
         id: "l2_76_gemm_add_relu",
         module: taskGemmAddRelu,
         baselinePath: join(BENCH_DIR, "tasks", "l2_76_gemm_add_relu", "baseline.qtx"),
-        baselineCycles: 74335,
+        baselineCycles: 74343,
     },
     l2_1_conv2d_relu_bias_add: {
         id: "l2_1_conv2d_relu_bias_add",
         module: taskConv2dReluBias,
         baselinePath: join(BENCH_DIR, "tasks", "l2_1_conv2d_relu_bias_add", "baseline.qtx"),
-        baselineCycles: 287601,
+        baselineCycles: 287729,
     },
     l2_56_matmul_sigmoid_sum: {
         id: "l2_56_matmul_sigmoid_sum",
         module: taskMatmulSigmoidSum,
         baselinePath: join(BENCH_DIR, "tasks", "l2_56_matmul_sigmoid_sum", "baseline.qtx"),
-        baselineCycles: 148461,
+        baselineCycles: 148589,
     },
     l3_43_mingpt_causal_attention: {
         id: "l3_43_mingpt_causal_attention",
         module: taskMinGptCausalAttn,
         baselinePath: join(BENCH_DIR, "tasks", "l3_43_mingpt_causal_attention", "baseline.qtx"),
-        baselineCycles: 154865,
+        baselineCycles: 154869,
     },
 };
 

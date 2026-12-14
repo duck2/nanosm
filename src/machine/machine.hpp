@@ -1498,11 +1498,12 @@ private:
 
     // One bank's part of the RF write or read decision: the ports fixed issue holds now (the
     // calendar's bookings, or the read schedule's), whether a request is ready for the
-    // bank, whether one was granted, how many ports the grants take, and the bank's round-robin
-    // cursor after this cycle.
+    // bank, whether the bank offered a free write port, whether one was granted, how many ports
+    // the grants take, and the bank's round-robin cursor after this cycle.
     struct RfBankDecision {
         uint32_t fixed = 0;
         bool ready = false;
+        bool offered = false; // the write decision's: ready and a port free of fixed bookings
         bool granted = false;
         bool denied = false; // the read decision's: a ready reader got no port
         uint32_t ports = 0;
@@ -1517,6 +1518,8 @@ private:
     struct RfWriteDecision {
         RfWriterLines<uint8_t> granted;
         std::array<RfBankDecision, limits::rf_banks> banks{};
+        bool contested_offer = false;        // two or more banks offered a free port
+        std::optional<uint8_t> winning_bank; // the one bank granted the shared late-write bus
     };
 
     // A side's collect stage as an async reader of the RF.
@@ -1855,9 +1858,12 @@ private:
         // LSU commands leaving their slots: a load whose last RF write is granted now, a store
         // whose last sector request was accepted last cycle.
         Bounded<uint64_t, limits::lsu_active_commands> released_lsu_commands;
-        // Per RF write port (bank x rf.write_ports_per_bank + port): the write presented now,
-        // entering that port's write pipeline.
-        std::vector<std::optional<RfWrite>> rf_port_writes;
+        // Per RF write port (bank x rf.write_ports_per_bank + port): the fixed write presented now,
+        // entering rf_fixed_write_stage0_.
+        std::vector<std::optional<RfWrite>> rf_fixed_stage0_writes;
+        // The single late write granted now (from shmem's local select, the load buffer, or acc.ld),
+        // entering rf_late_write_stage0_.
+        std::optional<RfWrite> rf_late_stage0_write;
         // The predicate writes now. At most: the ALU's setp, the FPU's setp.f32, the URF write
         // port's usetp, a probe's result, and a completing try_wait per wait slot.
         Bounded<PredicateWrite, limits::warps + 4> predicate_writes;
@@ -2010,7 +2016,8 @@ private:
         return memory_blackbox(rf_, "rf.read_latency_cycles",
             "the read schedule's booked reads; the shared-memory collect stages, the load / store unit's command-slot "
             "reads and store-data beats, the acc.st beats (the async readers, in the open)",
-            "the RF write pipelines' last stages (in the open)");
+            config_.rf_write_depth_cycles == 1 ? "the RF stage-0 write registers (in the open)"
+                                               : "the RF write pipelines' last stages (in the open)");
     }
     // A warp's rows in each bank: the kernel's register count over the banks, rounded up
     // (rf_address).
@@ -2235,9 +2242,9 @@ private:
     // (TmaStoreRecord). A tma.store takes a record's credit at its issue, so the next tma.store
     // waits at issue while every record is taken.
     Regs<TmaStoreRecord> tma_store_records_{clocked_,Unit::tma, "TMA stores awaiting acknowledgement"};
-    // The RF write path: the fixed units (black boxes, each with its output register), then one
-    // write pipeline per RF write port (bank x rf.write_ports_per_bank + port), from the port to
-    // the RAM.
+    // The RF write path: the fixed units (black boxes, each with its output register), split stage
+    // 0 (one fixed register per bank write port plus one shared late-write register), and the
+    // downstream write pipelines (rf.write_depth_cycles - 1 stages per port, fed by a 2:1 merge).
     std::array<BlackBox<ArithmeticResult>, arithmetic_units> arithmetic_black_boxes_{{
         {clocked_,Unit::arithmetic, "ALU"},
         {clocked_,Unit::arithmetic, "FPU"},
@@ -2246,6 +2253,9 @@ private:
     // The units slowest first: at one port cycle their results are presented in the order they
     // executed.
     std::array<ArithmeticUnit, arithmetic_units> units_slowest_first_{};
+    Regs<std::optional<RfWrite>> rf_fixed_write_stage0_{clocked_, Unit::register_file,
+        "RF write stage 0 (fixed), per port"};
+    Reg<std::optional<RfWrite>> rf_late_write_stage0_{clocked_, Unit::register_file, "RF write stage 0 (late)"};
     std::deque<Pipe<RfWrite>> rf_write_pipes_;
     // The predicate files: per warp slot seven predicates of core.lanes bits. Flip-flops, not a
     // memory (src/timing.hpp). Predicate p of warp w is member predicate_index(w, p), and bit l
@@ -2256,6 +2266,9 @@ private:
         return std::size_t{warp} * predicates_per_warp + predicate;
     }
     Regs<RfWritePolicy> rf_write_policy_{clocked_,Unit::register_file, "RF write policy (async_owed, inhibit, cursor), per bank"};
+    // Ordered bank priority for the shared late-write bus: the first offering bank wins and moves
+    // to the back only on a contested (multi-bank) offer.
+    Regs<uint8_t> rf_write_bank_order_{clocked_, Unit::register_file, "RF write bank priority order"};
     Regs<RfReadPolicy> rf_read_policy_{clocked_,Unit::register_file, "RF read policy (denied, cursor), per bank"};
     // The read window, one of each per bank (built in the constructor, src/machine/rf.cpp).
     // The read schedule: the bank's read port's coming cycles, each free or booked for one
@@ -2372,11 +2385,15 @@ private:
     // ---- RF write path: the async writers' requests, the decision, the port, the RAM stage ----
     [[nodiscard]] std::vector<std::optional<RfWrite>> writeback_rf_writes() const;
     [[nodiscard]] std::optional<RfWrite> atomic_return_rf_write() const;
+    [[nodiscard]] std::optional<RfWrite> shmem_rf_write(
+        const RfWriteRequests& requests, const RfWriterLines<uint8_t>& granted) const;
     [[nodiscard]] std::optional<RfWrite> load_buffer_rf_write() const;
     [[nodiscard]] std::optional<RfWrite> acc_ld_rf_write() const;
     [[nodiscard]] RfWriteDecision decide_rf_writes(const RfWriteRequests& requests) const;
     [[nodiscard]] uint32_t writes_booked_now(uint32_t bank) const;
     void rf_write_port(const FixedRfWrites& fixed, const RfWriteRequests& requests, Wires& w);
+    [[nodiscard]] const std::optional<RfWrite>& rf_stage0_output(std::size_t port) const;
+    [[nodiscard]] const std::optional<RfWrite>& rf_ram_write(std::size_t port) const;
     void take_load_buffer_grant(const std::optional<RfWrite>& request, Wires& w);
     void rf_ram_stage(Wires& w);
     void land_rf_writes();

@@ -630,6 +630,22 @@ std::optional<RfWrite> Machine::atomic_return_rf_write() const {
     return RfWrite{old->warp, old->dst, LaneWords(config_.lanes, *old->word), old->mask, old->depbar, {old->dst}};
 }
 
+// Shared memory's local late-write select (write-back entries and the atomic old-word register):
+// forwards the single granted shmem write onto the RF's shared late-write bus.
+std::optional<RfWrite> Machine::shmem_rf_write(
+    const RfWriteRequests& requests, const RfWriterLines<uint8_t>& granted) const {
+    std::optional<RfWrite> selected;
+    const auto take = [&](const std::optional<RfWrite>& candidate, uint8_t grant) {
+        if (grant == 0) return;
+        if (!candidate.has_value()) throw SimError("internal: RF write granted to an empty shmem writer");
+        if (selected.has_value()) throw SimError("internal: two shmem RF writers granted in one cycle");
+        selected = *candidate;
+    };
+    for (std::size_t i = 0; i < requests.writeback.size(); ++i) take(requests.writeback[i], granted.writeback[i]);
+    take(requests.atomic_return, granted.atomic_return);
+    return selected;
+}
+
 // The sanitizer's record of a queued access at its issue + 1, with the words it will touch. It
 // peeks the address registers as they stand now: a write that lands before the collect stage
 // reads them is a WAR PANIC, so the collect stage reads the same words. An address the machine

@@ -126,6 +126,10 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
         mma_tags_.build(config_.mma_result_latency_cycles);
         mma_writes_.build(config_.tmem_port_depth);
         rf_write_policy_.build(config_.rf_banks);
+        rf_write_bank_order_.build(config_.rf_banks);
+        for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
+            rf_write_bank_order_.poke(bank, static_cast<uint8_t>(bank));
+        }
         mbar_wait_slots_.build(config_.mbar_wait_slots);
         rf_read_policy_.build(config_.rf_banks);
         // The read window, per bank. The schedule and the bubbles: a stage for each cycle of
@@ -172,11 +176,12 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
             [&](ArithmeticUnit a, ArithmeticUnit b) {
                 return unit_delays[static_cast<std::size_t>(a)] > unit_delays[static_cast<std::size_t>(b)];
             });
+        rf_fixed_write_stage0_.build(std::size_t{config_.rf_banks} * config_.rf_write_ports_per_bank);
         for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
             for (uint32_t port = 0; port < config_.rf_write_ports_per_bank; ++port) {
                 rf_write_pipes_.emplace_back(clocked_, Unit::register_file,
                     "RF write pipeline, bank " + std::to_string(bank) + " port " + std::to_string(port));
-                rf_write_pipes_.back().build(config_.rf_write_depth_cycles);
+                rf_write_pipes_.back().build(config_.rf_write_depth_cycles - 1);
             }
         }
         // One acknowledgement record per store that can be between its dispatch and its
@@ -479,6 +484,7 @@ bool Machine::done() const {
         empty(tma_holding_) && arithmetic_reads_.empty() &&
         std::all_of(arithmetic_black_boxes_.begin(), arithmetic_black_boxes_.end(),
             [](const auto& black_box) { return black_box.empty(); }) &&
+        all_empty(rf_fixed_write_stage0_) && empty(rf_late_write_stage0_) &&
         std::all_of(rf_write_pipes_.begin(), rf_write_pipes_.end(), [](const auto& pipe) { return pipe.empty(); }) &&
         std::all_of(store_acks_.cur().begin(), store_acks_.cur().end(),
             [](const StoreAckRecord& record) { return !record.valid; }) &&

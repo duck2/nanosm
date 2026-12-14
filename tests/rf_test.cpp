@@ -1634,3 +1634,162 @@ TEST(Rf, sixteen_warps) {
     for (const auto cycles : summary.warp_cycles) warp_cycles += cycles;
     require(warp_cycles == summary.cycles * 16, "warp attribution does not cover every warp");
 }
+
+// Two late writers on opposite free banks share one late-write bus: the tie flips on contested
+// offers, stays pinned across solo offers, and the loser wins the next contested offer.
+TEST(Rf, late_write_double_offer_and_pinned_tie) {
+    const auto& profile = canonical_profile();
+    const auto wd = profile.rf_write_depth_cycles;
+    const auto lds_delay = issue_to_shmem_grant(profile, true) + read_return(profile) + 1;
+    const auto acc_delay =
+        nanosm::issue_to_dispatch(profile) + 1 + profile.tmem_port_depth + profile.tmem_read_latency_cycles;
+    const auto gap = std::to_string(lds_delay - acc_delay);
+    auto machine = debug_machine(profile,
+        "sread r0, LANE_ID\n"
+        "shli r0, r0, 2\n"
+        "mov r2, 77\n"
+        "umov ur0, 0\n"
+        "umov ur1, 0\n"
+        "acc.st [ur0, 64], r2 {pred=PT, stall=0, set=sb0, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb0}\n"
+        "lds r6, [r0] {pred=PT, stall=" + gap + ", set=sb0, wait=-}\n"
+        "acc.ld r7, [ur0, 64] {pred=PT, stall=0, set=sb1, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb0|sb1}\n"
+        "lds.uni r9, [ur1 + 4] {pred=PT, stall=0, set=sb2, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb2}\n"
+        "lds r8, [r0 + 64] {pred=PT, stall=" + gap + ", set=sb3, wait=-}\n"
+        "acc.ld r11, [ur0, 64] {pred=PT, stall=0, set=sb4, wait=-}\n"
+        "halt {pred=PT, stall=0, set=-, wait=sb3|sb4}\n");
+    const auto landed = watch_registers(*machine, {6, 7, 8, 9, 11});
+    const auto log = " | issues" + issue_log(*machine);
+    const auto p1 = issued_at(*machine, 7 * 8).at(0) + lds_delay;
+    const auto p2 = issued_at(*machine, 12 * 8).at(0) + lds_delay;
+    require_eq(rf_events(*machine, "RF write", 6), std::vector<uint64_t>{p1}, "first double offer winner", log);
+    require_eq(rf_events(*machine, "RF write", 7), std::vector<uint64_t>{p1 + 1}, "first double offer loser", log);
+    require_eq(landed.at(6), std::vector<uint64_t>{p1 + wd}, "first winner landing", log);
+    require_eq(landed.at(7), std::vector<uint64_t>{p1 + 1 + wd}, "first loser landing", log);
+    require_eq(rf_events(*machine, "RF write", 11), std::vector<uint64_t>{p2}, "second double offer winner", log);
+    require_eq(rf_events(*machine, "RF write", 8), std::vector<uint64_t>{p2 + 1}, "second double offer loser", log);
+    require_eq(landed.at(11), std::vector<uint64_t>{p2 + wd}, "second winner landing", log);
+    require_eq(landed.at(8), std::vector<uint64_t>{p2 + 1 + wd}, "second loser landing", log);
+    require_eq(machine->trace().summary().rf_async_waits, 2u, "contested offer waits only");
+    require_eq(machine->trace().summary().rf_simt_inhibited, 0u, "no fixed write inhibition");
+    require_lanes(*machine, 6, [](uint32_t lane) { return 0x100 + lane; }, "first lds data");
+    require_lanes(*machine, 7, 77u, "first acc.ld data");
+    require_lanes(*machine, 9, 0x101u, "solo lds.uni data");
+    require_lanes(*machine, 8, [](uint32_t lane) { return 0x100 + 16 + lane; }, "second lds data");
+    require_lanes(*machine, 11, 77u, "second acc.ld data");
+}
+
+// On three RF banks, alternating contested bank-pair offers rotate each winning bank to the
+// back of the bank priority order so no offering bank is starved.
+TEST(Rf, late_write_three_bank_fairness) {
+    const auto profile = window_profile(3, 3);
+    const auto lds_delay = issue_to_shmem_grant(profile, true) + read_return(profile) + 1;
+    const auto acc_delay =
+        nanosm::issue_to_dispatch(profile) + 1 + profile.tmem_port_depth + profile.tmem_read_latency_cycles;
+    const auto gap = std::to_string(lds_delay - acc_delay);
+    auto machine = debug_machine(profile,
+        "sread r0, LANE_ID\n"
+        "shli r0, r0, 2\n"
+        "mov r3, 55\n"
+        "umov ur0, 0\n"
+        "acc.st [ur0, 64], r3 {pred=PT, stall=0, set=sb0, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb0}\n"
+        "lds r6, [r0] {pred=PT, stall=" + gap + ", set=sb0, wait=-}\n"
+        "acc.ld r7, [ur0, 64] {pred=PT, stall=0, set=sb1, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb0|sb1}\n"
+        "lds r9, [r0 + 64] {pred=PT, stall=" + gap + ", set=sb2, wait=-}\n"
+        "acc.ld r11, [ur0, 64] {pred=PT, stall=0, set=sb3, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb2|sb3}\n"
+        "lds r12, [r0 + 128] {pred=PT, stall=" + gap + ", set=sb4, wait=-}\n"
+        "acc.ld r13, [ur0, 64] {pred=PT, stall=0, set=sb5, wait=-}\n"
+        "halt {pred=PT, stall=0, set=-, wait=sb4|sb5}\n");
+    machine->run();
+    const auto log = " | issues" + issue_log(*machine);
+    const auto p1 = issued_at(*machine, 6 * 8).at(0) + lds_delay;
+    const auto p2 = issued_at(*machine, 9 * 8).at(0) + lds_delay;
+    const auto p3 = issued_at(*machine, 12 * 8).at(0) + lds_delay;
+    require_eq(rf_events(*machine, "RF write", 6), std::vector<uint64_t>{p1}, "first offer winner", log);
+    require_eq(rf_events(*machine, "RF write", 7), std::vector<uint64_t>{p1 + 1}, "first offer loser", log);
+    require_eq(rf_events(*machine, "RF write", 11), std::vector<uint64_t>{p2}, "second offer winner", log);
+    require_eq(rf_events(*machine, "RF write", 9), std::vector<uint64_t>{p2 + 1}, "second offer loser", log);
+    require_eq(rf_events(*machine, "RF write", 13), std::vector<uint64_t>{p3}, "third offer winner", log);
+    require_eq(rf_events(*machine, "RF write", 12), std::vector<uint64_t>{p3 + 1}, "third offer loser", log);
+    require_lanes(*machine, 6, [](uint32_t lane) { return 0x100 + lane; }, "first lds data");
+    require_lanes(*machine, 11, 55u, "second acc.ld data");
+    require_lanes(*machine, 13, 55u, "third acc.ld data");
+}
+
+// A losing contested offer settles owed without inhibiting, a fixed booking meeting a late write
+// inhibits while owed, and a single-stage write path lands and drains both split registers.
+TEST(Rf, late_write_offer_and_depth_one_drain) {
+    {
+        const auto& profile = canonical_profile();
+        nanosm::Instruction mov;
+        mov.opcode = nanosm::Opcode::mov;
+        const auto mov_delay = nanosm::issue_to_port(mov, profile);
+        const auto lds_delay = issue_to_shmem_grant(profile, true) + read_return(profile) + 1;
+        const auto acc_delay =
+            nanosm::issue_to_dispatch(profile) + 1 + profile.tmem_port_depth + profile.tmem_read_latency_cycles;
+        const auto lds_to_acc = lds_delay - acc_delay;
+        const auto acc_to_fixed = (lds_delay + 1 - mov_delay) - lds_to_acc;
+        auto machine = debug_machine(profile,
+            "sread r0, LANE_ID\n"
+            "shli r0, r0, 2\n"
+            "mov r2, 88\n"
+            "umov ur0, 0\n"
+            "acc.st [ur0, 64], r2 {pred=PT, stall=0, set=sb0, wait=-}\n"
+            "nop {pred=PT, stall=0, set=-, wait=sb0}\n"
+            "lds r6, [r0] {pred=PT, stall=" + std::to_string(lds_to_acc) + ", set=sb0, wait=-}\n"
+            "acc.ld r7, [ur0, 64] {pred=PT, stall=" + std::to_string(acc_to_fixed) + ", set=sb1, wait=-}\n"
+            "mov r15, 11 {pred=PT, stall=" + std::to_string(mov_delay) + ", set=-, wait=-}\n"
+            "mov r17, 12\n"
+            "mov r19, 13\n"
+            "halt {pred=PT, stall=0, set=-, wait=sb0|sb1}\n");
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto p = issued_at(*machine, 6 * 8).at(0) + lds_delay;
+        require_eq(rf_events(*machine, "RF write", 6), std::vector<uint64_t>{p}, "contested winner", log);
+        require_eq(rf_events(*machine, "RF write", 15), std::vector<uint64_t>{p + 1}, "fixed write keeps booked cycle", log);
+        require_eq(rf_events(*machine, "RF write", 7), std::vector<uint64_t>{p + 2}, "late write after fixed collision", log);
+        require_eq(issued_at(*machine, 9 * 8), std::vector<uint64_t>{p + 1}, "issue after losing offer", log);
+        require_eq(issued_at(*machine, 10 * 8), std::vector<uint64_t>{p + 2}, "issue after collision with cleared owed", log);
+        require_eq(machine->trace().summary().rf_simt_inhibited, 0u, "losing offer settled owed without inhibit");
+        require_lanes(*machine, 7, 88u, "acc.ld data");
+        require_lanes(*machine, 15, 11u, "fixed write data");
+    }
+    {
+        const auto profile = rf_depth_profile(2, 1, 3);
+        nanosm::Instruction mov;
+        mov.opcode = nanosm::Opcode::mov;
+        const auto mov_delay = nanosm::issue_to_port(mov, profile);
+        const auto lds_delay = lds_shift(profile) + 2;
+        auto inhibited = debug_machine(profile,
+            "lds.uni r6, [ur1] {pred=PT, stall=" + std::to_string(lds_delay - mov_delay) + ", set=sb0, wait=-}\n"
+            "mov r12, 5 {pred=PT, stall=" + std::to_string(mov_delay + 1) + ", set=-, wait=-}\n"
+            "mov r14, 6\n"
+            "halt {pred=PT, stall=0, set=-, wait=sb0}\n");
+        const auto landed = watch_registers(*inhibited, {6, 12});
+        const auto log = " | issues" + issue_log(*inhibited);
+        const auto p = issued_at(*inhibited, 0).at(0) + lds_delay;
+        require_eq(rf_events(*inhibited, "RF write", 12), std::vector<uint64_t>{p}, "shallow fixed write port", log);
+        require_eq(rf_events(*inhibited, "RF write", 6), std::vector<uint64_t>{p + 1}, "shallow late write port", log);
+        require_eq(landed.at(12), std::vector<uint64_t>{p + 1}, "shallow fixed write landing", log);
+        require_eq(landed.at(6), std::vector<uint64_t>{p + 2}, "shallow late write landing", log);
+        require_eq(refusals(*inhibited, 0, "RF write inhibited"), Slices{{p + 1, 1}}, "fixed booking inhibited after denial", log);
+
+        auto late_drain = debug_machine(profile, "lds.uni r6, [ur1] {pred=PT, stall=0, set=sb0, wait=-}\nhalt\n");
+        const auto late_landed = watch_registers(*late_drain, {6});
+        const auto late_p = rf_events(*late_drain, "RF write", 6).at(0);
+        require_eq(late_landed.at(6), std::vector<uint64_t>{late_p + 1}, "shallow late drain landing");
+        require_eq(late_drain->depbar_value(0, 0), 0u, "shallow late cleared depbar");
+        require_lanes(*late_drain, 6, 0x100u, "shallow late drained data");
+
+        auto fixed_drain = debug_machine(profile, "mov r4, 42\nhalt\n");
+        const auto fixed_landed = watch_registers(*fixed_drain, {4});
+        const auto fixed_p = rf_events(*fixed_drain, "RF write", 4).at(0);
+        require_eq(fixed_landed.at(4), std::vector<uint64_t>{fixed_p + 1}, "shallow fixed drain landing");
+        require_lanes(*fixed_drain, 4, 42u, "shallow fixed drained data");
+    }
+}

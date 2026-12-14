@@ -244,7 +244,9 @@ depbar, three bits for its shared-memory order, a probe out, asleep, a branch pe
 credit count for the queue or engine it goes to (one
 count per queue and engine, up at issue, down when the unit frees the entry), the write
 calendar's entry for the instruction's kind and bank, one write inhibit bit per
-register-file bank that arrives a cycle after the denial it answers, and per bank the read
+register-file bank (set a cycle after a late writer was kept from the bank by a booked
+write, not when it only lost the one late write of the cycle to the other bank:
+`src/machine/rf.cpp` `drive_rf_write_policy`), and per bank the read
 window's cycles already taken (booked by earlier instructions, or a bubble, which enters
 from a register). Issue looks at no other unit's decision of the same
 cycle. A profile in which two of the ALU, FPU and special-function unit's write delays

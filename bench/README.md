@@ -107,7 +107,7 @@ Pinned to `ScalingIntelligence/KernelBench@423217d9fda91e0c2d67e4a43bf62f96f6d10
 | `l1_97_scaled_dot_product_attention` | Scored | `level1/97_ScaledDotProductAttention.py` | `H=2, S_q=64, S_kv=256, D=128` (`Q/K/V` fp16, `O` fp32, `352 KiB`) | `279,421` | `2` |
 | `l1_67_conv_1d` | Scored | `level1/67_conv_standard_1D.py` | `L_in=258 -> 256, C_in=64, C_out=128, K_w=3` (`X/W` fp16, `OUT` fp32, `~208 KiB`) | `189,217` | `1` |
 | `l1_23_softmax` | Streaming control | `level1/23_Softmax.py` | `(64, 256)` dim=1 (`X/OUT` fp32, `128 KiB`) | `50,135` | `4` |
-| `l2_76_gemm_add_relu` | Scored | `level2/76_Gemm_Add_ReLU.py` | `M=128, N=128, K=128`, `W` `[N, K]` (`X/W` fp16, `BIAS/Y` fp32, `~128.5 KiB`) | `74,335` | `1` |
-| `l2_1_conv2d_relu_bias_add` | Scored | `level2/1_Conv2D_ReLU_BiasAdd.py` | `18x18 -> 16x16, C_in=32, C_out=128, K=3x3` (`X/W` fp16, `CONV_BIAS/BIAS/Y` fp32, `~221 KiB`) | `287,601` | `1` |
-| `l2_56_matmul_sigmoid_sum` | Scored | `level2/56_Matmul_Sigmoid_Sum.py` | `M=128, K=128, N=256 -> (128, 1)` (`X/W` fp16, `BIAS/Y` fp32, `~97.5 KiB`) | `148,461` | `1` |
-| `l3_43_mingpt_causal_attention` | Scored | `level3/43_MinGPTCausalAttention.py` | `B=1, T=64, C=128, H=2, D=64` causal block (`X/W` fp16, biases/`OUT` fp32, `~178 KiB`) | `154,865` | `1` |
+| `l2_76_gemm_add_relu` | Scored | `level2/76_Gemm_Add_ReLU.py` | `M=128, N=128, K=128`, `W` `[N, K]` (`X/W` fp16, `BIAS/Y` fp32, `~128.5 KiB`) | `74,343` | `1` |
+| `l2_1_conv2d_relu_bias_add` | Scored | `level2/1_Conv2D_ReLU_BiasAdd.py` | `18x18 -> 16x16, C_in=32, C_out=128, K=3x3` (`X/W` fp16, `CONV_BIAS/BIAS/Y` fp32, `~221 KiB`) | `287,729` | `1` |
+| `l2_56_matmul_sigmoid_sum` | Scored | `level2/56_Matmul_Sigmoid_Sum.py` | `M=128, K=128, N=256 -> (128, 1)` (`X/W` fp16, `BIAS/Y` fp32, `~97.5 KiB`) | `148,589` | `1` |
+| `l3_43_mingpt_causal_attention` | Scored | `level3/43_MinGPTCausalAttention.py` | `B=1, T=64, C=128, H=2, D=64` causal block (`X/W` fp16, biases/`OUT` fp32, `~178 KiB`) | `154,869` | `1` |

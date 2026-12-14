@@ -47,47 +47,61 @@ uint32_t Machine::writes_booked_now(uint32_t bank) const {
     return now.has_value() ? now->at(bank) : 0;
 }
 
-// The RF write decision, per bank: the async writers' requests share the write ports the
-// calendar's bookings leave free this cycle, round-robin from the bank's cursor. A booking
-// is never displaced. The owed bit, the inhibit bit and the cursor: drive_rf_write_policy.
+// The RF write decision: each bank with a ready async writer and a port free of fixed bookings
+// offers a port. At most one late write is granted per cycle across all banks, picking the first
+// offering bank in rf_write_bank_order_ and round-robin from that bank's cursor. A booking is
+// never displaced. The owed bit, inhibit bit, bank cursors and bank order: drive_rf_write_policy.
 Machine::RfWriteDecision Machine::decide_rf_writes(const RfWriteRequests& requests) const {
     RfWriteDecision decision;
     decision.granted.writeback.assign(requests.writeback.size(), 0);
     const auto& policy = rf_write_policy_.cur();
+    std::array<std::vector<uint8_t>, limits::rf_banks> ready_per_bank;
+    uint32_t offering_banks = 0;
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
-        std::vector<uint8_t> ready(requests.size(), 0);
+        auto& ready = ready_per_bank[bank];
+        ready.assign(requests.size(), 0);
         for (std::size_t line = 0; line < ready.size(); ++line) {
             const auto& write = requests[line];
             ready[line] = write.has_value() && write->reg % config_.rf_banks == bank ? 1 : 0;
         }
         auto& state = decision.banks[bank];
         state.fixed = writes_booked_now(bank);
-        const auto choice = round_robin_grant(ready, policy.at(bank).cursor, config_.rf_write_ports_per_bank - state.fixed);
-        for (const auto line : choice.granted) decision.granted[line] = 1;
         state.ready = std::find(ready.begin(), ready.end(), 1) != ready.end();
+        state.offered = state.ready && state.fixed < config_.rf_write_ports_per_bank;
+        state.cursor_after = policy.at(bank).cursor;
+        if (state.offered) ++offering_banks;
+    }
+    decision.contested_offer = offering_banks >= 2;
+    for (const uint8_t bank : rf_write_bank_order_.cur()) {
+        if (!decision.banks[bank].offered) continue;
+        decision.winning_bank = bank;
+        auto& state = decision.banks[bank];
+        const auto choice = round_robin_grant(ready_per_bank[bank], policy.at(bank).cursor, 1);
+        for (const auto line : choice.granted) decision.granted[line] = 1;
         state.granted = !choice.granted.empty();
         state.ports = static_cast<uint32_t>(choice.granted.size());
         state.cursor_after = choice.cursor_after;
+        break;
     }
     return decision;
 }
 
-// The RF write port this cycle: the fixed results booked for it (`fixed`), then the async
-// writes the decision granted, each on the next free write port of its bank. Each enters
-// that port's write pipeline, which holds the write's data from here on.
+// The RF write port this cycle: fixed results enter their banks' stage-0 registers, and the one
+// granted async write enters the shared late-write stage-0 register through shmem's local select
+// plus the load buffer and acc.ld inputs.
 void Machine::rf_write_port(const FixedRfWrites& fixed, const RfWriteRequests& requests, Wires& w) {
-    w.rf_port_writes.assign(rf_write_pipes_.size(), std::nullopt);
+    w.rf_fixed_stage0_writes.assign(rf_fixed_write_stage0_.count(), std::nullopt);
+    w.rf_late_stage0_write.reset();
     std::vector<uint32_t> port_uses(config_.rf_banks, 0);
-    const auto present = [&](RfWrite write) {
+    for (const auto& write : fixed) {
         const auto bank = write.reg % config_.rf_banks;
         if (port_uses[bank] == config_.rf_write_ports_per_bank) {
             throw SimError("internal: more RF writes than write ports in bank " +
                 std::to_string(bank) + " at cycle " + std::to_string(cycle_));
         }
         trace_->rf_write(cycle_, write.warp, write.reg, bank);
-        w.rf_port_writes[std::size_t{bank} * config_.rf_write_ports_per_bank + port_uses[bank]++] = std::move(write);
-    };
-    for (const auto& write : fixed) present(write);
+        w.rf_fixed_stage0_writes[std::size_t{bank} * config_.rf_write_ports_per_bank + port_uses[bank]++] = write;
+    }
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         if (port_uses[bank] != w.rf_write.banks[bank].fixed) {
             throw SimError("internal: RF bank " + std::to_string(bank) + " was booked for " +
@@ -100,19 +114,62 @@ void Machine::rf_write_port(const FixedRfWrites& fixed, const RfWriteRequests& r
         if (!requests[line].has_value()) continue;
         if (w.rf_write.granted[line] == 0) {
             trace_->rf_async_wait();
-            continue;
+        } else {
+            trace_->rf_async_write();
         }
-        trace_->rf_async_write();
-        present(*requests[line]);
     }
+    const auto take_late = [&](std::optional<RfWrite> candidate, bool granted) {
+        if (!granted) return;
+        if (!candidate.has_value()) {
+            throw SimError("internal: RF write granted to an empty late writer at cycle " + std::to_string(cycle_));
+        }
+        if (w.rf_late_stage0_write.has_value()) {
+            throw SimError("internal: more than one late RF write granted at cycle " + std::to_string(cycle_));
+        }
+        const auto bank = candidate->reg % config_.rf_banks;
+        if (port_uses[bank] >= config_.rf_write_ports_per_bank) {
+            throw SimError("internal: more RF writes than write ports in bank " +
+                std::to_string(bank) + " at cycle " + std::to_string(cycle_));
+        }
+        trace_->rf_write(cycle_, candidate->warp, candidate->reg, bank);
+        ++port_uses[bank];
+        w.rf_late_stage0_write = std::move(candidate);
+    };
+    const auto shmem_late = shmem_rf_write(requests, w.rf_write.granted);
+    take_late(shmem_late, shmem_late.has_value());
+    take_late(requests.load_buffer, w.rf_write.granted.load_buffer != 0);
+    take_late(requests.acc_ld, w.rf_write.granted.acc_ld != 0);
 }
 
-// The RAM stage: each write port's last stage holds the write at the RAM now, landing at this
-// cycle's edge (land_rf_writes). Its depbar completion is presented now, and the sanitizer
-// takes its registers as readable from the next cycle.
+// Stage-0 output for RF write port `port`: the fixed stage-0 register, merged 2:1 on each bank's
+// last write port with the shared late stage-0 register when it targets that bank. Fixed and late
+// writes on the same bank's last port are mutually exclusive by construction.
+const std::optional<RfWrite>& Machine::rf_stage0_output(std::size_t port) const {
+    const auto& fixed = rf_fixed_write_stage0_.cur()[port];
+    const auto ports_per_bank = config_.rf_write_ports_per_bank;
+    if (port % ports_per_bank != ports_per_bank - 1) return fixed;
+    const auto& late = rf_late_write_stage0_.cur();
+    const auto bank = port / ports_per_bank;
+    if (!late.has_value() || late->reg % config_.rf_banks != bank) return fixed;
+    if (fixed.has_value()) {
+        throw SimError("internal: fixed and late RF writes collided at stage 0 in bank " +
+            std::to_string(bank) + " at cycle " + std::to_string(cycle_));
+    }
+    return late;
+}
+
+// The write at the RAM stage of RF write port `port` now (from Q only). At rf.write_depth_cycles
+// == 1 the stage-0 2:1 merge drives the RAM directly.
+const std::optional<RfWrite>& Machine::rf_ram_write(std::size_t port) const {
+    return config_.rf_write_depth_cycles == 1 ? rf_stage0_output(port) : rf_write_pipes_[port].last();
+}
+
+// The RAM stage: each write port's write at the RAM now lands at this cycle's edge
+// (land_rf_writes). Its depbar completion is presented now, and the sanitizer takes its registers
+// as readable from the next cycle.
 void Machine::rf_ram_stage(Wires& w) {
-    for (const auto& pipe : rf_write_pipes_) {
-        const auto& write = pipe.last();
+    for (std::size_t port = 0; port < rf_write_pipes_.size(); ++port) {
+        const auto& write = rf_ram_write(port);
         if (!write.has_value()) continue;
         if (write->clear_depbar.has_value()) {
             record_depbar_completion(w, write->warp, *write->clear_depbar,
@@ -126,7 +183,7 @@ void Machine::rf_ram_stage(Wires& w) {
 // enables, and the memory lands it at the clock edge.
 void Machine::land_rf_writes() {
     for (std::size_t port = 0; port < rf_write_pipes_.size(); ++port) {
-        const auto& write = rf_write_pipes_[port].last();
+        const auto& write = rf_ram_write(port);
         if (!write.has_value()) continue;
         if (write->values.size() != config_.lanes) throw SimError("internal: an RF write of the wrong lane count");
         const auto address = rf_address(write->warp, write->reg);
@@ -301,19 +358,33 @@ void Machine::check_round_reads(const Wires& w) const {
     }
 }
 
-// The RF write decision's state, per bank. owed: set by issue's booking to the bank, cleared
-// by an async grant, and the set wins. inhibit: a writer is ready, not granted and owed.
-// Issue refuses bookings to the bank while it is set. The cursor moves only on a grant.
+// The RF write decision's state, per bank, and the bank priority order across banks. owed: set
+// by issue's booking to the bank, cleared by an offer (a ready writer with a port free of fixed
+// bookings), and the set wins. inhibit: a writer is ready, fixed bookings fill the bank's write
+// ports (no offer) and owed is set. Issue refuses bookings to the bank while it is set. The
+// bank's cursor moves only on a grant, and the winning bank moves to the back of the priority
+// order only on a contested (multi-bank) offer.
 void Machine::drive_rf_write_policy(const Wires& w) {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         const auto& cur = rf_write_policy_.cur()[bank];
         const auto& decision = w.rf_write.banks[bank];
         const bool booked = w.issue.rf_write_bank == bank;
         RfWritePolicy next;
-        next.owed = booked || (cur.owed != 0 && !decision.granted) ? 1 : 0;
-        next.inhibit = decision.ready && !decision.granted && cur.owed != 0 ? 1 : 0;
+        next.owed = booked || (cur.owed != 0 && !decision.offered) ? 1 : 0;
+        next.inhibit = decision.ready && !decision.offered && cur.owed != 0 ? 1 : 0;
         next.cursor = decision.cursor_after;
         if (next != cur) rf_write_policy_.set_next(bank, next, "drive_rf_write_policy");
+    }
+    if (w.rf_write.contested_offer && w.rf_write.winning_bank.has_value()) {
+        const auto& cur = rf_write_bank_order_.cur();
+        const uint8_t winner = *w.rf_write.winning_bank;
+        std::size_t pos = 0;
+        while (pos < cur.size() && cur[pos] != winner) ++pos;
+        if (pos == cur.size()) throw SimError("internal: winning RF bank missing from priority order");
+        for (std::size_t i = pos; i + 1 < cur.size(); ++i) {
+            if (cur[i + 1] != cur[i]) rf_write_bank_order_.set_next(i, cur[i + 1], "drive_rf_write_policy");
+        }
+        if (winner != cur.back()) rf_write_bank_order_.set_next(cur.size() - 1, winner, "drive_rf_write_policy");
     }
 }
 
@@ -362,10 +433,24 @@ void Machine::drive_write_calendar(const Wires& w) {
     write_calendar_.replace(stage, std::move(booked), "drive_write_calendar");
 }
 
-// The write ports' pipelines: each takes the write presented on it now.
+// Split stage 0 (per-port fixed registers and the shared late register) and the downstream write
+// pipelines (rf.write_depth_cycles - 1 stages per port, fed from stage 0's 2:1 merge).
 void Machine::drive_rf_write_pipes(const Wires& w) {
-    for (std::size_t port = 0; port < w.rf_port_writes.size(); ++port) {
-        if (w.rf_port_writes[port].has_value()) rf_write_pipes_[port].push(*w.rf_port_writes[port], "drive_rf_write_pipes");
+    const bool has_downstream = config_.rf_write_depth_cycles > 1;
+    for (std::size_t port = 0; port < rf_fixed_write_stage0_.count(); ++port) {
+        if (has_downstream) {
+            if (const auto& stage0 = rf_stage0_output(port); stage0.has_value()) {
+                rf_write_pipes_[port].push(*stage0, "drive_rf_write_pipes");
+            }
+        }
+        const auto& cur = rf_fixed_write_stage0_.cur()[port];
+        const auto& next = w.rf_fixed_stage0_writes[port];
+        if (cur.has_value() || next.has_value()) {
+            rf_fixed_write_stage0_.set_next(port, next, "drive_rf_write_pipes");
+        }
+    }
+    if (rf_late_write_stage0_.cur().has_value() || w.rf_late_stage0_write.has_value()) {
+        rf_late_write_stage0_.set_next(w.rf_late_stage0_write, "drive_rf_write_pipes");
     }
 }
 
