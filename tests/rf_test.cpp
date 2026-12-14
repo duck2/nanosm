@@ -1793,3 +1793,58 @@ TEST(Rf, late_write_offer_and_depth_one_drain) {
         require_lanes(*fixed_drain, 4, 42u, "shallow fixed drained data");
     }
 }
+
+// A one-cycle fixed collision skips the read bubble when the bank opens the next cycle, so a
+// following three-source op fits with no refusal. A sustained collision inserts one bubble and
+// serves the async reader in that cycle.
+TEST(Rf, read_bubble_filter_skips_free_next_cycle) {
+    const auto& profile = canonical_profile();
+    const auto d = nanosm::issue_to_dispatch(profile);
+    const std::string setup =
+        "umov ur2, 0\n"
+        "sread r0, LANE_ID\n"
+        "mov r24, 5\n" +
+        float_reg(10, 2.0f) + float_reg(12, 3.0f) + float_reg(14, 4.0f) +
+        "nop {pred=PT, stall=16, set=-, wait=-}\n";
+    {
+        auto machine = debug_machine(profile, setup +
+            "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d) + ", set=sb0, wait=-}\n"
+            "addi r1, r24, 1 {pred=PT, stall=3, set=-, wait=-}\n"
+            "fma r11, r10, r12, r14\n"
+            "acc.ld r16, [ur2, 64] {pred=PT, stall=0, set=sb1, wait=sb0}\n"
+            "halt {pred=PT, stall=0, set=-, wait=sb1}\n");
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto t = issued_at(*machine, 10 * 8).at(0) + d + 1;
+        require_eq(rf_events(*machine, "RF read", 0), std::vector<uint64_t>{t + 1},
+            "async reader served when bank opens", log);
+        require_eq(issued_at(*machine, 12 * 8), std::vector<uint64_t>{t + 2},
+            "three-source op spans would-be bubble cycle", log);
+        require_eq(machine->trace().summary().rf_read_bubbles, 0u, "suppressed bubble count", log);
+        require_eq(machine->trace().summary().rf_window_refusals, 0u, "window refusals without bubble", log);
+        require_lanes(*machine, 1, 6u, "single collision addi data");
+        require_lanes(*machine, 11, nanosm::float_bits(10.0f), "three-source fma data");
+        require_lanes(*machine, 16, [](uint32_t lane) { return lane; }, "filtered acc.st round trip");
+        check_read_capacity(*machine, profile);
+    }
+    {
+        const uint32_t stream = profile.rf_read_window_cycles + 4;
+        std::string addis;
+        for (uint32_t i = 0; i < stream; ++i) addis += "addi r1, r24, " + std::to_string(i + 1) + "\n";
+        auto machine = debug_machine(profile, setup +
+            "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d) + ", set=sb0, wait=-}\n" +
+            addis +
+            "acc.ld r16, [ur2, 64] {pred=PT, stall=0, set=sb1, wait=sb0}\n"
+            "halt {pred=PT, stall=0, set=-, wait=sb1}\n");
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto t = issued_at(*machine, 10 * 8).at(0) + d + 1;
+        const auto bubble = t + profile.rf_read_window_cycles + 2;
+        require_eq(rf_events(*machine, "RF read", 0), std::vector<uint64_t>{bubble},
+            "async reader served in bubble cycle", log);
+        require_eq(machine->trace().summary().rf_read_bubbles, 1u, "sustained collision bubble count", log);
+        require_lanes(*machine, 1, 5u + stream, "sustained collision last addi data");
+        require_lanes(*machine, 16, [](uint32_t lane) { return lane; }, "sustained acc.st round trip");
+        check_read_capacity(*machine, profile);
+    }
+}

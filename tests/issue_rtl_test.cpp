@@ -22,7 +22,7 @@ void run_and_dump(nanosm::Machine& machine, const std::string& name) {
         std::string token;
         std::size_t count = 0;
         while (cols >> token) ++count;
-        require_eq(count, std::size_t{44}, name + ": port dump field count");
+        require_eq(count, std::size_t{45}, name + ": port dump field count");
         ++rows;
     }
     require_eq(rows, machine.cycle(), name + ": port dump row count");
@@ -255,4 +255,48 @@ peer:
     require(summary.launch_block_bytes > 0, "expected launch copy");
     require(summary.tma_commands >= 2, "expected TMA load and store");
     for (uint32_t i = 0; i < 16; ++i) require_eq(machine.read_gmem_u32(128 + 4 * i), i + 1, "tma store data");
+}
+
+// Bubble filter lockstep: a one-cycle collision suppresses the bubble so a following
+// three-source op fits with no refusal, while a sustained collision inserts a bubble.
+TEST(IssueRtl, rf_read_bubble_filter) {
+    const auto& profile = canonical_profile();
+    const auto d = nanosm::issue_to_dispatch(profile);
+    const std::string body =
+        "umov ur2, 0\n"
+        "sread r0, LANE_ID\n"
+        "mov r24, 5\n"
+        "mov r10, 0x400\n"
+        "shli r10, r10, 20\n"
+        "mov r12, 0x404\n"
+        "shli r12, r12, 20\n"
+        "mov r14, 0x408\n"
+        "shli r14, r14, 20\n"
+        "nop {pred=PT, stall=16, set=-, wait=-}\n"
+        "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d) + ", set=sb0, wait=-}\n"
+        "addi r1, r24, 1 {pred=PT, stall=3, set=-, wait=-}\n"
+        "fma r11, r10, r12, r14\n"
+        "nop {pred=PT, stall=4, set=-, wait=sb0}\n"
+        "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d) + ", set=sb1, wait=-}\n"
+        "addi r1, r24, 1\n"
+        "addi r1, r24, 2\n"
+        "add r1, r24, r10\n"
+        "addi r1, r24, 3\n"
+        "fma r13, r10, r12, r14\n"
+        "halt {pred=PT, stall=0, set=-, wait=sb1}\n";
+    auto machine = debug_machine(profile, body);
+    run_and_dump(*machine, "rf_read_bubble_filter");
+    const auto log = " | issues" + issue_log(*machine);
+    const auto t1 = issued_at(*machine, 10 * 8).at(0) + d + 1;
+    const auto t2 = issued_at(*machine, 14 * 8).at(0) + d + 1;
+    const auto bubble = t2 + profile.rf_read_window_cycles + 2;
+    require_eq(rf_events(*machine, "RF read", 0), std::vector<uint64_t>{t1 + 1, bubble},
+        "async reads under filtered and sustained collisions", log);
+    require_eq(issued_at(*machine, 12 * 8), std::vector<uint64_t>{t1 + 2},
+        "three-source op after filtered collision", log);
+    require_eq(issued_at(*machine, 19 * 8), std::vector<uint64_t>{bubble},
+        "three-source op held by inserted bubble", log);
+    require_eq(machine->trace().summary().rf_read_bubbles, 1u, "inserted bubble count", log);
+    require_eq(refusals(*machine, 0, "RF read window"),
+        std::vector<std::pair<uint64_t, uint64_t>>{{t2 + 3, 2}}, "window refusal only on sustained branch", log);
 }

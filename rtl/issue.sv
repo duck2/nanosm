@@ -61,6 +61,7 @@ module issue #(
     input  logic [WARPS-1:0]                shmem_q_writes_nz,// shmem_counts_.cur()[w].writes != 0
     input  logic [WARPS-1:0]                shmem_q_nar_nz,   // shmem_counts_.cur()[w].not_at_ram != 0
     input  logic [RF_BANKS-1:0]             rf_read_denied_q, // rf_read_policy_.cur()[b].denied != 0
+    input  logic [RF_BANKS-1:0]             rf_read_fixed_q,  // rf_read_schedule_[b].last().has_value()
     input  logic                            launch_tma_credit_q, // cycle-0 launch-copy TMA credit
 
     // ---- SAME-CYCLE inputs from other units' decisions of this cycle ----
@@ -261,10 +262,10 @@ module issue #(
     assign cal_next_fpu = (FPU_WRITE_DELAY < MAX_WRITE_DELAY) ? {cal_b1_q[FPU_WRITE_DELAY + 1], cal_b0_q[FPU_WRITE_DELAY + 1]} : 2'b00;
     assign cal_next_sfu = (SFU_WRITE_DELAY < MAX_WRITE_DELAY) ? {cal_b1_q[SFU_WRITE_DELAY + 1], cal_b0_q[SFU_WRITE_DELAY + 1]} : 2'b00;
 
-    // RF read-window bubble injection from Q (denied_q & pipe empty)
+    // RF read-window bubble injection from Q (denied_q & fixed_q & pipe empty)
     logic [1:0] resv;
-    leaf_resv5 u_rv0 (.denied(rf_read_denied_q[0]), .pipe(bubble_pipe_q[3:0]), .y(resv[0]));
-    leaf_resv5 u_rv1 (.denied(rf_read_denied_q[1]), .pipe(bubble_pipe_q[7:4]), .y(resv[1]));
+    leaf_resv6 u_rv0 (.denied(rf_read_denied_q[0]), .fixed_now(rf_read_fixed_q[0]), .pipe(bubble_pipe_q[3:0]), .y(resv[0]));
+    leaf_resv6 u_rv1 (.denied(rf_read_denied_q[1]), .fixed_now(rf_read_fixed_q[1]), .pipe(bubble_pipe_q[7:4]), .y(resv[1]));
 
     // =========================================================================
     // 4. Per-warp prep (4 LUT levels) -> self_ok_d, self_x_d, stall_left_d, halted_d, probe_d, mbar_slot_d (5 LUT levels)
@@ -1114,8 +1115,8 @@ endmodule
 endmodule
 `undef ISSUE_WINSTEP
 
-(* keep_hierarchy *) module leaf_resv5 (input logic denied, input logic [3:0] pipe, output logic y);
-    assign y = denied & ~(|pipe);
+(* keep_hierarchy *) module leaf_resv6 (input logic denied, input logic fixed_now, input logic [3:0] pipe, output logic y);
+    assign y = denied & fixed_now & ~(|pipe);
 endmodule
 
 // Prep leaves (depbars, shmem order, calendar, write inhibit, misc, stall decrement)

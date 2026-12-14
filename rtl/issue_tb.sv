@@ -40,6 +40,7 @@ module issue_tb;
     logic [WARPS-1:0]            shmem_q_writes_nz   = '0;
     logic [WARPS-1:0]            shmem_q_nar_nz      = '0;
     logic [RF_BANKS-1:0]         rf_read_denied_q    = '0;
+    logic [RF_BANKS-1:0]         rf_read_fixed_q     = '0;
     logic                        launch_tma_credit_q = 1'b0;
 
     logic [WARPS-1:0]            branch_redirect     = '0;
@@ -91,6 +92,7 @@ module issue_tb;
         .shmem_q_writes_nz  (shmem_q_writes_nz),
         .shmem_q_nar_nz     (shmem_q_nar_nz),
         .rf_read_denied_q   (rf_read_denied_q),
+        .rf_read_fixed_q    (rf_read_fixed_q),
         .launch_tma_credit_q(launch_tma_credit_q),
         .branch_redirect    (branch_redirect),
         .mbar_probe_return  (mbar_probe_return),
@@ -149,7 +151,7 @@ module issue_tb;
 
         while (!$feof(fd)) begin
             rc = $fscanf(fd,
-                "%d %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h\n",
+                "%d %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h %h\n",
                 cyc,
                 buf_has_head_q, buf_has_next_q,
                 h_stall_q, h_wait_mask_q,
@@ -159,7 +161,7 @@ module issue_tb;
                 n_wait_mask_q, n_shmem_kind_q, n_write_cls_q, n_write_bank_q,
                 n_reads_b0_q, n_reads_b1_q, n_needs_q,
                 depbar_q_nonzero, shmem_q_reads_nz, shmem_q_writes_nz, shmem_q_nar_nz,
-                rf_read_denied_q, launch_tma_credit_q,
+                rf_read_denied_q, rf_read_fixed_q, launch_tma_credit_q,
                 branch_redirect, mbar_probe_return, mbar_slot_take, mbar_slot_clear,
                 credit_ret_tma_q, credit_ret_mma_q, credit_ret_acc_ld, credit_ret_acc_st,
                 credit_ret_read_q, credit_ret_write_q, credit_ret_lsu_q, credit_ret_tma_srec,
@@ -167,8 +169,8 @@ module issue_tb;
                 exp_grant, exp_winner);
             if (rc <= 0) begin
                 // Trailing whitespace or EOF.
-            end else if (rc != 44) begin
-                $display("ERROR: malformed trace row at cycle %0d (parsed %0d of 44 fields)", cycles, rc);
+            end else if (rc != 45) begin
+                $display("ERROR: malformed trace row at cycle %0d (parsed %0d of 45 fields)", cycles, rc);
                 $fatal(1, "malformed trace row");
             end else begin
                 #1;

@@ -102,9 +102,11 @@ bank's read pipeline: the RAM's stages, then `rf.read_window_cycles - 1` holding
 
 The units that read registers after issue (the shared-memory collect stages, the load /
 store unit, `acc.st`) take any cycle of their bank that no read of a window has booked.
-One that is denied gets a bubble: `rf.read_window_cycles + 2` cycles after the denial, one
-cycle of that bank that issue may not book, one such bubble a bank at a time
-(`drive_rf_read_policy`, the summary's `read_bubbles`). An arithmetic instruction is not
+One that is denied gets a bubble if a booked read also has the bank in the cycle after
+the denial: `rf.read_window_cycles + 2` cycles after the denial, one cycle of that bank
+that issue may not book, one such bubble a bank at a time (`drive_rf_read_policy`, the
+summary's `read_bubbles`). If the bank is free in that next cycle a reader takes it and no
+bubble is made. An arithmetic instruction is not
 refused for a bubble in its window unless its reads no longer fit beside it: it reads a
 cycle later in the window.
 
@@ -284,9 +286,10 @@ calendar and inhibit, and the greedy-then-highest pick, each combinational piece
 as one LUT6). `rtl/check_issue.py` maps it with Yosys for 7-series at 2 LUT6 levels to
 `ready`, 4 to `grant` and `winner_oh`, and at most 5 to `winner_id` and every next-state
 register (2,039 LUTs, 270 flip-flops), and replays simulator port dumps
-(`--dump-issue-ports`) in lockstep through `rtl/issue_tb.sv`. Replays of the five
+(`--dump-issue-ports`) in lockstep through `rtl/issue_tb.sv`. Replays of the six
 targeted kernels in `tests/issue_rtl_test.cpp` (highest-first fallback, 1-cycle-late
-depbar clear, same-bank read-window refusal, control/mbar/engines, and TMA launch/store)
+depbar clear, same-bank read-window refusal, the read bubble's filter, control/mbar/engines,
+and TMA launch/store)
 plus `pipeline_tma`, `diverge`, and `fa32` match the simulator on every cycle. This is a
 mapping with a replay and not a placed-and-routed design.
 

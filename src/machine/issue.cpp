@@ -754,9 +754,10 @@ void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes)
         sl_clr[warp] = wait_slot_completed(w, static_cast<uint32_t>(warp)) ? 1u : 0u;
     }
 
-    uint32_t rf_denied = 0;
+    uint32_t rf_denied = 0, rf_fixed = 0;
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         if (rf_read_policy_.cur()[bank].denied != 0) rf_denied |= 1u << bank;
+        if (rf_read_schedule_[bank].last().has_value()) rf_fixed |= 1u << bank;
     }
     const uint32_t launch_tma = (cycle_ == 0 && launch_record_.cur().has_value()) ? 1u : 0u;
     uint32_t wr_valid = 0, wr_bank = 0;
@@ -793,6 +794,7 @@ void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes)
     put_packed(sq_w, 1);
     put_packed(sq_n, 1);
     put_hex(rf_denied, 1);
+    put_hex(rf_fixed, 1);
     put_hex(launch_tma, 1);
     put_packed(redir, 1);
     put_packed(prb_ret, 1);

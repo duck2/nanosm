@@ -390,8 +390,8 @@ void Machine::drive_rf_write_policy(const Wires& w) {
 
 // The RF read decision's state, per bank. denied: a ready reader got no port (a booked read
 // had it, or another reader). The cycle after, a bubble enters the bank's bubbles at the
-// window's last cycle, rf.read_window_cycles + 2 cycles after the denial, unless one is
-// already in them: whether the reader was served meanwhile is not looked at.
+// window's last cycle, rf.read_window_cycles + 2 cycles after the denial, only if a booked
+// read also holds the bank's port that cycle and no bubble is already in flight.
 void Machine::drive_rf_read_policy(const Wires& w) {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         const auto& cur = rf_read_policy_.cur()[bank];
@@ -400,7 +400,7 @@ void Machine::drive_rf_read_policy(const Wires& w) {
         next.denied = decision.denied ? 1 : 0;
         next.cursor = decision.cursor_after;
         if (next != cur) rf_read_policy_.set_next(bank, next, "drive_rf_read_policy");
-        if (cur.denied != 0 && rf_read_bubbles_[bank].empty()) {
+        if (cur.denied != 0 && rf_read_schedule_[bank].last().has_value() && rf_read_bubbles_[bank].empty()) {
             rf_read_bubbles_[bank].push(RfReadBubble{}, "drive_rf_read_policy: a bubble");
             trace_->rf_read_bubble();
         }
