@@ -172,7 +172,7 @@ TEST(Rmw, store_pause_sequence) {
         )", 1, event_mbars());
         // X is the first sts and Y the second. X issues once r0 and r5 have landed.
         const auto x = nanosm::fetch_to_issue + 2 * alu_distance(profile) + 1;
-        const auto g = x + issue_to_shmem_grant(profile, true);
+        const auto g = x + issue_to_shmem_grant(profile, true) + 1;
         run_until(*machine, g + 4);
         host_rmw_event(*machine);
         std::optional<uint64_t> mbar_landed; // the cycle at whose clock edge the RMW's write landed
@@ -376,7 +376,7 @@ TEST(Rmw, simt_rmw_waits_for_own_stores) {
         const auto& profile = canonical_profile();
         // From an RMW's read to its write.
         const uint64_t rmw = read_return(profile) + profile.shmem_rmw_compute_cycles;
-        const uint64_t g = issue_to_shmem_grant(profile, true);
+        const uint64_t g = issue_to_shmem_grant(profile, true) + 1;
         auto machine = debug_machine(profile, R"(
             sread r0, LANE_ID
             shli r0, r0, 6
@@ -387,7 +387,7 @@ TEST(Rmw, simt_rmw_waits_for_own_stores) {
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )", 1, {{event_mbar, mbar_state(1, 0, 64)}, {4160, mbar_state(2, 2)}});
         const uint64_t s = nanosm::fetch_to_issue + 2 * alu_distance(profile) + 2;
-        const uint64_t k = s + 1;
+        const uint64_t k = s + 2;
         const uint64_t w = k + rmw;
         require(s + g < w, "the sts would not reach serve under the pause");
         run_until(*machine, k);
@@ -426,15 +426,16 @@ TEST(Rmw, simt_rmw_waits_for_own_stores) {
         )", 1, {{4160, mbar_state(2, 2)}});
         machine->run();
         const auto g = issue_to_shmem_grant(profile, true);
+        const auto g_sts = g + 1;
         const auto u = issue_to_shmem_grant(profile);
         const auto s = nanosm::fetch_to_issue + 2 + 2 * alu_distance(profile);
         const auto issues = " | issues" + issue_log(*machine);
         require_eq(issued_at(*machine, 4 * 8), std::vector<uint64_t>{s}, what + "the sts's issue (s)", ":" + issues);
-        require_eq(grant_cycles(*machine, "A-write", "simt"), sixteen_rounds(s + g), what + "sts rounds (from s + g)",
+        require_eq(grant_cycles(*machine, "A-write", "simt"), sixteen_rounds(s + g_sts), what + "sts rounds (from s + g_sts)",
             ":" + describe(grants_of(*machine)) + issues);
         // Each waits for the access before it: admitted once that one's count is seen at zero.
         const auto z = nanosm::shmem_count_zero_to_issue;
-        const auto lds = s + g + 16 + z;
+        const auto lds = s + g_sts + 16 + z;
         const auto arrive = lds + g + 16 + z;
         require_eq(grant_cycles(*machine, "A-read", "simt"), sixteen_rounds(lds + g),
             what + "lds rounds (from its admission + g)", ":" + describe(grants_of(*machine)) + issues);

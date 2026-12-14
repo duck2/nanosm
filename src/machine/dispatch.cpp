@@ -210,22 +210,22 @@ Credit Machine::queue_credit(MemoryQueue queue) {
     throw SimError("internal: an unknown memory queue");
 }
 
-// The vector register a collect stage or a command slot asks the RF's async read ports for
-// next, or none once its reads are granted: the address first, then a pair's data. With
-// `data` it is the pair's data register asked for in the same cycle as the address, which
-// takes a port only if one is left (decide_rf_reads, src/machine/rf.cpp).
+// The vector register a collect stage or command slot asks for next (or the beat after it
+// when `skip_one` is set, because its current beat is already staged in late_read_req_q_).
 std::optional<uint8_t> Machine::next_collect_register(
-    const DecodedInstruction& inst, bool pair, bool address_read, bool data_read, bool data) {
-    if (data) return pair && !address_read && inst.src1 != inst.src0 ? std::optional<uint8_t>{inst.src1} : std::nullopt;
-    if (!address_read) return inst.src0;
-    if (pair && !data_read) return inst.src1;
+    const DecodedInstruction& inst, bool pair, bool address_read, bool data_read, bool skip_one) {
+    if (!address_read) {
+        if (!skip_one) return inst.src0;
+        return pair && inst.src1 != inst.src0 ? std::optional<uint8_t>{inst.src1} : std::nullopt;
+    }
+    if (pair && !data_read && !skip_one) return inst.src1;
     return std::nullopt;
 }
 
-// What a read granted now latches: the address when it is the named reader's first read, else
-// the data. Both when a pair's two registers are one.
-Machine::CollectRead Machine::collect_read(const DecodedInstruction& inst, bool pair, bool address_read, bool named) {
-    const bool address = named && !address_read;
+// What a sampled collect register latches: the address on the first read, else the data (both
+// when a pair names the same register twice).
+Machine::CollectRead Machine::collect_read(const DecodedInstruction& inst, bool pair, bool address_read) {
+    const bool address = !address_read;
     return CollectRead{address, !address || (pair && inst.src1 == inst.src0)};
 }
 

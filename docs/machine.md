@@ -101,12 +101,19 @@ bank's read pipeline: the RAM's stages, then `rf.read_window_cycles - 1` holding
 (`booked_operand`). `r2ur` reads its register the same way.
 
 The units that read registers after issue (the shared-memory collect stages, the load /
-store unit, `acc.st`) take any cycle of their bank that no read of a window has booked.
-One that is denied gets a bubble if a booked read also has the bank in the cycle after
-the denial: `rf.read_window_cycles + 2` cycles after the denial, one cycle of that bank
-that issue may not book, one such bubble a bank at a time (`drive_rf_read_policy`, the
-summary's `read_bubbles`). If the bank is free in that next cycle a reader takes it and no
-bubble is made. An arithmetic instruction is not
+store unit, `acc.st`) do not go to the register file themselves. Each offers the register
+it wants next, one of the offers is picked into a single request register, and the
+register file sees that one request: an address and whom the word is for
+(`src/machine/rf.cpp` `decide_rf_reads`). The request reads in the first cycle its bank
+has no booked read, a cycle after it was picked at the soonest, and the word goes back on
+one bus to the unit that asked. A unit that reads several registers offers the next one
+while the current one is at the register file, so a `stg.v8` or an `acc.st.v8` still reads
+a register a cycle. An `sts` or a `stg` reads its address and then its data. A request
+that is denied gets a bubble if a booked read also has the bank in the cycle after the
+denial: `rf.read_window_cycles + 2` cycles after the denial, one cycle of that bank that
+issue may not book, one such bubble a bank at a time (`drive_rf_read_policy`, the
+summary's `read_bubbles`). If the bank is free in that next cycle the request takes it and
+no bubble is made. An arithmetic instruction is not
 refused for a bubble in its window unless its reads no longer fit beside it: it reads a
 cycle later in the window.
 

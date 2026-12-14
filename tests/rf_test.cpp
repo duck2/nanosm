@@ -518,7 +518,7 @@ TEST(Rf, acc_ld_pipeline_freeze) {
 TEST(Rf, writeback_buffer) {
     auto profile = canonical_profile();
     const auto wd = profile.rf_write_depth_cycles;
-    profile.timing.fadd = shifted_fadd_latency(profile, 10);
+    profile.timing.fadd = shifted_fadd_latency(profile, 12);
     auto machine = debug_machine(profile, R"(
         sread r20, LANE_ID
         mov r21, 7
@@ -531,6 +531,8 @@ TEST(Rf, writeback_buffer) {
         fadd r40, r4, r4
         fadd r42, r4, r4
         fadd r44, r4, r4
+        fadd r46, r4, r4
+        fadd r48, r4, r4
         lds.uni r2, [ur1] {pred=PT, stall=0, set=sb0, wait=-}
         lds.uni r6, [ur1 + 4] {pred=PT, stall=0, set=sb1, wait=-}
         sts [r20 + 1024], r21 {pred=PT, stall=0, set=sb2, wait=-}
@@ -547,7 +549,7 @@ TEST(Rf, writeback_buffer) {
     const auto g0 = written.at(2).at(0) - wd; // entry 0's RF write grant
     require_eq(written.at(6).at(0), g0 + 1 + wd, "the second load's landing (the cycle after the first's)", log);
     require_eq(reads[2], g0 + 1, "the third load's round grant (the cycle after entry 0's RF write grant)", log);
-    require(reads[2] > issued_at(*machine, 14 * 8).at(0) + issue_to_shmem_grant(profile),
+    require(reads[2] > issued_at(*machine, 16 * 8).at(0) + issue_to_shmem_grant(profile),
         "the third load did not have to wait for an entry" + log);
     require(store_cycle.has_value() && *store_cycle < g0, "port A did not serve the sts while both entries held words" + log);
     require(machine->read_reg(0, 7, 8) == 0x102, "the third load's word");
@@ -575,10 +577,10 @@ TEST(Rf, helper_contract) {
             ex2 r5, r2
             shli r9, r0, 2 {pred=PT, stall=16, set=-, wait=-}
             acc.ld r11, [ur8, 64] {pred=PT, stall=0, set=sb2, wait=-}
-            lds r7, [r9 + 256] {pred=PT, stall=0, set=sb0, wait=-}
-            sts [r9 + 512], r4 {pred=PT, stall=0, set=sb1, wait=-}
             add r14, r11, r11 {pred=PT, stall=0, set=-, wait=sb2}
+            lds r7, [r9 + 256] {pred=PT, stall=0, set=sb0, wait=-}
             add r12, r7, r7 {pred=PT, stall=0, set=-, wait=sb0}
+            sts [r9 + 512], r4 {pred=PT, stall=0, set=sb1, wait=-}
             halt {pred=PT, stall=0, set=-, wait=sb1}
         )"), profile);
         auto machine = debug_machine(profile, kernel);
@@ -620,9 +622,9 @@ TEST(Rf, helper_contract) {
 
         // lds r7, [r9 + 256]: one round. Its depbar waiter is the add r12.
         {
-            const auto i = issue(12);
+            const auto i = issue(13);
             const auto name = what + "lds: ";
-            require(sampled_once(9, i + 2), name + "the address was not sampled by the collect stage in its cycle" + log);
+            require(sampled_once(9, i + 3), name + "the address was not sampled by the collect stage in its cycle" + log);
             const auto reads = grants_of(*machine, "A-read");
             require(reads.size() == 1 && reads[0].cycle == i + issue_to_shmem_grant(profile, true),
                 name + "A-read grant:" + describe(reads));
@@ -632,19 +634,19 @@ TEST(Rf, helper_contract) {
             require_eq(landed.at(7), std::vector<uint64_t>{port + wd}, name + "landed (port + Wd)");
             require(sb0.at(port + wd) == 1 && sb0.at(port + wd + 1) == 0,
                 name + "the depbar did not clear at the visibility (W + Wd + 1)");
-            require_eq(issue(15), port + wd + 1 + nanosm::depbar_zero_to_issue,
+            require_eq(issue(14), port + wd + 1 + nanosm::depbar_zero_to_issue,
                 name + "the waiting add's issue (the cycle after the visibility)", log);
             require(port + wd + 1 - i >= floor, name + "visible before the floor");
         }
 
         // sts [r9 + 512], r4: one round.
         {
-            const auto i = issue(13);
+            const auto i = issue(15);
             const auto name = what + "sts: ";
-            require(sampled_once(4, i + 2) && sampled_once(9, i + 2),
-                name + "the address and data were not sampled together by the collect stage in its cycle" + log);
+            require(sampled_once(9, i + 3) && sampled_once(4, i + 4),
+                name + "the address and data were not sampled on consecutive cycles by the collect stage" + log);
             const auto writes = grants_of(*machine, "A-write");
-            require(writes.size() == 1 && writes[0].cycle == i + issue_to_shmem_grant(profile, true),
+            require(writes.size() == 1 && writes[0].cycle == i + issue_to_shmem_grant(profile, true) + 1,
                 name + "A-write grant:" + describe(writes));
             require_eq(stored, writes[0].cycle + profile.shmem_port_a_depth, name + "the word reached the RAM (D after the grant)");
         }
@@ -670,7 +672,7 @@ TEST(Rf, helper_contract) {
                 name + "not presented at the RF port after the pipeline stage" + log);
             require(landed.at(11).size() == 2 && landed.at(11).back() == port + wd,
                 name + "did not land at port + Wd (after the mov's 77)");
-            require_eq(issue(14), port + wd + 1 + nanosm::depbar_zero_to_issue,
+            require_eq(issue(12), port + wd + 1 + nanosm::depbar_zero_to_issue,
                 name + "the waiting add's issue (the cycle after the visibility)", log);
             require(port + wd + 1 - i >= floor, name + "visible before the floor");
         }
@@ -1374,8 +1376,8 @@ TEST(Rf, async_reader_gets_a_bubble) {
         require_eq(issued_at(*machine, (6 + i) * 8), std::vector<uint64_t>{a + 1 + i},
             "stream instruction " + std::to_string(i) + "'s issue (back to back)", log);
     }
-    // The beat asks from the cycle after its dispatch and is denied at once.
-    const auto denied = a + nanosm::issue_to_dispatch(profile) + 1;
+    // The beat stages the cycle after dispatch and is denied on bank 0 the cycle after that.
+    const auto denied = a + nanosm::issue_to_dispatch(profile) + 2;
     const auto bubble = denied + profile.rf_read_window_cycles + 2;
     require_eq(rf_events(*machine, "RF read", 0), std::vector<uint64_t>{bubble}, "the beat's read (the bubble)", log);
     std::vector<uint64_t> stream_reads;
@@ -1435,12 +1437,12 @@ TEST(Rf, async_readers_round_robin) {
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
         const auto a = issued_at(*machine, 14 * 8).at(0);
-        // The beat is denied the cycle after its dispatch, and a bubble comes `lead` after a
-        // denial. The LSU loses the first bubble to the beat, which is its denial for the next.
-        const auto denied = a + nanosm::issue_to_dispatch(profile) + 1;
+        // The beat stages at dispatch + 1 and is denied at dispatch + 2. The LSU enters the
+        // stage as the beat samples in bubble 1, is denied the next cycle, and takes bubble 2.
+        const auto denied = a + nanosm::issue_to_dispatch(profile) + 2;
         const auto lead = profile.rf_read_window_cycles + 2;
         require_eq(last_rf_read(*machine, 0), denied + lead, "the acc.st's read (the first bubble)", log);
-        require_eq(last_rf_read(*machine, 18), denied + 2 * lead, "the LSU's read (the next bubble)", log);
+        require_eq(last_rf_read(*machine, 18), denied + 2 * lead + 1, "the LSU's read (the next bubble)", log);
         std::vector<uint64_t> issues;
         for (uint32_t i = 0; i < 24; ++i) issues.push_back(issued_at(*machine, (16 + i) * 8).at(0));
         require_reads_in_windows(*machine, profile, 30, issues, log);
@@ -1481,17 +1483,17 @@ TEST(Rf, async_readers_round_robin) {
         auto results = issues;
         for (auto& cycle : results) cycle += nanosm::issue_to_port(addi, profile);
         require_eq(rf_events(*machine, "RF write", 41), results, "the addis' results at the write port (none late)", log);
-        // Beat 0 wants its bank from dispatch + 1, beat j from the cycle after beat j - 1's grant.
-        // Two readers share a bank's bubbles, one bubble at a time.
+        // Beat 0 tries its bank from dispatch + 2, beat j from the cycle after beat j - 1's grant.
+        // Two readers alternate through the single late-read stage, one bubble at a time.
         uint32_t longest = 0;
-        auto ready = a + t + 1;
+        auto ready = a + t + 2;
         for (uint32_t j = 0; j < 8; ++j) {
             const auto grant = last_rf_read(*machine, static_cast<uint8_t>(j));
             require(grant >= ready, "a beat was read before it was wanted");
             longest = std::max(longest, static_cast<uint32_t>(grant - ready));
             ready = grant + 1;
         }
-        require(longest <= 2 * (profile.rf_read_window_cycles + 2),
+        require(longest <= 2 * (profile.rf_read_window_cycles + 3),
             "an acc.st beat waited " + std::to_string(longest) + " cycles" + log);
         const auto& summary = machine->trace().summary();
         require(summary.rf_read_bubbles > 0 && summary.rf_window_refusals > 0,
@@ -1636,7 +1638,7 @@ TEST(Rf, sixteen_warps) {
 }
 
 // Two late writers on opposite free banks share one late-write bus: the tie flips on contested
-// offers, stays pinned across solo offers, and the loser wins the next contested offer.
+// offers, stays pinned across an odd count of solo grants, and the loser wins the next tie.
 TEST(Rf, late_write_double_offer_and_pinned_tie) {
     const auto& profile = canonical_profile();
     const auto wd = profile.rf_write_depth_cycles;
@@ -1657,13 +1659,15 @@ TEST(Rf, late_write_double_offer_and_pinned_tie) {
         "nop {pred=PT, stall=0, set=-, wait=sb0|sb1}\n"
         "lds.uni r9, [ur1 + 4] {pred=PT, stall=0, set=sb2, wait=-}\n"
         "nop {pred=PT, stall=0, set=-, wait=sb2}\n"
+        "lds.uni r13, [ur1 + 8] {pred=PT, stall=0, set=sb2, wait=-}\n"
+        "nop {pred=PT, stall=0, set=-, wait=sb2}\n"
         "lds r8, [r0 + 64] {pred=PT, stall=" + gap + ", set=sb3, wait=-}\n"
         "acc.ld r11, [ur0, 64] {pred=PT, stall=0, set=sb4, wait=-}\n"
         "halt {pred=PT, stall=0, set=-, wait=sb3|sb4}\n");
-    const auto landed = watch_registers(*machine, {6, 7, 8, 9, 11});
+    const auto landed = watch_registers(*machine, {6, 7, 8, 9, 11, 13});
     const auto log = " | issues" + issue_log(*machine);
     const auto p1 = issued_at(*machine, 7 * 8).at(0) + lds_delay;
-    const auto p2 = issued_at(*machine, 12 * 8).at(0) + lds_delay;
+    const auto p2 = issued_at(*machine, 14 * 8).at(0) + lds_delay;
     require_eq(rf_events(*machine, "RF write", 6), std::vector<uint64_t>{p1}, "first double offer winner", log);
     require_eq(rf_events(*machine, "RF write", 7), std::vector<uint64_t>{p1 + 1}, "first double offer loser", log);
     require_eq(landed.at(6), std::vector<uint64_t>{p1 + wd}, "first winner landing", log);
@@ -1676,7 +1680,8 @@ TEST(Rf, late_write_double_offer_and_pinned_tie) {
     require_eq(machine->trace().summary().rf_simt_inhibited, 0u, "no fixed write inhibition");
     require_lanes(*machine, 6, [](uint32_t lane) { return 0x100 + lane; }, "first lds data");
     require_lanes(*machine, 7, 77u, "first acc.ld data");
-    require_lanes(*machine, 9, 0x101u, "solo lds.uni data");
+    require_lanes(*machine, 9, 0x101u, "first solo lds.uni data");
+    require_lanes(*machine, 13, 0x102u, "second solo lds.uni data");
     require_lanes(*machine, 8, [](uint32_t lane) { return 0x100 + 16 + lane; }, "second lds data");
     require_lanes(*machine, 11, 77u, "second acc.ld data");
 }
@@ -1808,14 +1813,14 @@ TEST(Rf, read_bubble_filter_skips_free_next_cycle) {
         "nop {pred=PT, stall=16, set=-, wait=-}\n";
     {
         auto machine = debug_machine(profile, setup +
-            "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d) + ", set=sb0, wait=-}\n"
+            "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d + 1) + ", set=sb0, wait=-}\n"
             "addi r1, r24, 1 {pred=PT, stall=3, set=-, wait=-}\n"
             "fma r11, r10, r12, r14\n"
             "acc.ld r16, [ur2, 64] {pred=PT, stall=0, set=sb1, wait=sb0}\n"
             "halt {pred=PT, stall=0, set=-, wait=sb1}\n");
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
-        const auto t = issued_at(*machine, 10 * 8).at(0) + d + 1;
+        const auto t = issued_at(*machine, 10 * 8).at(0) + d + 2;
         require_eq(rf_events(*machine, "RF read", 0), std::vector<uint64_t>{t + 1},
             "async reader served when bank opens", log);
         require_eq(issued_at(*machine, 12 * 8), std::vector<uint64_t>{t + 2},
@@ -1832,13 +1837,13 @@ TEST(Rf, read_bubble_filter_skips_free_next_cycle) {
         std::string addis;
         for (uint32_t i = 0; i < stream; ++i) addis += "addi r1, r24, " + std::to_string(i + 1) + "\n";
         auto machine = debug_machine(profile, setup +
-            "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d) + ", set=sb0, wait=-}\n" +
+            "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d + 1) + ", set=sb0, wait=-}\n" +
             addis +
             "acc.ld r16, [ur2, 64] {pred=PT, stall=0, set=sb1, wait=sb0}\n"
             "halt {pred=PT, stall=0, set=-, wait=sb1}\n");
         machine->run();
         const auto log = " | issues" + issue_log(*machine);
-        const auto t = issued_at(*machine, 10 * 8).at(0) + d + 1;
+        const auto t = issued_at(*machine, 10 * 8).at(0) + d + 2;
         const auto bubble = t + profile.rf_read_window_cycles + 2;
         require_eq(rf_events(*machine, "RF read", 0), std::vector<uint64_t>{bubble},
             "async reader served in bubble cycle", log);
@@ -1846,5 +1851,233 @@ TEST(Rf, read_bubble_filter_skips_free_next_cycle) {
         require_lanes(*machine, 1, 5u + stream, "sustained collision last addi data");
         require_lanes(*machine, 16, [](uint32_t lane) { return lane; }, "sustained acc.st round trip");
         check_read_capacity(*machine, profile);
+    }
+}
+
+// Staged late RF read contract: single-word streaming via 1-beat lookahead without pair reads,
+// coalesced src0 == src1 in one beat, and WAR plus read-depbar held until the actual RF sample.
+TEST(Rf, late_read_stage_lookahead_and_no_pair) {
+    const auto& profile = canonical_profile();
+    {
+        auto machine = debug_machine(profile, R"(
+            sread r0, LANE_ID
+            shli r0, r0, 2
+            mov r5, 42
+            sts [r0], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            nop {pred=PT, stall=12, set=-, wait=sb0}
+            sts [r0 + 64], r0 {pred=PT, stall=0, set=sb1, wait=-}
+            halt {pred=PT, stall=0, set=-, wait=sb1}
+        )");
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto s_pair = issued_at(*machine, 3 * 8).at(0);
+        const auto s_same = issued_at(*machine, 5 * 8).at(0);
+        const auto r0_reads = rf_events(*machine, "RF read", 0);
+        const auto r5_reads = rf_events(*machine, "RF read", 5);
+        require(std::count(r0_reads.begin(), r0_reads.end(), s_pair + 3) == 1 &&
+                std::count(r5_reads.begin(), r5_reads.end(), s_pair + 4) == 1,
+            "cross-bank sts did not stream address then data on consecutive beats" + log);
+        require_eq(std::count(r0_reads.begin(), r0_reads.end(), s_same + 3), 1,
+            "coalesced sts did not sample once", log);
+        require_eq(grant_cycles(*machine, "A-write", "simt"),
+            std::vector<uint64_t>{s_pair + issue_to_shmem_grant(profile, true) + 1,
+                s_same + issue_to_shmem_grant(profile, true)},
+            "sts A-write grants for distinct vs coalesced sources", log);
+        require_lanes(shmem_lanes(*machine, 0), 42u, "distinct sts data");
+        require_lanes(shmem_lanes(*machine, 64), [](uint32_t lane) { return 4 * lane; }, "coalesced sts data");
+    }
+    {
+        auto machine = gmem_debug_machine(profile, R"(
+            sread r0, LANE_ID
+            shli r0, r0, 2
+            mov r5, 77
+            stg [r0 + 256], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            halt {pred=PT, stall=0, set=-, wait=sb0}
+        )");
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto i = issued_at(*machine, 3 * 8).at(0);
+        const auto r0_reads = rf_events(*machine, "RF read", 0);
+        const auto r5_reads = rf_events(*machine, "RF read", 5);
+        require(std::count(r0_reads.begin(), r0_reads.end(), i + 3) == 1 &&
+                std::count(r5_reads.begin(), r5_reads.end(), i + 4) == 1,
+            "cross-bank stg did not stream address then data on consecutive beats" + log);
+        require_lanes(gmem_lanes(*machine, 256), 77u, "cross-bank stg data");
+    }
+    {
+        std::string body = "umov ur2, 0\nsread r0, LANE_ID\n";
+        for (uint32_t j = 1; j < 8; ++j) body += "addi r" + std::to_string(j) + ", r0, " + std::to_string(10 * j) + "\n";
+        body += "nop {pred=PT, stall=12, set=-, wait=-}\n"
+                "acc.st.v8 [ur2, 64], r0 {pred=PT, stall=0, set=sb0, wait=-}\n"
+                "acc.ld.v8 r16, [ur2, 64] {pred=PT, stall=0, set=sb1, wait=sb0}\n"
+                "halt {pred=PT, stall=0, set=-, wait=sb1}\n";
+        auto machine = debug_machine(profile, body);
+        machine->run();
+        const auto log = " | issues" + issue_log(*machine);
+        const auto base = issued_at(*machine, 10 * 8).at(0) + nanosm::issue_to_dispatch(profile) + 2;
+        for (uint32_t j = 0; j < 8; ++j) {
+            require_eq(last_rf_read(*machine, static_cast<uint8_t>(j)), base + j,
+                "acc.st.v8 beat did not stream one beat per cycle", log);
+            require_lanes(*machine, 16 + j, [j](uint32_t lane) { return lane + 10 * j; }, "acc.st.v8 round trip");
+        }
+    }
+    {
+        auto depbar_test = debug_machine(profile,
+            "sread r0, LANE_ID\n"
+            "shli r0, r0, 2\n"
+            "mov r24, 5\n"
+            "nop {pred=PT, stall=12, set=-, wait=-}\n"
+            "lds r6, [r0] {pred=PT, stall=2, set=sb0, read=sb1, wait=-}\n"
+            "addi r1, r24, 1\n"
+            "addi r1, r24, 2\n"
+            "addi r1, r24, 3\n"
+            "addi r1, r24, 4\n"
+            "addi r1, r24, 5\n"
+            "mov r0, 99 {pred=PT, stall=0, set=-, wait=sb1}\n"
+            "halt {pred=PT, stall=0, set=-, wait=sb0}\n");
+        depbar_test->run();
+        const auto log = " | issues" + issue_log(*depbar_test);
+        const auto lds_i = issued_at(*depbar_test, 4 * 8).at(0);
+        const auto bubble = lds_i + 3 + profile.rf_read_window_cycles + 2;
+        require_eq(last_rf_read(*depbar_test, 0), bubble, "held lds address sample", log);
+        require_eq(issued_at(*depbar_test, 10 * 8), std::vector<uint64_t>{bubble + 1 + nanosm::depbar_zero_to_issue},
+            "writer waited for sample rather than staging", log);
+        require_lanes(*depbar_test, 6, [](uint32_t lane) { return 0x100 + lane; }, "held lds data");
+        require_lanes(*depbar_test, 0, 99u, "overwritten address register");
+#if NANOSM_SANITIZER
+        const auto d = nanosm::issue_to_dispatch(profile);
+        auto war_test = debug_machine(profile,
+            "umov ur2, 0\n"
+            "sread r0, LANE_ID\n"
+            "mov r24, 5\n"
+            "nop {pred=PT, stall=12, set=-, wait=-}\n"
+            "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d + 1) + ", set=sb0, wait=-}\n"
+            "addi r1, r24, 1\n"
+            "addi r1, r24, 2\n"
+            "mov r0, 99\n"
+            "halt {pred=PT, stall=0, set=-, wait=sb0}\n");
+        expect_panic(*war_test, {"RF WAR hazard", "r0"}, "overwrite while staged late read is held on denial");
+#endif
+    }
+}
+
+// Plain lds and sts streams match steady-state collect throughput, and a fed stg.v8 stream under
+// nonstop dual-bank FMA saturation keeps zero DRAM bus gaps between write beats.
+TEST(Rf, late_read_streams_and_fed_stg_v8_under_fma) {
+    const auto& profile = canonical_profile();
+    {
+        auto machine = debug_machine(profile, R"(
+            sread r0, LANE_ID
+            shli r0, r0, 2
+            nop {pred=PT, stall=12, set=-, wait=-}
+            lds r2, [r0] {pred=PT, stall=0, set=sb0, wait=-}
+            lds r4, [r0 + 64] {pred=PT, stall=0, set=sb0, wait=-}
+            lds r6, [r0 + 128] {pred=PT, stall=0, set=sb0, wait=-}
+            lds r8, [r0 + 192] {pred=PT, stall=0, set=sb0, wait=-}
+            lds r10, [r0 + 256] {pred=PT, stall=0, set=sb0, wait=-}
+            lds r12, [r0 + 320] {pred=PT, stall=0, set=sb0, wait=-}
+            halt {pred=PT, stall=0, set=-, wait=sb0}
+        )");
+        machine->run();
+        const auto grants = grant_cycles(*machine, "A-read", "simt");
+        require_eq(grants.size(), std::size_t{6}, "lds stream grant count");
+        for (std::size_t k = 1; k < grants.size(); ++k) {
+            require_eq(grants[k] - grants[k - 1], uint64_t{profile.rf_read_latency_cycles + 2},
+                "lds stream steady spacing");
+        }
+    }
+    {
+        auto machine = debug_machine(profile, R"(
+            sread r0, LANE_ID
+            shli r0, r0, 2
+            mov r5, 11
+            nop {pred=PT, stall=12, set=-, wait=-}
+            sts [r0], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            sts [r0 + 64], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            sts [r0 + 128], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            sts [r0 + 192], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            sts [r0 + 256], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            sts [r0 + 320], r5 {pred=PT, stall=0, set=sb0, wait=-}
+            halt {pred=PT, stall=0, set=-, wait=sb0}
+        )");
+        machine->run();
+        const auto grants = grant_cycles(*machine, "A-write", "simt");
+        require_eq(grants.size(), std::size_t{6}, "sts stream grant count");
+        for (std::size_t k = 1; k < grants.size(); ++k) {
+            require_eq(grants[k] - grants[k - 1], uint64_t{profile.rf_read_latency_cycles + 3},
+                "sts stream steady spacing");
+        }
+    }
+    {
+        auto run_fed_stg_v8 = [&](uint32_t group_lanes, const std::string& alu_pair) {
+            std::string src = R"(
+                .warps 4
+                usread %wid, WARP_ID
+                usetp.eq.u32 p0, %wid, 0
+                @p0 bra.uni store_warp
+                mov %a0, 1.0
+                mov %a1, 2.0
+                mov %b0, 3.0
+                mov %b1, 4.0
+                mov %c0, 5.0
+                mov %c1, 6.0
+                umov %cnt, 90
+            fma_loop:
+            )";
+            for (int k = 0; k < 4; ++k) src += alu_pair;
+            src += R"(
+                uaddi %cnt, %cnt, -1
+                usetp.ne.u32 p1, %cnt, 0
+                @p1 bra.uni fma_loop
+                halt
+            store_warp:
+                .reg %v<8>
+                sread %lane, LANE_ID
+                shli %addr, %lane, 5
+                addi %v0, %lane, 100
+                addi %v1, %lane, 200
+                addi %v2, %lane, 300
+                addi %v3, %lane, 400
+                addi %v4, %lane, 500
+                addi %v5, %lane, 600
+                addi %v6, %lane, 700
+                addi %v7, %lane, 800
+                stg.v8 [%addr], %v0
+                stg.v8 [%addr + 512], %v0
+                stg.v8 [%addr + 1024], %v0
+                stg.v8 [%addr + 1536], %v0
+                halt
+            )";
+            auto run_profile = profile;
+            run_profile.lsu_store_group_lanes = group_lanes;
+            nanosm::validate_device_profile(run_profile);
+            auto launch = launch_warps(4);
+            image_bytes(launch.gmem_image, 4096);
+            nanosm::Machine machine(run_profile, compile(src, run_profile), std::move(launch));
+            machine.enable_edge_probe();
+            machine.run();
+            std::vector<uint64_t> ticks;
+            for (const auto& event : machine.edge_events()) {
+                if (event.edge == LsuEdge::bus_write_beat) ticks.push_back(event.dram_tick);
+            }
+            const std::string tag = "group_lanes=" + std::to_string(group_lanes) + ": ";
+            require_eq(ticks.size(), std::size_t{256}, tag + "stg.v8 write beat count");
+            for (std::size_t k = 1; k < ticks.size(); ++k) {
+                require_eq(ticks[k] - ticks[k - 1], uint64_t{1},
+                    tag + "steady DRAM write beat gap under RF contention");
+            }
+            require(machine.trace().summary().rf_read_bubbles > 0,
+                tag + "expected RF read bubbles under RF contention");
+            for (uint32_t s = 0; s < 4; ++s) {
+                for (uint32_t j = 0; j < 8; ++j) {
+                    require_lanes(gmem_lanes(machine, 512 * s + 4 * j, 32),
+                        [j](uint32_t lane) { return lane + 100 * (j + 1); }, tag + "fed stg.v8 data");
+                }
+            }
+        };
+        run_fed_stg_v8(profile.lsu_store_group_lanes,
+            "    fma %d0, %a0, %b1, %c0\n    fma %d1, %a1, %b0, %c1\n");
+        run_fed_stg_v8(8,
+            "    fadd %d0, %a0, %b1\n    fadd %d1, %a1, %b0\n");
     }
 }

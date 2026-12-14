@@ -475,7 +475,7 @@ TEST(Lsu, read_depbar_on_global_forms) {
     const auto at = [&](uint32_t index) { return issued_at(machine, 8 * index).at(0); };
     require(bars.at(at(12))[0] == 1, "the writer of the stg.v8's data did not issue before the store completed");
     const auto zero_to_issue = nanosm::depbar_zero_to_issue;
-    require(at(14) == at(13) + 3 + zero_to_issue && bars.at(at(14))[2] == 1,
+    require(at(14) == at(13) + 4 + zero_to_issue && bars.at(at(14))[2] == 1,
         "the writer of the ldg's address did not issue the cycle after sb3 was zero, before its load landed");
     std::optional<uint64_t> data_read; // the stg's data (r1) into the store buffer
     for (const auto& event : machine.edge_events()) {
@@ -998,8 +998,8 @@ TEST(Lsu, lsu_no_fall_through_timelines) {
         "gather: bus -> FIFO read -> RF is not the ingress latency, then a cycle");
     require(all_equal(t.store_rf_to_egress, canonical_profile().rf_read_latency_cycles + 1),
         "stg.v8: a group's eighth RF read beat -> its first egress word is not Lr + 1 cycles");
-    require(all_equal(t.store_drain_to_next_rf, 0),
-        "stg.v8: the next group's first read beat is not in the cycle the store buffer drained");
+    require(all_equal(t.store_drain_to_next_rf, 2),
+        "stg.v8: the next group's first read beat did not sample after store buffer drain and staging");
     require(all_equal(t.store_slot_to_request, 1), "stg.v8: complete slot -> write request is not the egress latency");
     require(all_equal(t.store_request_to_bus, 0), "stg.v8: an accepted write did not start on the idle bus");
     require(all_equal(t.store_ack_after_last_beat, 4), "stg.v8: the ack is not latency_dram_ticks after the last beat");
@@ -1267,7 +1267,7 @@ TEST(Lsu, writer_of_an_ldg_v8_address_waits_on_the_read_depbar) {
     for (const auto& event : machine->edge_events()) {
         if (event.edge == LsuEdge::rf_write_beat) first_write = std::min(first_write, event.cycle);
     }
-    require(writer == loaded + 3 + nanosm::depbar_zero_to_issue && writer < first_write,
+    require(writer == loaded + 4 + nanosm::depbar_zero_to_issue && writer < first_write,
         "the writer of the address did not issue the cycle after the read depbar was zero, before its data came back" +
             issue_log(*machine));
     require_lanes(*machine, 0, [](uint32_t lane) { return 32 * lane + 512; }, "the addi");
@@ -1294,7 +1294,7 @@ TEST(Lsu, stg_registers_in_one_bank) {
     const auto i = issued_at(*machine, 3 * 8).at(0);
     const auto address = rf_events(*machine, "RF read", 0);
     const auto data = rf_events(*machine, "RF read", 6);
-    require(std::count(address.begin(), address.end(), i + 2) == 1 && std::count(data.begin(), data.end(), i + 3) == 1,
+    require(std::count(address.begin(), address.end(), i + 3) == 1 && std::count(data.begin(), data.end(), i + 4) == 1,
         "the command slot did not read the address first and the data the cycle after" + issue_log(*machine));
     require_lanes(gmem_lanes(*machine, 64), 9, "stg data");
 }

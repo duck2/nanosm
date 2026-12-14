@@ -38,7 +38,7 @@ Exit codes: `0` on `PASS`, `1` on `FAIL`, `2` on CLI usage error. Printed verdic
 Human-readable output:
 
 ```text
-PASS l1_7_matmul_small_k cycles=43677 baseline=43677 ratio=1.000x warps=1 (5/5 cases, 2/2 jitter)
+PASS l1_7_matmul_small_k cycles=43685 baseline=43685 ratio=1.000x warps=1 (5/5 cases, 2/2 jitter)
 ```
 
 On failure (compile error, static check, wrong output, guard corruption, or sanitizer/jitter race):
@@ -50,7 +50,7 @@ FAIL l1_7_matmul_small_k case 0 Outputs: first wrong at (0, 0): actual 14.25, ex
 Machine-readable `--json` output (one JSON object per run; `--summary` adds `"summary"`):
 
 ```json
-{"pass":true,"task":"l1_7_matmul_small_k","cycles":43677,"caseCycles":[43677,43677,43677,43677,43677],"baselineCycles":43677,"ratio":1,"warps":1,"maxAbsErr":0.000010147690773010254,"maxRelErr":0.0005085033052714843,"jitter":{"jitter-fast":{"pass":true,"cycles":42873},"jitter-slow":{"pass":true,"cycles":60201}},"message":"ok"}
+{"pass":true,"task":"l1_7_matmul_small_k","cycles":43685,"caseCycles":[43685,43685,43685,43685,43685],"baselineCycles":43685,"ratio":1,"warps":1,"maxAbsErr":0.000010147690773010254,"maxRelErr":0.0005085033052714843,"jitter":{"jitter-fast":{"pass":true,"cycles":42881},"jitter-slow":{"pass":true,"cycles":60209}},"message":"ok"}
 ```
 
 `cycles` is the mean cycle count across the 5 cases on `profiles/nanosm-v0.json`, and `ratio` is `baselineCycles / cycles` (higher is faster).
@@ -100,14 +100,14 @@ Pinned to `ScalingIntelligence/KernelBench@423217d9fda91e0c2d67e4a43bf62f96f6d10
 
 | Task ID | Role | Upstream File | Port Shape & Dtypes | Baseline Cycles | Warps |
 |---|---|---|---|---:|---:|
-| `l1_7_matmul_small_k` | Scored | `level1/7_Matmul_with_small_K_dimension_.py` | `M=128, N=128, K=64` (`A/B` fp16, `C` fp32, `96 KiB`) | `43,677` | `1` |
-| `l1_6_matmul_large_k` | Scored | `level1/6_Matmul_with_large_K_dimension_.py` | `M=128, N=128, K=1024` (`A/B` fp16, `C` fp32, `576 KiB`) | `442,191` | `1` |
-| `l1_17_matmul_transposed_b` | Scored | `level1/17_Matmul_with_transposed_B.py` | `M=128, N=128, K=256`, `B` `[N, K]` (`A/B` fp16, `C` fp32, `192 KiB`) | `120,527` | `1` |
-| `l1_14_matmul_upper_triangular` | Scored | `level1/14_Matmul_for_upper_triangular_matrices.py` | `N=128` upper-triangular (`A/B` fp16, `C` fp32, `128 KiB`) | `90,351` | `1` |
-| `l1_97_scaled_dot_product_attention` | Scored | `level1/97_ScaledDotProductAttention.py` | `H=2, S_q=64, S_kv=256, D=128` (`Q/K/V` fp16, `O` fp32, `352 KiB`) | `279,421` | `2` |
-| `l1_67_conv_1d` | Scored | `level1/67_conv_standard_1D.py` | `L_in=258 -> 256, C_in=64, C_out=128, K_w=3` (`X/W` fp16, `OUT` fp32, `~208 KiB`) | `189,217` | `1` |
-| `l1_23_softmax` | Streaming control | `level1/23_Softmax.py` | `(64, 256)` dim=1 (`X/OUT` fp32, `128 KiB`) | `50,135` | `4` |
-| `l2_76_gemm_add_relu` | Scored | `level2/76_Gemm_Add_ReLU.py` | `M=128, N=128, K=128`, `W` `[N, K]` (`X/W` fp16, `BIAS/Y` fp32, `~128.5 KiB`) | `74,343` | `1` |
-| `l2_1_conv2d_relu_bias_add` | Scored | `level2/1_Conv2D_ReLU_BiasAdd.py` | `18x18 -> 16x16, C_in=32, C_out=128, K=3x3` (`X/W` fp16, `CONV_BIAS/BIAS/Y` fp32, `~221 KiB`) | `287,729` | `1` |
-| `l2_56_matmul_sigmoid_sum` | Scored | `level2/56_Matmul_Sigmoid_Sum.py` | `M=128, K=128, N=256 -> (128, 1)` (`X/W` fp16, `BIAS/Y` fp32, `~97.5 KiB`) | `148,589` | `1` |
-| `l3_43_mingpt_causal_attention` | Scored | `level3/43_MinGPTCausalAttention.py` | `B=1, T=64, C=128, H=2, D=64` causal block (`X/W` fp16, biases/`OUT` fp32, `~178 KiB`) | `154,869` | `1` |
+| `l1_7_matmul_small_k` | Scored | `level1/7_Matmul_with_small_K_dimension_.py` | `M=128, N=128, K=64` (`A/B` fp16, `C` fp32, `96 KiB`) | `43,685` | `1` |
+| `l1_6_matmul_large_k` | Scored | `level1/6_Matmul_with_large_K_dimension_.py` | `M=128, N=128, K=1024` (`A/B` fp16, `C` fp32, `576 KiB`) | `442,199` | `1` |
+| `l1_17_matmul_transposed_b` | Scored | `level1/17_Matmul_with_transposed_B.py` | `M=128, N=128, K=256`, `B` `[N, K]` (`A/B` fp16, `C` fp32, `192 KiB`) | `120,535` | `1` |
+| `l1_14_matmul_upper_triangular` | Scored | `level1/14_Matmul_for_upper_triangular_matrices.py` | `N=128` upper-triangular (`A/B` fp16, `C` fp32, `128 KiB`) | `90,367` | `1` |
+| `l1_97_scaled_dot_product_attention` | Scored | `level1/97_ScaledDotProductAttention.py` | `H=2, S_q=64, S_kv=256, D=128` (`Q/K/V` fp16, `O` fp32, `352 KiB`) | `279,765` | `2` |
+| `l1_67_conv_1d` | Scored | `level1/67_conv_standard_1D.py` | `L_in=258 -> 256, C_in=64, C_out=128, K_w=3` (`X/W` fp16, `OUT` fp32, `~208 KiB`) | `189,233` | `1` |
+| `l1_23_softmax` | Streaming control | `level1/23_Softmax.py` | `(64, 256)` dim=1 (`X/OUT` fp32, `128 KiB`) | `50,549` | `4` |
+| `l2_76_gemm_add_relu` | Scored | `level2/76_Gemm_Add_ReLU.py` | `M=128, N=128, K=128`, `W` `[N, K]` (`X/W` fp16, `BIAS/Y` fp32, `~128.5 KiB`) | `74,419` | `1` |
+| `l2_1_conv2d_relu_bias_add` | Scored | `level2/1_Conv2D_ReLU_BiasAdd.py` | `18x18 -> 16x16, C_in=32, C_out=128, K=3x3` (`X/W` fp16, `CONV_BIAS/BIAS/Y` fp32, `~221 KiB`) | `287,871` | `1` |
+| `l2_56_matmul_sigmoid_sum` | Scored | `level2/56_Matmul_Sigmoid_Sum.py` | `M=128, K=128, N=256 -> (128, 1)` (`X/W` fp16, `BIAS/Y` fp32, `~97.5 KiB`) | `148,641` | `1` |
+| `l3_43_mingpt_causal_attention` | Scored | `level3/43_MinGPTCausalAttention.py` | `B=1, T=64, C=128, H=2, D=64` causal block (`X/W` fp16, biases/`OUT` fp32, `~178 KiB`) | `156,921` | `1` |

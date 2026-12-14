@@ -562,52 +562,42 @@ Machine::MbarWaitSlot Machine::wait_slot_for(const QueuedEntry& entry) const {
 
 // ---- The sides' and the write-back buffer's RF ports ----
 
-// A collect stage's RF read request, from Q (next_collect_register): the read side's lds
-// address, or the write side's sts address with its data as a pair wanted in the same cycle.
-std::optional<Machine::RfReadRequest> Machine::collect_rf_read(MemoryQueue side) const {
+// A collect stage's RF read offer (or its lookahead beat when `skip_one` is set).
+std::optional<Machine::RfReadRequest> Machine::collect_rf_read(MemoryQueue side, bool skip_one) const {
     const bool write_side = side == MemoryQueue::shmem_write;
     const auto& collect = collects_[queue_index(side)].cur();
     if (!collect.has_value()) return std::nullopt;
     const auto& inst = collect->entry.instruction;
     if (inst.opcode != (write_side ? Opcode::sts : Opcode::lds)) return std::nullopt;
-    const auto next = [&](bool with_address) {
-        return next_collect_register(inst, write_side, collect->address_read, collect->data_read, with_address);
-    };
-    const auto reg = next(false);
+    const auto reg = next_collect_register(inst, write_side, collect->address_read, collect->data_read, skip_one);
     if (!reg.has_value()) return std::nullopt;
-    return RfReadRequest{collect->entry.warp, *reg, next(true)};
+    return RfReadRequest{collect->entry.warp, *reg};
 }
 
-// Each collect stage takes its RF read grant and latches the words (collect_read). The read of
-// an instruction's last vector register (an lds's address, an sts's data) lowers its read
-// depbar.
+// Each collect stage records its RF wait, and whichever side sampled latches the word and
+// lowers its read depbar on its last vector source.
 void Machine::take_collect_reads(Wires& w) {
     for (const auto side : shmem_side_queues) {
-        const auto request = collect_rf_read(side);
-        if (!request.has_value()) continue;
-        const auto& grant = w.rf_read.granted[collect_reader(side)];
-        if (!grant.words.has_value()) {
+        if (w.rf_read.waited[reader_index(collect_reader(side))] != 0) {
             trace_->shmem_bank_wait(side == MemoryQueue::shmem_write);
-            continue;
         }
-        const auto& stage = *collects_[queue_index(side)].cur();
-        const bool write_side = side == MemoryQueue::shmem_write;
-        auto& sampled = w.collect_sampled[queue_index(side)];
-        const auto latch = [&](uint8_t reg, const LaneWords& words, bool named) {
-            sanitizer_.record_async_reader_done(stage.entry.warp, reg, AsyncReader::shmem_collect);
-            const auto got = collect_read(stage.entry.instruction, write_side, stage.address_read, named);
-            if (got.address) sampled.address = words;
-            if (got.data) sampled.data = words;
-        };
-        latch(request->reg, *grant.words, true);
-        if (grant.pair_words.has_value()) latch(*request->pair, *grant.pair_words, false);
     }
-    for (const auto side : shmem_side_queues) {
-        const auto& sampled = w.collect_sampled[queue_index(side)];
-        if (!(side == MemoryQueue::shmem_write ? sampled.data : sampled.address).has_value()) continue;
-        const auto& entry = collects_[queue_index(side)].cur()->entry;
-        lower_read_depbar(w, entry.warp, entry.instruction);
+    const auto& sampled = w.rf_read.sampled;
+    if (!sampled.has_value()) return;
+    if (sampled->source != RfReader::read_collect && sampled->source != RfReader::write_collect) return;
+    const auto side = sampled->source == RfReader::read_collect ? MemoryQueue::shmem_read : MemoryQueue::shmem_write;
+    const bool write_side = side == MemoryQueue::shmem_write;
+    const auto& collect = collects_[queue_index(side)].cur();
+    const auto expected = collect_rf_read(side, false);
+    if (!collect.has_value() || !expected.has_value() ||
+        sampled->warp != expected->warp || sampled->reg != expected->reg) {
+        throw SimError("internal: RF sample does not match shmem collect stage");
     }
+    const auto& entry = collect->entry;
+    sanitizer_.record_async_reader_done(entry.warp, sampled->reg, AsyncReader::shmem_collect);
+    const auto got = collect_read(entry.instruction, write_side, collect->address_read);
+    w.collect_sampled = Wires::CollectSample{side, sampled->words, got.address, got.data};
+    if (write_side ? got.data : got.address) lower_read_depbar(w, entry.warp, entry.instruction);
 }
 
 // The write-back entries' RF write requests, one per entry: a complete entry's load result,
@@ -706,8 +696,7 @@ void Machine::drive_shmem_collects(const Wires& w) {
         auto& reg = collects_[side];
         const bool out = w.shmem.collect_out[side];
         const bool pop = w.queue_pops[side];
-        const auto& [address, data] = w.collect_sampled[side];
-        const bool sampled = address.has_value() || data.has_value();
+        const bool sampled = w.collect_sampled.has_value() && w.collect_sampled->side == queue;
         const bool counting = reg.cur().has_value() && reg.cur()->wait != 0;
         if (!out && !pop && !sampled && !counting) continue;
         auto next = reg.cur();
@@ -719,12 +708,12 @@ void Machine::drive_shmem_collects(const Wires& w) {
         }
         if (sampled) {
             if (!next.has_value() || out || pop) throw SimError("internal: an RF sample for a collect stage that moved");
-            if (address.has_value()) {
-                next->address = *address;
+            if (w.collect_sampled->address) {
+                next->address = w.collect_sampled->words;
                 next->address_read = true;
             }
-            if (data.has_value()) {
-                next->data = *data;
+            if (w.collect_sampled->data) {
+                next->data = w.collect_sampled->words;
                 next->data_read = true;
             }
             next->wait = static_cast<uint8_t>(config_.rf_read_latency_cycles - 1);

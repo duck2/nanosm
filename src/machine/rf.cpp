@@ -16,10 +16,10 @@ namespace nanosm {
 // The RF ports
 // ===========================================================================
 
-// The read schedule's and the write calendar's bookings own their ports. The async writers
-// and readers share the ports those leave free in each bank, round-robin from the bank's
-// cursor. A denied writer can set its bank's inhibit bit, a denied reader asks for a bubble:
-// both through a register, a cycle after the denial.
+// The read schedule's and write calendar's bookings own their ports. Late writers share one
+// bus across offering banks; late readers stage one request at a time in late_read_req_q_ via
+// one upstream round-robin arbiter. A denied writer can set inhibit, a denied reader can push
+// a bubble, both through a register on the cycle after the denial.
 
 // The calendar's stage that holds the bookings for the cycle `delay` cycles from now. The
 // last stage is this cycle's.
@@ -78,8 +78,6 @@ Machine::RfWriteDecision Machine::decide_rf_writes(const RfWriteRequests& reques
         auto& state = decision.banks[bank];
         const auto choice = round_robin_grant(ready_per_bank[bank], policy.at(bank).cursor, 1);
         for (const auto line : choice.granted) decision.granted[line] = 1;
-        state.granted = !choice.granted.empty();
-        state.ports = static_cast<uint32_t>(choice.granted.size());
         state.cursor_after = choice.cursor_after;
         break;
     }
@@ -289,71 +287,61 @@ const LaneWords& Machine::booked_operand(uint32_t warp, uint8_t reg, uint8_t cyc
     return word->values;
 }
 
-// The async RF readers' decision, per bank: their requests share the read ports the read
-// schedule leaves free now (a bubble is a free cycle), round-robin from the bank's cursor. A
-// granted read samples the RF now. A pair's second register is outside the round-robin: it
-// takes a port of its bank only if one is left, and asks for no bubble. The denied bit and
-// the cursor: drive_rf_read_policy.
-Machine::RfReadDecision Machine::decide_rf_reads(const RfReadRequests& requests) {
+// The late RF read port: at most one staged request (late_read_req_q_) tries its bank's read
+// port when the read schedule leaves it free; when empty or sampled, one upstream round-robin
+// arbiter refills it from the five engines' offers.
+Machine::RfReadDecision Machine::decide_rf_reads(const RfReadRequests& offers) {
     static constexpr std::array<const char*, rf_readers> tags{"RF read: acc.st beat", "RF read: store data",
         "RF read: a shared-memory collect stage", "RF read: a shared-memory collect stage",
         "RF read: a load / store unit command slot"};
     RfReadDecision decision;
-    std::array<bool, rf_readers> granted{};
-    std::array<bool, rf_readers> pair_granted{};
-    const auto& policy = rf_read_policy_.cur();
-    std::vector<uint32_t> ports_used(config_.rf_banks, 0);
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
+        decision.fixed[bank] = rf_read_schedule_[bank].last().has_value() ? 1 : 0;
+    }
+    const auto& cur = late_read_req_q_.cur();
+    if (cur.has_value()) {
+        const auto bank = cur->reg % config_.rf_banks;
+        if (decision.fixed[bank] < config_.rf_read_ports_per_bank) {
+            decision.ports[bank] = 1;
+            trace_->rf_read(cycle_, cur->warp, cur->reg, bank);
+            decision.sampled = RfLateReadSample{cur->source, cur->warp, cur->reg,
+                LaneWords(read_rf(cur->warp, cur->reg, tags[reader_index(cur->source)]))};
+        } else {
+            decision.denied[bank] = 1;
+        }
+    }
+    std::optional<std::size_t> accepted;
+    if (!cur.has_value() || decision.sampled.has_value()) {
         std::vector<uint8_t> ready(rf_readers, 0);
-        for (std::size_t line = 0; line < ready.size(); ++line) {
-            const auto& read = requests[line];
-            ready[line] = read.has_value() && read->reg % config_.rf_banks == bank ? 1 : 0;
-        }
-        auto& state = decision.banks[bank];
-        state.fixed = rf_read_schedule_[bank].last().has_value() ? 1 : 0;
-        const auto choice = round_robin_grant(ready, policy.at(bank).cursor, config_.rf_read_ports_per_bank - state.fixed);
-        for (const auto line : choice.granted) granted[line] = true;
-        ports_used[bank] = state.fixed + static_cast<uint32_t>(choice.granted.size());
-        state.ready = std::find(ready.begin(), ready.end(), 1) != ready.end();
-        state.granted = !choice.granted.empty();
-        state.denied = static_cast<std::size_t>(std::count(ready.begin(), ready.end(), 1)) > choice.granted.size();
-        state.cursor_after = choice.cursor_after;
-    }
-    for (std::size_t line = 0; line < rf_readers; ++line) {
-        const auto& read = requests[line];
-        if (!granted[line] || !read->pair.has_value()) continue;
-        const auto bank = *read->pair % config_.rf_banks;
-        if (ports_used[bank] < config_.rf_read_ports_per_bank) {
-            pair_granted[line] = true;
-            decision.banks[bank].granted = true;
-            ++ports_used[bank];
+        for (std::size_t line = 0; line < rf_readers; ++line) ready[line] = offers[line].has_value() ? 1 : 0;
+        const auto choice = round_robin_grant(ready, late_read_rr_cursor_.cur(), 1);
+        if (!choice.granted.empty()) {
+            const auto winner = static_cast<std::size_t>(choice.granted.front());
+            accepted = winner;
+            decision.req_changed = true;
+            decision.next_req = RfLateReadReq{static_cast<RfReader>(winner), offers[winner]->warp, offers[winner]->reg};
+            decision.cursor_after = choice.cursor_after;
+        } else if (decision.sampled.has_value()) {
+            decision.req_changed = true;
         }
     }
-    for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) decision.banks[bank].ports = ports_used[bank] - decision.banks[bank].fixed;
-    // The granted reads sample the RF now: every named read, then the pairs.
-    const auto sample = [&](uint32_t warp, uint8_t reg, std::size_t line) {
-        trace_->rf_read(cycle_, warp, reg, reg % config_.rf_banks);
-        return LaneWords(read_rf(warp, reg, tags[line]));
-    };
+    const bool cur_held = cur.has_value() && !decision.sampled.has_value();
     for (std::size_t line = 0; line < rf_readers; ++line) {
-        if (granted[line]) decision.granted[line].words = sample(requests[line]->warp, requests[line]->reg, line);
-    }
-    for (std::size_t line = 0; line < rf_readers; ++line) {
-        if (pair_granted[line]) decision.granted[line].pair_words = sample(requests[line]->warp, *requests[line]->pair, line);
+        const bool held = cur_held && reader_index(cur->source) == line;
+        decision.waited[line] = (held || (offers[line].has_value() && accepted != line)) ? 1 : 0;
     }
     return decision;
 }
 
-// After the read stage: each bank's samples, the read schedule's and the async readers', fit
-// its read ports, and the schedule's are what the read decision kept from the async readers.
+// After the read stage: each bank's booked and late samples fit its read ports, and the
+// schedule's count matches what decide_rf_reads reserved.
 void Machine::check_round_reads(const Wires& w) const {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
         const auto round = w.round_reads.rf[bank];
-        const auto& decision = w.rf_read.banks[bank];
-        if (round != decision.fixed || round + decision.ports > config_.rf_read_ports_per_bank) {
+        if (round != w.rf_read.fixed[bank] || round + w.rf_read.ports[bank] > config_.rf_read_ports_per_bank) {
             throw SimError("internal: RF bank " + std::to_string(bank) + " sampled " + std::to_string(round) +
-                " booked and " + std::to_string(decision.ports) + " async reads (read schedule: " +
-                std::to_string(decision.fixed) + ") at cycle " + std::to_string(cycle_));
+                " booked and " + std::to_string(w.rf_read.ports[bank]) + " async reads (read schedule: " +
+                std::to_string(w.rf_read.fixed[bank]) + ") at cycle " + std::to_string(cycle_));
         }
     }
 }
@@ -388,22 +376,22 @@ void Machine::drive_rf_write_policy(const Wires& w) {
     }
 }
 
-// The RF read decision's state, per bank. denied: a ready reader got no port (a booked read
-// had it, or another reader). The cycle after, a bubble enters the bank's bubbles at the
-// window's last cycle, rf.read_window_cycles + 2 cycles after the denial, only if a booked
-// read also holds the bank's port that cycle and no bubble is already in flight.
+// The late RF read stage's state: per-bank denial bits (pushing a bubble on the cycle after a
+// denial only if a booked read holds that bank and no bubble is in flight), the staged request
+// register, and the upstream round-robin cursor.
 void Machine::drive_rf_read_policy(const Wires& w) {
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
-        const auto& cur = rf_read_policy_.cur()[bank];
-        const auto& decision = w.rf_read.banks[bank];
-        RfReadPolicy next;
-        next.denied = decision.denied ? 1 : 0;
-        next.cursor = decision.cursor_after;
-        if (next != cur) rf_read_policy_.set_next(bank, next, "drive_rf_read_policy");
-        if (cur.denied != 0 && rf_read_schedule_[bank].last().has_value() && rf_read_bubbles_[bank].empty()) {
+        const uint8_t cur = rf_read_denied_.cur()[bank];
+        const uint8_t next = w.rf_read.denied[bank];
+        if (next != cur) rf_read_denied_.set_next(bank, next, "drive_rf_read_policy");
+        if (cur != 0 && rf_read_schedule_[bank].last().has_value() && rf_read_bubbles_[bank].empty()) {
             rf_read_bubbles_[bank].push(RfReadBubble{}, "drive_rf_read_policy: a bubble");
             trace_->rf_read_bubble();
         }
+    }
+    if (w.rf_read.req_changed) late_read_req_q_.set_next(w.rf_read.next_req, "drive_rf_read_policy");
+    if (w.rf_read.cursor_after.has_value() && *w.rf_read.cursor_after != late_read_rr_cursor_.cur()) {
+        late_read_rr_cursor_.set_next(*w.rf_read.cursor_after, "drive_rf_read_policy");
     }
 }
 

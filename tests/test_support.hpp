@@ -541,9 +541,10 @@ inline uint32_t read_return(const nanosm::DeviceProfile& profile) {
 }
 
 // Cycles from an accepted issue to the first grant of an uncontended queued shared-memory
-// access, one that reads vector registers (lds, sts) or one that does not.
+// access, one that reads one vector register (lds) or none (lds.uni, probes, RMWs). An sts
+// with distinct address and data registers takes one cycle more (two late RF read beats).
 inline uint32_t issue_to_shmem_grant(const nanosm::DeviceProfile& profile, bool reads_registers = false) {
-    return reads_registers ? 3 + profile.rf_read_latency_cycles : 2 + profile.urf_read_latency_cycles;
+    return reads_registers ? 4 + profile.rf_read_latency_cycles : 2 + profile.urf_read_latency_cycles;
 }
 
 // Cycles the RMW engine is busy with one uncontended service, from its start to its write

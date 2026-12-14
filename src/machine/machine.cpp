@@ -131,7 +131,7 @@ Machine::Machine(Config config, Kernel kernel, Launch launch, TraceOptions trace
             rf_write_bank_order_.poke(bank, static_cast<uint8_t>(bank));
         }
         mbar_wait_slots_.build(config_.mbar_wait_slots);
-        rf_read_policy_.build(config_.rf_banks);
+        rf_read_denied_.build(config_.rf_banks);
         // The read window, per bank. The schedule and the bubbles: a stage for each cycle of
         // the window and one for the current cycle. The read pipeline: the RAM's read stages,
         // then the holding stages.
@@ -366,14 +366,18 @@ void Machine::tick() {
     arrive_tma_operands(w);
     dispatch_issued(w);
     step_lsu_queue(w);
-    // The async RF readers present their reads, the one decision grants them the read ports
-    // the read schedule leaves free now and samples them, and each reader takes its grant.
-    RfReadRequests rf_reads;
-    rf_reads[RfReader::acc_st] = acc_st_rf_read();
-    rf_reads[RfReader::lsu_store] = lsu_store_rf_read(w.egress);
-    rf_reads[RfReader::read_collect] = collect_rf_read(MemoryQueue::shmem_read);
-    rf_reads[RfReader::write_collect] = collect_rf_read(MemoryQueue::shmem_write);
-    rf_reads[RfReader::lsu_collect] = lsu_collect_rf_read();
+    // The late RF read stage samples its staged request if its bank is free and refills from
+    // the engines' offers (each engine looks one beat ahead while its own request is staged).
+    const auto staged = [&](RfReader reader) {
+        return late_read_req_q_.cur().has_value() && late_read_req_q_.cur()->source == reader;
+    };
+    const RfReadRequests rf_reads{
+        acc_st_rf_read(staged(RfReader::acc_st)),
+        lsu_store_rf_read(staged(RfReader::lsu_store)),
+        collect_rf_read(MemoryQueue::shmem_read, staged(RfReader::read_collect)),
+        collect_rf_read(MemoryQueue::shmem_write, staged(RfReader::write_collect)),
+        lsu_collect_rf_read(staged(RfReader::lsu_collect)),
+    };
     w.rf_read = decide_rf_reads(rf_reads);
     take_acc_st_read(w);
     take_lsu_store_read(w);
@@ -484,7 +488,7 @@ bool Machine::done() const {
         empty(tma_holding_) && arithmetic_reads_.empty() &&
         std::all_of(arithmetic_black_boxes_.begin(), arithmetic_black_boxes_.end(),
             [](const auto& black_box) { return black_box.empty(); }) &&
-        all_empty(rf_fixed_write_stage0_) && empty(rf_late_write_stage0_) &&
+        all_empty(rf_fixed_write_stage0_) && empty(rf_late_write_stage0_) && empty(late_read_req_q_) &&
         std::all_of(rf_write_pipes_.begin(), rf_write_pipes_.end(), [](const auto& pipe) { return pipe.empty(); }) &&
         std::all_of(store_acks_.cur().begin(), store_acks_.cur().end(),
             [](const StoreAckRecord& record) { return !record.valid; }) &&

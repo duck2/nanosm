@@ -414,8 +414,8 @@ TEST(Shmem, stores_back_to_back_and_done) {
         after[cycle] = {machine->read_shmem_u32(512) == 0xa1, machine->read_shmem_u32(576) == 0xa1, machine->done()};
     }
     const auto x = issued_at(*machine, 3 * 8).at(0);
-    const auto gx = x + issue_to_shmem_grant(profile, true);
-    const auto gy = gx + profile.rf_read_latency_cycles + 1;
+    const auto gx = x + issue_to_shmem_grant(profile, true) + 1;
+    const auto gy = gx + profile.rf_read_latency_cycles + 3;
     require(grants_of(*machine, "A-write") == std::vector<Grant>{{gx, "A-write", "simt", 0}, {gy, "A-write", "simt", 0}},
         "the two stores were not granted at gx and gy:" + describe(grants_of(*machine)) + " | issues" +
             issue_log(*machine));
@@ -456,7 +456,7 @@ TEST(Shmem, a_read_and_a_write_same_cycle) {
     require_eq(issued_at(*machine, 9 * 8).at(0), issued_at(*machine, 7 * 8).at(0) + apart,
         "the sts's issue after the lds", ":" + issue_log(*machine));
     require_eq(read_cycles.size(), 16, "A-read grant cycles");
-    require_eq(together, 16 - apart, "cycles both A-read and A-write granted");
+    require_eq(together, 16 - apart - 1, "cycles both A-read and A-write granted");
     require_lanes(*machine, 3, [](uint32_t lane) { return 0x100 + 16 * lane; }, "the load's words");
     require_lanes(shmem_lanes(*machine, 32, 64), 0x44, "the store's words");
 }
@@ -471,7 +471,7 @@ TEST(Shmem, round_robin_tma_reads_and_loads) {
         const std::string priming = primed ? "lds.uni r5, [ur1 + 8] {pred=PT, stall=0, set=sb3, wait=-}\n"
                                              "lds.uni r6, [ur1 + 12] {pred=PT, stall=0, set=sb4, wait=-}\n"
                                            : "";
-        const std::string stall = "26";
+        const std::string stall = "28";
         // The TMA's operands: its buffer in ur10, its mbar in ur11, its coordinate in ur8.
         auto machine = gmem_debug_machine(profile, with_blocker(priming +
             "umov ur10, 1024\numov ur11, 4104\numov ur8, 0 {pred=PT, stall=" + stall + ", set=-, wait=-}\n" + R"(
@@ -518,7 +518,7 @@ TEST(Shmem, round_robin_tma_reads_and_loads) {
 // against the words sampled, or with the sanitizer the missing-fence PANIC against the timing.
 TEST(ShmemSlow, read_first_across_services) {
     auto dense = dense_one_bank_profile(5);
-    dense.shmem_read_latency_cycles = 41;
+    dense.shmem_read_latency_cycles = 43;
     nanosm::validate_device_profile(dense);
     const uint64_t depth = dense.shmem_port_a_depth;
     // The host's event mbar: its update pauses the sts.
@@ -532,7 +532,7 @@ TEST(ShmemSlow, read_first_across_services) {
     bool tie = false;
 #endif
     // Enough pads for the sanitizer build to see the paused sts reach the RAM before an accept.
-    for (uint32_t pad = 0; pad <= 40; ++pad) {
+    for (uint32_t pad = 0; pad <= 42; ++pad) {
         std::string pads;
         for (uint32_t i = 0; i < pad; ++i) pads += "mov r22, 1\n";
         auto mma = dense_mma_machine(dense, two_halves_sts + pads, {{pause_mbar, mbar_state(1, 0, 64)}});
@@ -653,7 +653,7 @@ TEST(Shmem, probe_behind_own_sts) {
         )", 1, {{6144, mbar_state(1, 1)}});
         machine->run();
         const auto s = nanosm::fetch_to_issue + 3 * alu_distance(profile) + 1; // the sts needs r6
-        const auto g = s + issue_to_shmem_grant(profile, true);
+        const auto g = s + issue_to_shmem_grant(profile, true) + 1;
         require_eq(issued_at(*machine, 6 * 8), std::vector<uint64_t>{s}, what + "the sts's issue (s)",
             ":" + issue_log(*machine));
         const auto probe = g + 16 + nanosm::shmem_count_zero_to_issue;
@@ -810,6 +810,7 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         const auto what = "D=" + std::to_string(d) + ": ";
         using Slices = std::vector<std::pair<uint64_t, uint64_t>>;
         const uint64_t t = issue_to_shmem_grant(profile, true);
+        const uint64_t t_sts = t + 1;
         const uint64_t distance = alu_distance(profile);
         const uint64_t first = nanosm::fetch_to_issue; // the first instruction's issue
         // From an access's last grant to the fence's admission: at the RAM, then its count seen at zero.
@@ -826,15 +827,15 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         )");
         one->run();
         const uint64_t s1 = first + 2 * distance + 1; // sread, shli, mov r5: the sts needs r5
-        const uint64_t g1 = s1 + t;
+        const uint64_t g1 = s1 + t_sts;
         require(issued_at(*one, 3 * 8) == std::vector<uint64_t>{s1} &&
                 grants_of(*one) == std::vector<Grant>{{g1, "A-write", "simt", 0}},
             what + "one-round sts:" + describe(grants_of(*one)) + " | issues" + issue_log(*one));
         require(issued_at(*one, 4 * 8) == std::vector<uint64_t>{g1 + fence} &&
                 issued_at(*one, 5 * 8) == std::vector<uint64_t>{g1 + fence + 1} &&
-                refusals(*one, 0, fence_wait) == Slices{{s1 + 1, t + fence - 1}},
-            what + "one-round sts: fence.sh not admitted exactly at c" +
-                std::to_string(g1 + fence) + "; waits:" + describe(refusals(*one, 0, fence_wait)));
+                refusals(*one, 0, fence_wait) == Slices{{s1 + 1, t_sts + fence - 1}},
+            what + "one-round sts: fence.sh not admitted at c" +
+                std::to_string(g1 + fence) + ", waits:" + describe(refusals(*one, 0, fence_wait)));
 
         auto two = gmem_debug_machine(profile, R"(
             sread r0, LANE_ID
@@ -852,14 +853,14 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
         two->run();
         // sread, andi / shri, shli / shli, add (needs the second shli), mov r5: the sts needs r5.
         const uint64_t s2 = first + 4 * distance + 2;
-        const uint64_t g2 = s2 + t;
+        const uint64_t g2 = s2 + t_sts;
         require(issued_at(*two, 7 * 8) == std::vector<uint64_t>{s2} &&
                 grants_of(*two) == std::vector<Grant>{{g2, "A-write", "simt", 0}, {g2 + 1, "A-write", "simt", 0}},
             what + "two-round sts:" + describe(grants_of(*two)) + " | issues" + issue_log(*two));
         require(issued_at(*two, 8 * 8) == std::vector<uint64_t>{g2 + 1 + fence} &&
-                refusals(*two, 0, fence_wait) == Slices{{s2 + 1, t + fence}},
+                refusals(*two, 0, fence_wait) == Slices{{s2 + 1, t_sts + fence}},
             what + "two-round sts: fence.sh not admitted after its LAST round reached the RAM (c" +
-                std::to_string(g2 + 1 + fence) + "); waits:" + describe(refusals(*two, 0, fence_wait)));
+                std::to_string(g2 + 1 + fence) + "), waits:" + describe(refusals(*two, 0, fence_wait)));
 
         auto load = gmem_debug_machine(profile, R"(
             sread r0, LANE_ID
@@ -895,7 +896,7 @@ TEST(Shmem, fence_waits_until_own_accesses_reach_ram) {
             halt {pred=PT, stall=0, set=-, wait=sb0}
         )", 1, one_tma_image(1024));
         engine->run(); // the sanitizer build: no missing-fence PANIC
-        const uint64_t ge = first + 4 + 2 * distance + 1 + t; // four umovs, then as in `one`
+        const uint64_t ge = first + 4 + 2 * distance + 1 + t_sts; // four umovs, then as in `one`
         const auto engine_stores = grants_of(*engine, "A-write");
         require(!engine_stores.empty() && engine_stores.front().cycle == ge &&
                 issued_at(*engine, 8 * 8) == std::vector<uint64_t>{ge + fence} &&
@@ -1078,10 +1079,9 @@ TEST(Shmem, read_read_overlap_is_clean) {
         halt {pred=PT, stall=0, set=-, wait=sb0}
     )", 1, one_tma_image(1024));
     store->run();
-    const auto lds = grants_of(*store, "A-read");
-    require(!lds.empty() && lds.front().client == "simt" &&
-            lds.front().cycle + profile.shmem_port_a_depth > issued_at(*store, 7 * 8).at(0),
-        "the lds had sampled before the TMA store's accept:" + describe(lds));
+    const auto lds = grant_cycles(*store, "A-read", "simt");
+    require(lds.size() == 1 && lds[0] + profile.shmem_port_a_depth > issued_at(*store, 7 * 8).at(0),
+        "the lds had sampled before the TMA store's accept:" + describe(grants_of(*store, "A-read")));
     for (uint32_t i = 0; i < 256; ++i) require(store->read_gmem_u32(4 * i) == 0x100 + i, "lds + TMA store word");
     require(store->read_reg(0, 7, 21) == 0x100 + 7, "lds + TMA store: the lds");
 }
@@ -1191,7 +1191,7 @@ TEST(Shmem, write_side_keeps_a_warps_order) {
 }
 
 // An sts whose address and data registers share a register-file bank: qtxc inserts no copy,
-// the collect stage reads the two one after the other, and the store is granted a cycle later.
+// the collect stage reads the two on consecutive cycles, and the store completes cleanly.
 TEST(Shmem, sts_registers_in_one_bank) {
     const auto& profile = canonical_profile();
     const auto program = qtx_program("sts [r0 + 64], r6\nhalt\n", profile);
@@ -1207,11 +1207,11 @@ TEST(Shmem, sts_registers_in_one_bank) {
     const auto i = issued_at(*machine, 3 * 8).at(0);
     const auto address = rf_events(*machine, "RF read", 0);
     const auto data = rf_events(*machine, "RF read", 6);
-    require(std::count(address.begin(), address.end(), i + 2) == 1 && std::count(data.begin(), data.end(), i + 3) == 1,
+    require(std::count(address.begin(), address.end(), i + 3) == 1 && std::count(data.begin(), data.end(), i + 4) == 1,
         "the collect stage did not read the address and the data one after the other" + issue_log(*machine));
     const auto writes = grants_of(*machine, "A-write");
     require(writes.size() == 1 && writes[0].cycle == i + issue_to_shmem_grant(profile, true) + 1,
-        "the store was not granted one cycle later than with two banks:" + describe(writes));
+        "the store was not granted after both staged reads:" + describe(writes));
     require_lanes(shmem_lanes(*machine, 64), 9, "sts data");
 }
 
@@ -1476,7 +1476,7 @@ TEST(Shmem, fence_with_a_queued_store) {
 // until the second store is serviced.
 TEST(Shmem, load_waits_through_a_one_to_one_write_count) {
     const auto& profile = canonical_profile();
-    const auto t = issue_to_shmem_grant(profile, true);
+    const auto t = issue_to_shmem_grant(profile, true) + 1;
     std::string body = R"(
         sread r0, LANE_ID
         mov r5, 7

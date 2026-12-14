@@ -561,20 +561,15 @@ void Machine::take_load_buffer_grant(const std::optional<RfWrite>& request, Wire
 
 // The store-data beat the unit wants from the register file this cycle: one register of one
 // lane group of the oldest store with data left, when that is a planned stg.v8. Beat j of a
-// group reads rS + j. A group's first beat needs the store buffer free, which it also is when
-// `egress` (this cycle's egress decision) drains its last word.
-std::optional<Machine::LsuStoreRead> Machine::lsu_store_read(const EgressWrite& egress) const {
+// group reads rS + j, and a group's first beat needs the store buffer free.
+std::optional<Machine::LsuStoreRead> Machine::lsu_store_read() const {
     for (const auto* command : lsu_commands_.cur().oldest_first()) {
         if (!store_has_data_left(*command)) continue;
         if (command->kind != LsuKind::vector_store || !command->planned) return std::nullopt;
-        const bool drained_now = egress.lsu_group_drained && egress.lsu_command == command->id;
-        const bool buffer_drained_now = egress.lsu_store_drained;
-        const uint32_t sector = command->sectors_pushed + (drained_now ? 1 : 0);
-        if (sector == command->requests_total) return std::nullopt; // its last group has just left
-        const uint32_t beat = drained_now ? 0 : command->group_beats_read;
+        const uint32_t sector = command->sectors_pushed;
+        const uint32_t beat = command->group_beats_read;
         if (beat == 8) return std::nullopt; // its eight beats are read: it is landing or draining
-        if (beat == 0 && !drained_now && !buffer_drained_now &&
-            lsu_buffers_.at(store_buffer).cur().owner.has_value()) {
+        if (beat == 0 && lsu_buffers_.at(store_buffer).cur().owner.has_value()) {
             return std::nullopt;
         }
         const auto width = config_.lsu_store_group_lanes;
@@ -595,27 +590,33 @@ std::optional<Machine::LsuStoreRead> Machine::lsu_store_read(const EgressWrite& 
     return std::nullopt;
 }
 
-std::optional<Machine::RfReadRequest> Machine::lsu_store_rf_read(const EgressWrite& egress) const {
-    const auto read = lsu_store_read(egress);
+std::optional<Machine::RfReadRequest> Machine::lsu_store_rf_read(bool skip_one) const {
+    const auto read = lsu_store_read();
     if (!read.has_value()) return std::nullopt;
-    return RfReadRequest{read->warp, read->reg, std::nullopt};
+    if (skip_one) {
+        if (read->beat + 1 >= 8) return std::nullopt;
+        return RfReadRequest{read->warp, static_cast<uint8_t>(read->reg + 1)};
+    }
+    return RfReadRequest{read->warp, read->reg};
 }
 
-// The store-data beat takes its register-file read grant: its words enter the read stages
-// toward the store buffer (drive_lsu_read_pipe). A stg.v8 reads rS + j once per lane group, so
-// only the last group's read of rS + 7 lowers the read depbar.
+// The store-data beat records its RF wait and takes its sampled word into lsu_read_pipe_. Only
+// the last group's read of rS + 7 lowers the read depbar.
 void Machine::take_lsu_store_read(Wires& w) {
-    const auto read = lsu_store_read(w.egress);
-    if (!read.has_value()) return;
-    const auto& words = w.rf_read.granted[RfReader::lsu_store].words;
-    if (!words.has_value()) {
+    const auto read = lsu_store_read();
+    if (w.rf_read.waited[reader_index(RfReader::lsu_store)] != 0) {
+        if (!read.has_value()) throw SimError("internal: LSU store RF wait with no ready beat");
         ++trace_->lsu_counters().lsu_rf_read_wait_cycles;
         ++lsu_phases_[read->command].rf_wait;
-        return;
+    }
+    const auto& sampled = w.rf_read.sampled;
+    if (!sampled.has_value() || sampled->source != RfReader::lsu_store) return;
+    if (!read.has_value() || sampled->warp != read->warp || sampled->reg != read->reg) {
+        throw SimError("internal: RF sample does not match LSU store beat");
     }
     if (read->last_group) sanitizer_.record_async_reader_done(read->warp, read->reg, AsyncReader::stg_v8);
     probe(LsuEdge::rf_read_beat, read->command, read->reg, config_.lanes * 4);
-    w.lsu_rf_read = LsuRfRead{read->slot, *words, read->group, read->beat, read->lanes};
+    w.lsu_rf_read = LsuRfRead{read->slot, sampled->words, read->group, read->beat, read->lanes};
     if (read->last_group && read->beat == 7 && read->read_depbar < 6) {
         record_depbar_completion(w, read->warp, read->read_depbar,
             "depbar underflow on sb" + std::to_string(read->read_depbar) + " (a read depbar)");
@@ -892,8 +893,8 @@ void Machine::plan_arriving_address(Wires& w) {
     const auto& arriving = lsu_collect_pipe_.last();
     if (!arriving.has_value()) return;
     const auto& command = lsu_commands_.cur().in_slot(arriving->slot, arriving->command);
-    if (arriving->address.has_value()) {
-        auto plan = plan_lsu_command(command, *arriving->address);
+    if (arriving->address) {
+        auto plan = plan_lsu_command(command, arriving->words);
         if (is_store(command.kind)) plan.ack_record = free_store_ack_record();
         auto& counters = trace_->lsu_counters();
         switch (command.kind) {
@@ -918,7 +919,7 @@ void Machine::plan_arriving_address(Wires& w) {
         }
         w.lsu.plan = std::move(plan);
     }
-    if (arriving->data.has_value()) w.lsu.store_data = std::make_pair(arriving->slot, *arriving->data);
+    if (arriving->data) w.lsu.store_data = std::make_pair(arriving->slot, arriving->words);
 }
 
 // The command the command slots read for: the oldest with a vector register still unread
@@ -933,44 +934,41 @@ const Machine::LsuCommand* Machine::lsu_collect_command() const {
     return nullptr;
 }
 
-// The command slots' register-file read request: that command's next register, and as a pair
-// a scalar store's data beside its address.
-std::optional<Machine::RfReadRequest> Machine::lsu_collect_rf_read() const {
-    const auto* command = lsu_collect_command();
-    if (command == nullptr) return std::nullopt;
-    const auto next = [&](bool with_address) {
-        return next_collect_register(command->instruction, command->kind == LsuKind::scalar_store,
-            command->address_read, command->data_read, with_address);
-    };
-    return RfReadRequest{command->warp, *next(false), next(true)};
+// The command slots' RF read offer, skipping one beat across slots when `skip_one` is set.
+std::optional<Machine::RfReadRequest> Machine::lsu_collect_rf_read(bool skip_one) const {
+    for (const auto* command : lsu_commands_.cur().oldest_first()) {
+        const bool pair = command->kind == LsuKind::scalar_store;
+        if (const auto reg = next_collect_register(
+                command->instruction, pair, command->address_read, command->data_read, skip_one);
+            reg.has_value()) {
+            return RfReadRequest{command->warp, *reg};
+        }
+        if (skip_one &&
+            next_collect_register(command->instruction, pair, command->address_read, command->data_read, false)
+                .has_value()) {
+            skip_one = false;
+        }
+    }
+    return std::nullopt;
 }
 
-// The command slots take their register-file read grant: the granted words enter the slots'
-// read stages as address, data or both (collect_read). The grant of the command's last vector
-// register lowers its read depbar: a scalar store's data, any other form's address. Not a
-// stg.v8's, which falls at its last data beat (take_lsu_store_read).
+// The command slots take their sampled register into lsu_collect_pipe_ as address, data, or
+// both (collect_read). The command's last vector read lowers its read depbar (except stg.v8).
 void Machine::take_lsu_collect_read(Wires& w) {
-    const auto& grant = w.rf_read.granted[RfReader::lsu_collect];
-    if (!grant.words.has_value()) return;
-    const auto& command = *lsu_collect_command();
-    const auto request = lsu_collect_rf_read();
-    auto& sampled = w.lsu.read;
-    sampled = LsuOperandRead{command.slot, command.id, {}, {}};
-    const auto latch = [&](uint8_t reg, const LaneWords& words, bool named) {
-        sanitizer_.record_async_reader_done(command.warp, reg, AsyncReader::lsu);
-        const auto got = collect_read(command.instruction, command.kind == LsuKind::scalar_store, command.address_read,
-            named);
-        if (got.address) sampled->address = words;
-        if (got.data) {
-            sampled->data = words;
-            probe(LsuEdge::rf_read_beat, command.id, reg, config_.lanes * 4); // the store buffer's data
-        }
-    };
-    latch(request->reg, *grant.words, true);
-    if (grant.pair_words.has_value()) latch(*request->pair, *grant.pair_words, false);
-    const bool last = command.kind == LsuKind::scalar_store ? sampled->data.has_value()
-        : command.kind != LsuKind::vector_store;
-    if (last) lower_read_depbar(w, command.warp, command.instruction);
+    const auto& sampled = w.rf_read.sampled;
+    if (!sampled.has_value() || sampled->source != RfReader::lsu_collect) return;
+    const auto* command = lsu_collect_command();
+    const auto expected = lsu_collect_rf_read(false);
+    if (command == nullptr || !expected.has_value() ||
+        sampled->warp != expected->warp || sampled->reg != expected->reg) {
+        throw SimError("internal: RF sample does not match LSU collect command");
+    }
+    sanitizer_.record_async_reader_done(command->warp, sampled->reg, AsyncReader::lsu);
+    const auto got = collect_read(command->instruction, command->kind == LsuKind::scalar_store, command->address_read);
+    w.lsu.read = LsuOperandRead{command->slot, command->id, sampled->words, got.address, got.data};
+    if (got.data) probe(LsuEdge::rf_read_beat, command->id, sampled->reg, config_.lanes * 4);
+    const bool last = command->kind == LsuKind::scalar_store ? got.data : command->kind != LsuKind::vector_store;
+    if (last) lower_read_depbar(w, command->warp, command->instruction);
 }
 
 // The command slots' reads in flight through the register file's read stages: the one granted
@@ -1021,8 +1019,8 @@ void Machine::drive_lsu_commands(const Wires& w) {
     }
     if (const auto& read = w.lsu.read; read.has_value()) {
         auto& reading = next.in_slot(read->slot, read->command);
-        if (read->address.has_value()) reading.address_read = true;
-        if (read->data.has_value()) reading.data_read = true;
+        if (read->address) reading.address_read = true;
+        if (read->data) reading.data_read = true;
     }
     for (const auto released : w.released_lsu_commands) next.release(released);
     // The queue's head takes the slot it chose: the lowest free one.

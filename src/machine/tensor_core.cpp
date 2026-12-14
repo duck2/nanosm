@@ -513,22 +513,26 @@ void Machine::step_acc_st(std::optional<AccTransfer>& engine, Wires& w) {
     return_credit(w, Credit::acc_st);
 }
 
-// The acc.st engine's RF read request: its transfer's next beat's register, while it has beats
-// left to read.
-std::optional<Machine::RfReadRequest> Machine::acc_st_rf_read() const {
+// The acc.st engine's RF read offer: its next beat, or one beat ahead when `skip_one` is set.
+std::optional<Machine::RfReadRequest> Machine::acc_st_rf_read(bool skip_one) const {
     const auto& engine = acc_engines_.cur()[1];
-    if (!engine.has_value() || engine->next_column >= engine->width) return std::nullopt;
-    return RfReadRequest{engine->warp, static_cast<uint8_t>(engine->rf_base + engine->next_column), std::nullopt};
+    if (!engine.has_value()) return std::nullopt;
+    const uint32_t column = engine->next_column + (skip_one ? 1u : 0u);
+    if (column >= engine->width) return std::nullopt;
+    return RfReadRequest{engine->warp, static_cast<uint8_t>(engine->rf_base + column)};
 }
 
-// The acc.st engine takes its RF read grant: the beat with its words enters the acc.st pipeline
-// at this edge (drive_acc_transfers).
+// The acc.st engine takes its sampled RF beat into the acc.st pipeline (drive_acc_transfers).
 void Machine::take_acc_st_read(Wires& w) {
-    const auto& words = w.rf_read.granted[RfReader::acc_st].words;
-    if (!words.has_value()) return;
-    const auto& engine = *acc_engines_.cur()[1];
-    sanitizer_.record_async_reader_done(engine.warp, engine.rf_base + engine.next_column, AsyncReader::acc_st);
-    w.acc_st_read = AccStBeat{engine.next_column, *words};
+    const auto& sampled = w.rf_read.sampled;
+    if (!sampled.has_value() || sampled->source != RfReader::acc_st) return;
+    const auto& engine = acc_engines_.cur()[1];
+    if (!engine.has_value() || engine->next_column >= engine->width || sampled->warp != engine->warp ||
+        sampled->reg != static_cast<uint8_t>(engine->rf_base + engine->next_column)) {
+        throw SimError("internal: RF sample does not match acc.st beat");
+    }
+    sanitizer_.record_async_reader_done(engine->warp, sampled->reg, AsyncReader::acc_st);
+    w.acc_st_read = AccStBeat{engine->next_column, sampled->words};
 }
 
 // What a transfer touches, for the sanitizer: the region and its tmem words.

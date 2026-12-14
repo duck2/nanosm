@@ -174,6 +174,8 @@ w1:
     mov %r14, 10
     mov %r12, 11
     mov %r14, 12
+    mov %r12, 13
+    mov %r14, 14
     add %r10, %r10, %r12
     mbar.arrive [%ur1]
     halt
@@ -273,11 +275,11 @@ TEST(IssueRtl, rf_read_bubble_filter) {
         "mov r14, 0x408\n"
         "shli r14, r14, 20\n"
         "nop {pred=PT, stall=16, set=-, wait=-}\n"
-        "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d) + ", set=sb0, wait=-}\n"
+        "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d + 1) + ", set=sb0, wait=-}\n"
         "addi r1, r24, 1 {pred=PT, stall=3, set=-, wait=-}\n"
         "fma r11, r10, r12, r14\n"
         "nop {pred=PT, stall=4, set=-, wait=sb0}\n"
-        "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d) + ", set=sb1, wait=-}\n"
+        "acc.st [ur2, 64], r0 {pred=PT, stall=" + std::to_string(d + 1) + ", set=sb1, wait=-}\n"
         "addi r1, r24, 1\n"
         "addi r1, r24, 2\n"
         "add r1, r24, r10\n"
@@ -287,8 +289,8 @@ TEST(IssueRtl, rf_read_bubble_filter) {
     auto machine = debug_machine(profile, body);
     run_and_dump(*machine, "rf_read_bubble_filter");
     const auto log = " | issues" + issue_log(*machine);
-    const auto t1 = issued_at(*machine, 10 * 8).at(0) + d + 1;
-    const auto t2 = issued_at(*machine, 14 * 8).at(0) + d + 1;
+    const auto t1 = issued_at(*machine, 10 * 8).at(0) + d + 2;
+    const auto t2 = issued_at(*machine, 14 * 8).at(0) + d + 2;
     const auto bubble = t2 + profile.rf_read_window_cycles + 2;
     require_eq(rf_events(*machine, "RF read", 0), std::vector<uint64_t>{t1 + 1, bubble},
         "async reads under filtered and sustained collisions", log);

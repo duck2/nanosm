@@ -935,7 +935,7 @@ TEST(Mma, tmem_depths) {
 TEST(Mma, read_first_same_word) {
     const auto& profile = canonical_profile();
     require(profile.rf_read_latency_cycles == 2, "the derivation is for another Lr");
-    for (const uint32_t gap : {2u, 3u}) {
+    for (const uint32_t gap : {3u, 4u}) {
         auto machine = debug_machine(profile, R"(
             sread r1, LANE_ID
             addi r1, r1, 7
@@ -954,11 +954,11 @@ TEST(Mma, read_first_same_word) {
         const auto st_beats = events_named(*machine, "acc.st beat");
         const auto ld_beats = events_named(*machine, "acc.ld beat");
         require(!st_beats.empty() && !ld_beats.empty() &&
-                ld_beats.back().start_cycle == st_beats.back().start_cycle + gap - 2,
-            "the load's sample is not " + std::to_string(gap - 2) + " cycles after the store's write");
-        const uint32_t expected_lane0 = gap == 2 ? 0u : 7u; // the old tmem word, or the stored one
+                ld_beats.back().start_cycle == st_beats.back().start_cycle + gap - 3,
+            "the load's sample is not " + std::to_string(gap - 3) + " cycles after the store's write");
+        const uint32_t expected_lane0 = gap == 3 ? 0u : 7u; // the old tmem word, or the stored one
         require(machine->read_reg(0, 0, 10) == expected_lane0,
-            gap == 2 ? "a same-cycle sample saw the landing write (READ_FIRST)"
+            gap == 3 ? "a same-cycle sample saw the landing write (READ_FIRST)"
                      : "a sample one cycle after the write did not see it");
 #endif
     }

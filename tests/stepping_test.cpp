@@ -496,9 +496,9 @@ TEST(Stepping, buffer_reuse_load_to_scalar_store) {
     };
     const auto lr = canonical_profile().rf_read_latency_cycles;
     const Check scalar_store = [lr](const ReuseRun& run, const std::string& where) {
-        require(!run.after.at(run.reuse_cycle + lr).second.owner.has_value(),
+        require(!run.after.at(run.reuse_cycle + 2 + lr).second.owner.has_value(),
             "the store buffer is owned before the store's data read landed" + where);
-        const auto& [load, store] = run.after.at(run.reuse_cycle + 1 + lr);
+        const auto& [load, store] = run.after.at(run.reuse_cycle + 3 + lr);
         require(store.owner == 1u, "the store does not own the store buffer" + where);
         require(store.valid_count == 16 && std::count(store.valid.begin(), store.valid.begin() + 16, 1) == 16,
             "the store's valid bits were lost" + where);
@@ -508,12 +508,12 @@ TEST(Stepping, buffer_reuse_load_to_scalar_store) {
             "the scalar store's word" + where);
     };
     const Check vector_store = [lr](const ReuseRun& run, const std::string& where) {
-        // The address read, the plan when the address is out of the RF, then the first data beat.
-        const auto first_beat = run.reuse_cycle + 2 + lr;
+        // Staged address read, plan at RF output, then staged first data beat.
+        const auto first_beat = run.reuse_cycle + 4 + lr;
         bool first_read_now = false;
         for (const auto& event : run.machine->edge_events())
             if (event.edge == LsuEdge::rf_read_beat && event.id == 1 && event.cycle == first_beat) first_read_now = true;
-        require(first_read_now, "the stg.v8's first RF data read was not the cycle after its plan" + where);
+        require(first_read_now, "the stg.v8's first RF data read did not land after staging its plan" + where);
         const auto& store = run.after.at(first_beat).second;
         require(!store.owner.has_value() && store.valid_count == 0,
             "the store buffer is owned before the stg.v8's first beat has landed" + where);

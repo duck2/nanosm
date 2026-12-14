@@ -756,7 +756,7 @@ void Machine::dump_issue_ports(const Wires& w, const RfWriteRequests& rf_writes)
 
     uint32_t rf_denied = 0, rf_fixed = 0;
     for (uint32_t bank = 0; bank < config_.rf_banks; ++bank) {
-        if (rf_read_policy_.cur()[bank].denied != 0) rf_denied |= 1u << bank;
+        if (rf_read_denied_.cur()[bank] != 0) rf_denied |= 1u << bank;
         if (rf_read_schedule_[bank].last().has_value()) rf_fixed |= 1u << bank;
     }
     const uint32_t launch_tma = (cycle_ == 0 && launch_record_.cur().has_value()) ? 1u : 0u;

@@ -398,21 +398,11 @@ struct RfWriterLines {
     }
 };
 
-// The register file's async readers, in round-robin order: the acc.st engine's next beat, the
-// load / store unit's store-data beat (stg.v8), shared memory's read side's collect stage, its
-// write side's, the load / store unit's command slots. Each wants a read port of one bank in
-// the current cycle, in which the issue register's instruction owns the ports it samples.
+// The register file's async readers, in upstream round-robin order: acc.st beat, LSU store-data
+// beat (stg.v8), shmem read collect, shmem write collect, LSU command-slot collect.
 enum class RfReader : uint8_t { acc_st, lsu_store, read_collect, write_collect, lsu_collect };
 inline constexpr std::size_t rf_readers = 5;
-// One line per reader, in RfReader order.
-template <typename T>
-struct RfReaderLines {
-    std::array<T, rf_readers> lines{};
-    [[nodiscard]] T& operator[](RfReader reader) { return lines[static_cast<std::size_t>(reader)]; }
-    [[nodiscard]] const T& operator[](RfReader reader) const { return lines[static_cast<std::size_t>(reader)]; }
-    [[nodiscard]] T& operator[](std::size_t line) { return lines[line]; }
-    [[nodiscard]] const T& operator[](std::size_t line) const { return lines[line]; }
-};
+inline constexpr std::size_t reader_index(RfReader reader) { return static_cast<std::size_t>(reader); }
 
 class Machine {
 public:
@@ -1097,13 +1087,14 @@ private:
         uint32_t ack_record = 0;   // stores: the acknowledgement record taken at the plan
     };
 
-    // A command slot's register read on its way through the RF's read stages
-    // (lsu_collect_pipe_): its address, a scalar store's data, or both.
+    // A command slot's register read on its way through the RF's read stages (lsu_collect_pipe_):
+    // one register's words, used as address, a scalar store's data, or both (when src0 == src1).
     struct LsuOperandRead {
         uint8_t slot = 0;
-        uint64_t command = 0;             // (T) its number: a check that the slot was not reused
-        std::optional<LaneWords> address; // src0, every lane
-        std::optional<LaneWords> data;    // a scalar store's src1, every lane
+        uint64_t command = 0; // (T) its number: a check that the slot was not reused
+        LaneWords words;      // every lane
+        bool address = false;
+        bool data = false;
     };
 
     // A store between its plan and its completion: the warp and depbar its last acknowledgement
@@ -1402,13 +1393,11 @@ private:
         bool operator==(const ShmemArbiters&) const = default;
     };
 
-    // The RF read decision's state, per RF bank: whether a ready async reader got no port
-    // last cycle (that asks for a bubble), and the round-robin cursor over the async readers
-    // (drive_rf_read_policy).
-    struct RfReadPolicy {
-        uint8_t denied = 0;
-        uint32_t cursor = 0;
-        bool operator==(const RfReadPolicy&) const = default;
+    // One staged late RF read request (late_read_req_q_): owning engine tag, warp, and register.
+    struct RfLateReadReq {
+        RfReader source = RfReader::acc_st;
+        uint32_t warp = 0;
+        uint8_t reg = 0;
     };
 
     // The RF write decision's state, per RF bank: the async_owed bit, the inhibit bit issue
@@ -1496,17 +1485,12 @@ private:
     // Each async writer and reader presents at most one request a cycle, from its own Q. The RF
     // decides from the requests and gives each one a grant.
 
-    // One bank's part of the RF write or read decision: the ports fixed issue holds now (the
-    // calendar's bookings, or the read schedule's), whether a request is ready for the
-    // bank, whether the bank offered a free write port, whether one was granted, how many ports
-    // the grants take, and the bank's round-robin cursor after this cycle.
+    // One bank's part of the RF write decision: fixed bookings now, whether an async writer
+    // targets the bank, whether a port is free of fixed bookings, and the cursor after this cycle.
     struct RfBankDecision {
         uint32_t fixed = 0;
         bool ready = false;
-        bool offered = false; // the write decision's: ready and a port free of fixed bookings
-        bool granted = false;
-        bool denied = false; // the read decision's: a ready reader got no port
-        uint32_t ports = 0;
+        bool offered = false;
         uint32_t cursor_after = 0;
     };
 
@@ -1526,25 +1510,29 @@ private:
     static constexpr RfReader collect_reader(MemoryQueue side) {
         return side == MemoryQueue::shmem_read ? RfReader::read_collect : RfReader::write_collect;
     }
-    // A read request: the register, and the second register of a pair wanted with it in this
-    // cycle (an sts's data, a one-word stg's). The pair takes a port of its bank only if one is
-    // left after the round-robin.
     struct RfReadRequest {
         uint32_t warp = 0;
         uint8_t reg = 0;
-        std::optional<uint8_t> pair;
     };
-    using RfReadRequests = RfReaderLines<std::optional<RfReadRequest>>;
-    // A reader's grant: the words of each register granted, sampled now.
-    struct RfReadGrant {
-        std::optional<LaneWords> words;
-        std::optional<LaneWords> pair_words;
+    using RfReadRequests = std::array<std::optional<RfReadRequest>, rf_readers>;
+    // The single late RF read sampled onto the shared return bus this cycle.
+    struct RfLateReadSample {
+        RfReader source = RfReader::acc_st;
+        uint32_t warp = 0;
+        uint8_t reg = 0;
+        LaneWords words;
     };
-
-    // The RF read decision of this cycle, from the requests and the read schedule's reads now.
+    // The RF read decision of this cycle: optional sample of late_read_req_q_, refill of the
+    // staged request register, per-bank port/denial flags, and per-reader wait flags.
     struct RfReadDecision {
-        RfReaderLines<RfReadGrant> granted;
-        std::array<RfBankDecision, limits::rf_banks> banks{};
+        std::optional<RfLateReadSample> sampled;
+        bool req_changed = false;
+        std::optional<RfLateReadReq> next_req;
+        std::optional<uint32_t> cursor_after;
+        std::array<uint8_t, limits::rf_banks> fixed{};
+        std::array<uint8_t, limits::rf_banks> denied{};
+        std::array<uint8_t, limits::rf_banks> ports{};
+        std::array<uint8_t, rf_readers> waited{};
     };
 
     // A-read's port output -> a write-back entry (one round's words).
@@ -1838,8 +1826,7 @@ private:
         std::optional<Plan> plan;
         // A scalar store's data at the RF output now: into the store buffer.
         std::optional<std::pair<uint8_t, LaneWords>> store_data; // (its slot, every lane)
-        // A command slot's registers sampled now (RfReader::lsu_collect, its pair included): into
-        // the read stages.
+        // A command slot's register sampled now (RfReader::lsu_collect): into the read stages.
         std::optional<LsuOperandRead> read;
     };
 
@@ -1938,13 +1925,15 @@ private:
         RfReadDecision rf_read;
         std::optional<AccStBeat> acc_st_read;  // the acc.st engine's beat read now
         LsuRfRead lsu_rf_read;                 // the LSU store-data beat read now
-        // The collect stages' registers sampled now, every lane, by side: an access's address,
-        // an sts's data (both from one read when they are one register).
+        // The collect stage register sampled now (at most one side per cycle): every lane, used
+        // as address, an sts's data, or both (when src0 == src1).
         struct CollectSample {
-            std::optional<LaneWords> address;
-            std::optional<LaneWords> data;
+            MemoryQueue side = MemoryQueue::shmem_read;
+            LaneWords words;
+            bool address = false;
+            bool data = false;
         };
-        std::array<CollectSample, shmem_sides> collect_sampled;
+        std::optional<CollectSample> collect_sampled;
         // The memory queues (sample_newest): the newest entry's sample the cycle after its
         // issue, which is its lanes and its uniform operands. `dropped`: no lane is left and it
         // leaves its queue now. At most one queue has an entry to sample (one issue a cycle).
@@ -2014,8 +2003,7 @@ private:
     }
     [[nodiscard]] BlackBoxDeclaration rf_black_box() const {
         return memory_blackbox(rf_, "rf.read_latency_cycles",
-            "the read schedule's booked reads; the shared-memory collect stages, the load / store unit's command-slot "
-            "reads and store-data beats, the acc.st beats (the async readers, in the open)",
+            "the read schedule's booked reads and the RF late read request register (in the open)",
             config_.rf_write_depth_cycles == 1 ? "the RF stage-0 write registers (in the open)"
                                                : "the RF write pipelines' last stages (in the open)");
     }
@@ -2269,7 +2257,9 @@ private:
     // Ordered bank priority for the shared late-write bus: the first offering bank wins and moves
     // to the back only on a contested (multi-bank) offer.
     Regs<uint8_t> rf_write_bank_order_{clocked_, Unit::register_file, "RF write bank priority order"};
-    Regs<RfReadPolicy> rf_read_policy_{clocked_,Unit::register_file, "RF read policy (denied, cursor), per bank"};
+    Regs<uint8_t> rf_read_denied_{clocked_, Unit::register_file, "RF read denied, per bank"};
+    Reg<std::optional<RfLateReadReq>> late_read_req_q_{clocked_, Unit::register_file, "RF late read request"};
+    Reg<uint32_t> late_read_rr_cursor_{clocked_, Unit::register_file, "RF late read round-robin cursor"};
     // The read window, one of each per bank (built in the constructor, src/machine/rf.cpp).
     // The read schedule: the bank's read port's coming cycles, each free or booked for one
     // read. The last stage is this cycle's read, the stage before it the next cycle's
@@ -2474,7 +2464,7 @@ private:
     [[nodiscard]] LsuCommand lsu_command_from(const QueuedEntry& entry) const;
     void plan_arriving_address(Wires& w);
     [[nodiscard]] const LsuCommand* lsu_collect_command() const;
-    [[nodiscard]] std::optional<RfReadRequest> lsu_collect_rf_read() const;
+    [[nodiscard]] std::optional<RfReadRequest> lsu_collect_rf_read(bool skip_one) const;
     void take_lsu_collect_read(Wires& w);
     // ---- the memory queues (src/machine/dispatch.cpp) ----
     // The entry issue hands a queue, the newest entry's sample the cycle after its issue (and the
@@ -2493,8 +2483,8 @@ private:
     // for next, and what a granted read latches.
     struct CollectRead { bool address = false; bool data = false; };
     [[nodiscard]] static std::optional<uint8_t> next_collect_register(
-        const DecodedInstruction& inst, bool pair, bool address_read, bool data_read, bool data);
-    [[nodiscard]] static CollectRead collect_read(const DecodedInstruction& inst, bool pair, bool address_read, bool named);
+        const DecodedInstruction& inst, bool pair, bool address_read, bool data_read, bool skip_one);
+    [[nodiscard]] static CollectRead collect_read(const DecodedInstruction& inst, bool pair, bool address_read);
     // ---- shared memory's two sides (src/machine/shmem.cpp) ----
     // The sanitizer's record of a queued access at its sample.
     void record_queued_access(const QueuedEntry& entry);
@@ -2504,16 +2494,16 @@ private:
     [[nodiscard]] ReadServe read_serve_from(const ShmemCollect& collect) const;
     [[nodiscard]] WriteServe write_serve_from(const ShmemCollect& collect) const;
     [[nodiscard]] MbarWaitSlot wait_slot_for(const QueuedEntry& entry) const;
-    [[nodiscard]] std::optional<RfReadRequest> collect_rf_read(MemoryQueue side) const;
+    [[nodiscard]] std::optional<RfReadRequest> collect_rf_read(MemoryQueue side, bool skip_one) const;
     void take_collect_reads(Wires& w);
     [[nodiscard]] bool read_serve_requests() const;
     [[nodiscard]] std::optional<uint32_t> free_writeback_entry() const;
     [[nodiscard]] bool write_serve_rmw_ready() const;
     // ---- the async RF readers, before issue: the requests, the decision, the grants taken ----
-    [[nodiscard]] std::optional<RfReadRequest> acc_st_rf_read() const;
-    [[nodiscard]] std::optional<LsuStoreRead> lsu_store_read(const EgressWrite& egress) const;
-    [[nodiscard]] std::optional<RfReadRequest> lsu_store_rf_read(const EgressWrite& egress) const;
-    RfReadDecision decide_rf_reads(const RfReadRequests& requests);
+    [[nodiscard]] std::optional<RfReadRequest> acc_st_rf_read(bool skip_one) const;
+    [[nodiscard]] std::optional<LsuStoreRead> lsu_store_read() const;
+    [[nodiscard]] std::optional<RfReadRequest> lsu_store_rf_read(bool skip_one) const;
+    RfReadDecision decide_rf_reads(const RfReadRequests& offers);
     void take_acc_st_read(Wires& w);
     void take_lsu_store_read(Wires& w);
     // ---- issue (the scheduler): admission, then acceptance ----
