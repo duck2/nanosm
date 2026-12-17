@@ -442,11 +442,11 @@ with launch.run() as result:
 
 ```
 $ python -B -m nanosm docs/examples/tensor-core/matmul.launch.py
-matmul ok in 3557 cycles
+matmul ok in 3559 cycles
 ...                                  (the run summary; its tensor-core line:)
 mma: commands=2 input_steps=256 result_steps=256 shmem_rounds=272 a_block_reads=16 recurrence_stalls=0
 ```
 
-Of the 3,557 cycles, the tensor core is busy from 1040 to 1325. Before that, B's 2 KiB and
+Of the 3,559 cycles, the tensor core is busy from 1040 to 1325. Before that, B's 2 KiB and
 A's 1 KiB come in over the bus: B had landed by cycle 1017. After it, C's 8 KiB
-goes out, and the warp halts at 3556. The bus moves 4 bytes a cycle (`docs/profile.md`).
+goes out, and the warp halts at 3558. The bus moves 4 bytes a cycle (`docs/profile.md`).

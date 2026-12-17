@@ -166,14 +166,14 @@ its black boxes before the run.
 
 ## Where to read
 
-- `design.md`: the machine's design.
-- `docs/qtx.md`: writing a kernel. (Written by models.)
-- `docs/machine.md`: the machine's parts in two pictures. (Written by models.)
-- `kernels/`: the kernels, each with a launch script that checks its answer.
-- `bench/README.md`: kernel optimization tasks ported from KernelBench, with a judge.
+- [`design.md`](https://duck2.github.io/nanosm/docs/design.html): the machine's design.
+- [`docs/qtx.md`](https://duck2.github.io/nanosm/docs/qtx.html): writing a kernel. (Written by models.)
+- [`docs/machine.md`](https://duck2.github.io/nanosm/docs/machine.html): the machine's parts in two pictures. (Written by models.)
+- [`kernels/`](kernels/): the kernels, each with a launch script that checks its answer.
+- [`bench/README.md`](bench/README.md): kernel optimization tasks ported from KernelBench, with a judge.
   (Written by models.)
-- https://duck2.github.io/nanosm/playground/: write and run a kernel in the browser.
-- `AGENTS.md`: for agents working in the repository.
+- [https://duck2.github.io/nanosm/playground/](https://duck2.github.io/nanosm/playground/): write and run a kernel in the browser.
+- [`AGENTS.md`](AGENTS.md): for agents working in the repository.
 
 <!-- human written! -->
 

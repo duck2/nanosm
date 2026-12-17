@@ -13,6 +13,19 @@ cmake --build build_wasm
 
 If `nanosm_wasm.mjs` lives elsewhere, point `NANOSM_WASM=/path/to/nanosm_wasm.mjs` at it instead.
 
+**Without building.** The site serves the module of the last commit it published, in a directory named after that commit. On a clone of `master` at that commit, Node is all you need. From the repository root:
+
+```bash
+sha=$(git rev-parse HEAD)
+mkdir -p build_from_site
+curl -fL -o build_from_site/nanosm_wasm.mjs "https://duck2.github.io/nanosm/playground/$sha/nanosm_wasm.mjs"
+curl -fL -o build_from_site/nanosm_wasm.wasm "https://duck2.github.io/nanosm/playground/$sha/nanosm_wasm.wasm"
+export NANOSM_WASM=build_from_site/nanosm_wasm.mjs
+node bench/run.mjs --task l1_7_matmul_small_k bench/tasks/l1_7_matmul_small_k/baseline.qtx
+```
+
+A 404 from `curl` means the site does not have that commit (it keeps only the last one it published): build the module as above instead.
+
 Judge one kernel against a task:
 
 ```bash
@@ -77,7 +90,7 @@ Reference docs for writing and optimizing `qtx` kernels:
 Each task lives under `bench/tasks/<id>/` with three files:
 
 - `spec.md`: upstream pin, shape/layout/precision delta, exact `.param` contract, optimization headroom, calibrated tolerance, and test-case descriptions.
-- `launch.mjs`: pure ES module with zero `node:*` imports (uses `bench/lib.mjs`), so the exact same harness runs unchanged in Node and the browser Playground. Exports `META`, default `launch(...)`, and `BROKEN_KERNELS`.
+- `launch.mjs`: pure ES module with zero `node:*` imports (uses `bench/lib.mjs`). Exports `META`, default `launch(...)`, and `BROKEN_KERNELS`.
 - `baseline.qtx`: plain, clean reference kernel with zero `qtxc` warnings and zero SMEM bank conflicts.
 
 ## Judging Rules

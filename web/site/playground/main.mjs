@@ -81,6 +81,12 @@ let running = false;
 let hasTrace = false;    // the worker holds the last finished run's trace (worker.mjs)
 let traceWanted = [];    // what to do with the trace, one a request, in the order asked
 
+// "View in Perfetto" is shown only while the worker holds a trace to hand it
+function holdTrace(value) {
+    hasTrace = value;
+    for (const link of $$(".perfetto")) link.hidden = !value;
+}
+
 function startWorker() {
     worker = new Worker(new URL("worker.mjs", import.meta.url), { type: "module" });
     traceWanted = [];   // the worker that was asked is gone
@@ -118,9 +124,8 @@ function run() {
         finish({ kind: "page", message: "Stopped" });
         return;
     }
+    clearRun();
     setRunning(true);
-    hasTrace = false;
-    markLine(kernel, null);
     showStart();
     worker.postMessage({ kernel: kernel.state.doc.toString(), launch: launch.state.doc.toString() });
 }
@@ -202,7 +207,7 @@ function finish(reply) {
         const achieved = reply.busBytes / reply.cycles;
         meter(".meter.bus", `${achieved.toFixed(2)} / ${general(reply.busDeclared)} B/cy`, 100 * achieved / reply.busDeclared);
         meter(".meter.issue", `${Math.round(reply.issue)}%`, reply.issue);
-        hasTrace = true;
+        holdTrace(true);
         console.log(`nanosm: ${reply.cycles} cycles, ${reply.warps} warps, ${reply.milliseconds.toFixed(0)} ms in the worker`);
         if (passed) problem.lastPassed = reply.cycles;
     } else {
@@ -211,13 +216,15 @@ function finish(reply) {
         meter(".meter.issue", "-", null);
         timeline.show(null);
         $(".legend .cut").hidden = true;
-        hasTrace = false;
+        holdTrace(false);
         $("#d-res").checked = true;
+        $("#p-res").checked = true;
     }
 }
 
-// The last run's count, change, assembly, timeline and result go, as before a first Run. A
-// run still going is ended, as Stop ends it, and draws nothing.
+// The last run's count, change, timeline and result go, as before a first Run (kernel.asm
+// stays until the next one is drawn over it). A run still going is ended, as Stop ends it,
+// and draws nothing.
 function clearRun() {
     if (running) {
         worker.terminate();
@@ -225,7 +232,6 @@ function clearRun() {
         setRunning(false);
     }
     markLine(kernel, null);
-    $(".asm").replaceChildren();
     $(".result .checks").replaceChildren();
     $(".result .takes").replaceChildren();
     for (const box of $$(".result .msg")) box.remove();
@@ -236,7 +242,7 @@ function clearRun() {
     meter(".meter.issue", "-", null);
     timeline.show(null);
     $(".legend .cut").hidden = true;
-    hasTrace = false;
+    holdTrace(false);
 }
 
 // A problem picked from the list (or named in the address): the problem left keeps its
@@ -254,6 +260,7 @@ function pick(id) {
     showProblem(id);
     if (location.hash !== `#${id}`) history.replaceState(null, "", `#${id}`);
     clearRun();
+    $(".asm").replaceChildren();
     for (const view of [kernel, launch]) view.scrollDOM.scrollTop = 0;
     showStart();
     run();
