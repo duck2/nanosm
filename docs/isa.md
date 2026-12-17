@@ -120,7 +120,7 @@ A worked word, from `fadd r1, r1, r1 {pred=PT, stall=11, set=-, wait=sb0}`:
 
 ## The instructions
 
-There are 130 rows in `NANOSM_OPCODES` and 16 more opcodes in the matmul block, 146 in all.
+There are 132 rows in `NANOSM_OPCODES` and 16 more opcodes in the matmul block, 148 in all.
 Each table gives the opcode's value, its assembly form, what it does and its immediate; the
 text above it says which unit takes it, whether its result has a fixed delay or sets a
 depbar, and which rows take a predicate mask. `d` is the destination, `a`, `b`, `c` the

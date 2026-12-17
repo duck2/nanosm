@@ -64,6 +64,8 @@ main.doc { --column: 700px; max-width: calc(var(--column) + 80px); margin: 0 aut
 .doc th { text-align: left; font-weight: normal; color: var(--dim); }
 .doc th, .doc td { padding: 6px 16px 6px 0; border-bottom: 1px solid var(--ink); vertical-align: top; }
 .doc th:last-child, .doc td:last-child { padding-right: 0; }
+/* the instruction table (its rows open with an anchor): an operand list stays on one line */
+.doc table:has(td > a[id]:first-child) code { white-space: nowrap; }
 
 .doc blockquote { padding: 0 0 0 14px; border-left: 2px solid var(--ink); color: var(--ink2); }
 .doc blockquote > :last-child { margin-bottom: 0; }

@@ -1,7 +1,7 @@
 -- The docs as pages of the site: the one pandoc filter (docs/web.md, "The docs").
 -- It names the pages, points links between them at the built pages and every other
--- link into the repository at GitHub, drops HTML comments, and stops design.md where
--- its old material begins.
+-- link into the repository at GitHub, links an instruction's name to its row of the
+-- instruction table, drops HTML comments, and stops design.md where its old material begins.
 
 -- The pages: name, title. The page <name> is built from design.md or docs/<name>.md
 -- (either place) as <name>.html in _site/docs/. The template's page list names them
@@ -12,6 +12,7 @@ local pages = {
   { 'qtx',         'QTX' },
   { 'machine',     'Machine' },
   { 'isa',         'ISA' },
+  { 'instructions', 'Instructions' },
   { 'tensor-core', 'Tensor core' },
   { 'profile',     'Profile' },
 }
@@ -81,6 +82,26 @@ local function link_code(code)
   end
 end
 
+-- The instructions' names: the anchors in the rows of docs/instructions.md's table, which
+-- scripts/gen_isa_table.py writes. Code that is exactly one of them links to its row.
+local instruction = {}
+do
+  local file = io.open('docs/instructions.md', 'r')
+  if not file then error('docs-filter.lua: no docs/instructions.md (scripts/gen_isa_table.py writes it)') end
+  for line in file:lines() do
+    if line:match('^|') then
+      for id in line:gmatch('<a id="([^"]+)"></a>') do instruction[id] = true end
+    end
+  end
+  file:close()
+end
+
+local function link_instruction(code)
+  if instruction[code.text] then
+    return pandoc.Link({ code }, 'instructions.html#' .. code.text), false
+  end
+end
+
 local function strip_comments(raw)
   if raw.format ~= 'html' then return nil end
   local text = raw.text:gsub('<!%-%-.-%-%->', '')
@@ -114,6 +135,13 @@ return {
     traverse = 'topdown',
     Link = function(link) link.target = relink(link.target); return link, false end,
     Code = link_code,
+  },
+  {
+    -- an instruction's name as code, outside headings and links, on every page but the table's
+    traverse = 'topdown',
+    Header = function(header) return header, false end,
+    Link = function(link) return link, false end,
+    Code = this ~= 'instructions' and link_instruction or nil,
   },
   {
     -- the page's first heading of level 1 is its title, shown above the body and kept

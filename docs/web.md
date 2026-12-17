@@ -134,8 +134,12 @@ It is a GitHub Pages project page at https://duck2.github.io/nanosm/, deployed b
   are pointed at the built pages, a link to `README.md` at the repository's front page
   on GitHub, and a link to any other file of the repository at that file on GitHub; a
   page or `README.md` named as code in the text (`` `docs/qtx.md` ``) becomes a link
-  too; HTML comments are dropped; `design.md` stops at its heading "ignore below
-  this!!! old content".
+  too; an instruction's name as code (`` `lds` ``) links to its row of
+  `docs/instructions.md`, outside headings and links; HTML comments are dropped;
+  `design.md` stops at its heading "ignore below this!!! old content".
+
+`docs/instructions.md` is written by `scripts/gen_isa_table.py` from `src/isa.hpp`; its
+`--check` fails if the page is not what the script writes.
 
 A page is named after its source: `docs/qtx.md` is `docs/qtx.html`, `design.md` is
 `docs/design.html` (the filter takes `design.md` from the root or from `docs/`; if it
